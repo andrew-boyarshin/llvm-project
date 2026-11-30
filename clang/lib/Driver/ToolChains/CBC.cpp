@@ -4,6 +4,7 @@
 #include "clang/Driver/Driver.h"
 #include "clang/Options/Options.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
 #include <optional>
@@ -12,6 +13,61 @@ using namespace clang::driver;
 using namespace clang::driver::tools;
 using namespace clang;
 using namespace llvm::opt;
+
+static std::string sysrootOfNdk(const llvm::Twine &Ndk) {
+  llvm::SmallString<256> Prebuilt;
+  llvm::sys::path::append(Prebuilt, Ndk, "toolchains", "llvm", "prebuilt");
+  std::error_code EC;
+  for (llvm::sys::fs::directory_iterator I(Prebuilt, EC), E; !EC && I != E; I.increment(EC)) {
+    llvm::SmallString<256> SysRoot(I->path());
+    llvm::sys::path::append(SysRoot, "sysroot");
+    if (llvm::sys::fs::is_directory(SysRoot))
+      return std::string(SysRoot);
+  }
+  return {};
+}
+
+std::string cbc::findAndroidNdkSysRoot() {
+  for (const char *Var : {"ANDROID_NDK_ROOT", "ANDROID_NDK_HOME"})
+    if (auto V = llvm::sys::Process::GetEnv(Var))
+      if (!V->empty())
+        if (std::string R = sysrootOfNdk(*V); !R.empty())
+          return R;
+  llvm::SmallString<256> Sdk;
+  if (auto V = llvm::sys::Process::GetEnv("ANDROID_HOME"))
+    Sdk = *V;
+  else if (auto V = llvm::sys::Process::GetEnv("ANDROID_SDK_ROOT"))
+    Sdk = *V;
+  else if (auto Home = llvm::sys::Process::GetEnv("HOME"))
+    llvm::sys::path::append(Sdk, *Home, "Android", "Sdk");
+  if (Sdk.empty())
+    return {};
+  llvm::SmallString<256> NdkDir(Sdk);
+  llvm::sys::path::append(NdkDir, "ndk");
+  std::string Best, BestName;
+  std::error_code EC;
+  for (llvm::sys::fs::directory_iterator I(NdkDir, EC), E; !EC && I != E; I.increment(EC)) {
+    std::string Name = std::string(llvm::sys::path::filename(I->path()));
+    // versions compare numerically per component: "28.2.13676358" > "9.0.0"
+    auto Key = [](llvm::StringRef S) {
+      std::string K;
+      llvm::SmallVector<llvm::StringRef, 4> Parts;
+      S.split(Parts, '.');
+      for (llvm::StringRef P : Parts) {
+        K += std::string(10 - std::min<size_t>(10, P.size()), '0');
+        K += P.str();
+      }
+      return K;
+    };
+    if (!Best.empty() && Key(Name) <= Key(BestName))
+      continue;
+    if (std::string R = sysrootOfNdk(I->path()); !R.empty()) {
+      Best = R;
+      BestName = Name;
+    }
+  }
+  return Best;
+}
 
 std::string cbc::getTargetDirName(const llvm::Triple &T) {
   // Only the Android AArch64 flavour is planned (agents/28); the glibc name is
@@ -30,6 +86,8 @@ void cbc::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   ArgStringList CmdArgs;
   // --cbc must be first so ELF option parsing selects CBC mode.
   CmdArgs.push_back("--cbc");
+  if (getToolChain().getTriple().isAndroid() && !Args.hasArg(options::OPT_shared))
+    getToolChain().getDriver().Diag(diag::err_drv_cbc_android_shared_only);
   if (Args.hasArg(options::OPT_shared))
     CmdArgs.push_back("-shared");
   CmdArgs.push_back("-o");

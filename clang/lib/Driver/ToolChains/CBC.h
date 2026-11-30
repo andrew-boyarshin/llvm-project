@@ -18,6 +18,10 @@ namespace cbc {
 /// The "cbc." prefix keeps these apart from native per-target runtime dirs.
 std::string getTargetDirName(const llvm::Triple &T);
 
+/// The NDK sysroot used when none is given for an Android CBC target: ANDROID_NDK_ROOT / ANDROID_NDK_HOME, else the
+/// newest NDK of ANDROID_HOME / ANDROID_SDK_ROOT / ~/Android/Sdk. Empty if there is none.
+std::string findAndroidNdkSysRoot();
+
 /// CBC image linker: invokes ld.lld --cbc (not the host ELF linker).
 class LLVM_LIBRARY_VISIBILITY Linker : public Tool {
 public:

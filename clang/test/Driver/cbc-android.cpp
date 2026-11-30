@@ -43,3 +43,21 @@
 // GNU: error:
 
 int main() { return 0; }
+
+// The NDK sysroot is found without --sysroot (ANDROID_NDK_ROOT), and its libc++ headers never come first.
+// RUN: mkdir -p %t/ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include
+// RUN: env ANDROID_NDK_ROOT=%t/ndk %clang --target=aarch64-linux-android23 -fcbc -x c++ -fsyntax-only -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=NDK %s
+// NDK: "-internal-isystem" "{{[^"]*}}/include/cbc.aarch64-unknown-linux-android/c++/v1"
+// NDK-NOT: usr/include/c++
+// NDK: "-internal-externc-isystem" "{{[^"]*}}/ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include"
+
+// No NDK anywhere: a diagnostic instead of the host's headers.
+// RUN: not env -u ANDROID_NDK_ROOT -u ANDROID_NDK_HOME -u ANDROID_HOME -u ANDROID_SDK_ROOT HOME=%t/empty \
+// RUN:   %clang --target=aarch64-linux-android23 -fcbc -c -### %s 2>&1 | FileCheck --check-prefix=NONDK %s
+// NONDK: error: cannot find the Android NDK sysroot for -fcbc
+
+// An Android program (no -shared) cannot be started from an app: say so instead of failing in the host linker.
+// RUN: not env CANGJIE_HOME=/sdk %clang --target=aarch64-linux-android23 --sysroot=%t/ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot -fcbc -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=SHARED %s
+// SHARED: error: -fcbc on Android produces shared libraries only

@@ -237,6 +237,10 @@ Linux::Linux(const Driver &D, const llvm::Triple &Triple, const ArgList &Args)
     }
     if (Args.hasArg(options::OPT_fopenmp, options::OPT_fopenmp_EQ))
       D.Diag(diag::err_drv_cbc_fopenmp);
+    // An Android CBC compile needs the NDK headers, never the host's /usr/include.
+    if (CBCMode && Triple.isAndroid() && D.SysRoot.empty() &&
+        tools::cbc::findAndroidNdkSysRoot().empty())
+      D.Diag(diag::err_drv_cbc_android_no_ndk);
   }
 
   GCCInstallation.TripleToDebianMultiarch = [](const llvm::Triple &T) {
@@ -423,6 +427,12 @@ Tool *Linux::buildAssembler() const {
 std::string Linux::computeSysRoot() const {
   if (!getDriver().SysRoot.empty())
     return getDriver().SysRoot;
+
+  if (CBCMode && getTriple().isAndroid()) {
+    std::string NdkSysRoot = tools::cbc::findAndroidNdkSysRoot();
+    if (!NdkSysRoot.empty())
+      return NdkSysRoot;
+  }
 
   if (getTriple().isAndroid()) {
     // Android toolchains typically include a sysroot at ../sysroot relative to

@@ -104,6 +104,11 @@ def err_drv_cbc_not_an_arch : Error<
 def err_drv_cbc_unsupported_target : Error<
   "-fcbc is only supported for x86_64 Linux and AArch64 Android in this stage "
   "(got '%0')">;
+def err_drv_cbc_android_no_ndk : Error<
+  "cannot find the Android NDK sysroot for -fcbc; pass --sysroot=, or set "
+  "ANDROID_NDK_ROOT (or ANDROID_NDK_HOME, or ANDROID_HOME / ANDROID_SDK_ROOT with an installed NDK)">;
+def err_drv_cbc_android_shared_only : Error<
+  "-fcbc on Android produces shared libraries only (an app cannot exec a program); pass -shared">;
 def err_drv_cbc_fopenmp : Error<
   "OpenMP is not supported with -fcbc">;
 

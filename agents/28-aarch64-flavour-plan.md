@@ -3,7 +3,10 @@
 > **Superseded in part by C2 (2026-11-30, see `29-c2-calls.md`):** `sret` is `x8` (`IR9`), HFAs and `__int128` follow AAPCS64 (29 §1).
 
 
-Status: **plan, not implemented.** Delivers the AArch64 CBC flavour (roadmap item F1 in
+Status (2026-11-30): **P0-P3 implemented for C and C++ shared libraries, verified on one Android 12 arm64 device;
+P4 and part of W2/W3/W6 open.** See "Status after C2" below; the older per-phase notes are kept as history.
+
+Status of the original text: plan. Delivers the AArch64 CBC flavour (roadmap item F1 in
 `11-testing-and-roadmap.md` §3) for **Android arm64 only**, cross-compiled from an x86-64 Linux
 host. AArch64 Linux (glibc) is deferred (§7). Design background: `01` §3 (calling convention
 facts), `04` §2 (triples), `06` (backend), `13` (engine changes), `21` (aggregate ABI), `24`
@@ -252,3 +255,29 @@ Reuses W1, W2.1, the AArch64 half of W3.1 and W4.2/4.3. It would add: AArch64 gl
 bundled headers), a glibc native symbol list, the PIE path with `libcbc-main.a` for AArch64,
 the `linux_aarch64_cjnative` runtime directory, a QEMU or AArch64 runner, and a directory
 `cbc.aarch64-unknown-linux-gnu`. Roughly 2–3 extra weeks.
+
+
+## 8. Status after C2 (2026-11-30)
+
+Done and verified (x86-64 host build, one Android 12 arm64 device, BTI-capable): P0, P1, P2 and P3 for DSOs: C and
+C++ examples (EH, `setjmp`, atomics), 1611 of 1628 GCC-torture libraries (the 17 others fail natively too or need
+GCC-only features), the complete AAPCS64 calling convention (`byval`, `__int128`, HFAs, `sret` in `x8`, HFA results in
+`d0..d3`, variadics) with the ABI-parity corpus `cbc-stdlib-tests/abi-parity/run-android.sh`, the embedded and remote
+CBC scenarios, no Cangjie runtime in the process. A1 is obsolete (HFA results work). A4 holds (the NDK `c++/v1` never
+precedes ours, lit test in `cbc-android.cpp`).
+
+Gaps found by investigation:
+
+| Gap | State |
+|---|---|
+| W2.3 NDK sysroot | was missing (host `/usr/include` was used); the driver now finds the NDK (`ANDROID_NDK_ROOT`, `ANDROID_NDK_HOME`, newest NDK under `ANDROID_HOME` / `~/Android/Sdk`) or errors; lit test added (this commit, driver rebuilt and the three new RUN lines checked by hand) |
+| W3.3 non-`-shared` link | now a driver error ("shared libraries only") instead of a host-linker failure |
+| W3.1 per-flavour crt headers | open: `crt/include` still has the x86 headers (only `arm_neon.h` is AArch64) |
+| W3.2 bionic symbol list / A3 | open and not investigated: there is no `CBCNativeLibc.def`; an unavailable bionic symbol is reported as `unresolved C symbol` when its caller first runs; no link-time check (declined for D14) |
+| D5 / A2 `long double` | open: rejected on AArch64 (binary128 not implemented); tests using it are skipped |
+| W5 scripted device tests | only `abi-parity/run-android.sh` is committed; the example, torture and standalone device runs were ad-hoc `adb` loops (a runner is still to be written) |
+| P4 (CI, benchmarks, M5) | open |
+| W6 Cangjie integration | open: the SDK copy of `libcbcengine.so` is the old runtime-adapter build; C++ CBC inside the CJMP app, a process with the Cangjie runtime and C++ CBC at once, and the stack border on cjthread stacks (R1) are untested; `build.md` has no Android copy step |
+| A8 API floor | engine builds at API 26, CBC at 23 |
+| BTI | the wrap emits `bti c` entries but no BTI property note (not enforced) |
+| Limits | a `float` HFA that must go on the stack is a compile error; native callees with more than 4095 stack bytes cannot be called |
