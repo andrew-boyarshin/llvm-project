@@ -1,4 +1,7 @@
 ---
+
+> **Superseded in part by C2 (2026-11-30, see `29-c2-calls.md`):** the stub design: replaced by the trampoline table (29 §3).
+
 name: CBC Native Stubs 25b
 overview: "Implement 25b native shared-library stubs: every CBC method gets an N2C entrypoint; engine_load_buffer binds them by MethodDefinition offset; LoadFuncPtr records stub addresses so call.indirect is I2I. Engine first, then FileWriter table, then host module asm, then legalizer and tests."
 todos:

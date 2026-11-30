@@ -1,9 +1,6 @@
-/* `byval` parameters of functions that only CBC code calls. CBCLowerByVal gives
- * them an internal convention (pointer to a caller-made copy), because the
- * engine cannot place a `byval` aggregate by the host C rules. Covers a copy
- * the callee mutates, an SSE struct, mixed register/stack arguments, recursion
- * and a call inside a loop. Functions whose address is taken, and native
- * callees, stay rejected by the backend. Returns 0 on success. */
+/* `byval` parameters: the calling convention copies the aggregate into the outgoing stack slots and the callee gets
+ * the address of the caller's copy. Covers a copy the callee mutates, an SSE struct, mixed register/stack arguments,
+ * recursion and a call inside a loop. Returns 0 on success. */
 #include <stdio.h>
 typedef struct { long a, b, c, d; } Big;            /* 32 bytes: MEMORY */
 typedef struct { double x, y; } DD;                  /* 16 bytes, SSE */

@@ -19,11 +19,11 @@ define i64 @sum2([2 x i64] %p.coerce) {
   ret i64 %add
 }
 
-; A larger aggregate is returned through an sret pointer, a plain first argument.
+; A larger aggregate is returned through an sret pointer, which AArch64 passes in x8 (ir9).
 define void @mk(ptr noalias sret(%struct.S) align 8 %agg.result, i64 %x) {
 ; CHECK-LABEL: mk:
-; CHECK: st.raw.mem.64 {{ir[0-9]+}}, ir1, 16
-; CHECK: st.raw.mem.64 ir2, ir1, 0
+; CHECK: st.raw.mem.64 {{ir[0-9]+}}, ir9, 16
+; CHECK: st.raw.mem.64 ir1, ir9, 0
   %b = getelementptr inbounds i8, ptr %agg.result, i64 8
   %c = getelementptr inbounds i8, ptr %agg.result, i64 16
   %x1 = add i64 %x, 1
@@ -34,12 +34,12 @@ define void @mk(ptr noalias sret(%struct.S) align 8 %agg.result, i64 %x) {
   ret void
 }
 
-; An HFA of four doubles does not fit the two result registers; the backend
-; demotes it to a hidden sret pointer, consistently for caller and callee.
+; An HFA of four doubles comes back in d0..d3 like the host C ABI says (fr0..fr3).
 define %struct.H @mkh(double %x) {
 ; CHECK-LABEL: mkh:
-; CHECK: st.raw.mem.f64 fr0, ir1, 24
-; CHECK: st.raw.mem.f64 fr0, ir1, 0
+; CHECK: fmov.W64 fr1, fr0
+; CHECK: fmov.W64 fr3, fr0
+; CHECK: fret.W64 fr0
   %a = insertvalue %struct.H poison, double %x, 0
   %b = insertvalue %struct.H %a, double %x, 1
   %c = insertvalue %struct.H %b, double %x, 2

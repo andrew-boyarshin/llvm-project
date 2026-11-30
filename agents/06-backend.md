@@ -1,5 +1,8 @@
 # 06 — `llvm/lib/Target/CBC`: The Backend
 
+> **Superseded in part by C2 (2026-11-30, see `29-c2-calls.md`):** §5: `byval` is implemented in the calling-convention tables and `LowerCall` (29 §1).
+
+
 The backend is a conventional SelectionDAG backend for a 64-bit register machine with
 two register files, plus three unconventional parts: frames are engine-managed (no
 prologue or epilogue at all; the untyped memory block is part of the frame, and dynamic

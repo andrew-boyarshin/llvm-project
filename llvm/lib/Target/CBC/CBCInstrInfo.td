@@ -121,13 +121,13 @@ def NULLCHECK : CBCInst<(outs), (ins), "nullcheck irz"> {
   let hasSideEffects = 1;
 }
 
-def CALL_INDIRECT : CBCInst<(outs), (ins variable_ops), "call.indirect"> {
+def CALL_INDIRECT : CBCInst<(outs), (ins variable_ops), "call.c.indirect"> {
   let isCall = 1;
   let hasSideEffects = 1;
   let hasPostISelHook = 1;
 }
 
-def CALL : CBCInst<(outs), (ins variable_ops), "call.direct"> {
+def CALL : CBCInst<(outs), (ins variable_ops), "call.c"> {
   let isCall = 1;
   let hasSideEffects = 1;
   let hasPostISelHook = 1;
@@ -226,15 +226,19 @@ defm ATOMIC_ : AtomicCASXchgF<"64">;
 
 // Both return regs are Uses so two-register aggregates keep IR2/FR1 live.
 // LowerReturn zero-fills any unused member of the pair.
-def RET : CBCInst<(outs), (ins), "ret.W64 ir1"> {
+// The operands are the numbers of the registers that carry the result (a result of mixed classes, such as
+// {double, long}, or an AArch64 HFA of up to four members); AdjustInstrPostInstrSelection makes them implicit uses.
+def RET : CBCInst<(outs), (ins variable_ops), "ret.W64 ir1"> {
   let isTerminator = 1;
   let isReturn = 1;
   let isBarrier = 1;
+  let hasPostISelHook = 1;
   let Uses = [IR1, IR2];
 }
-def FRET : CBCInst<(outs), (ins), "fret.W64 fr0"> {
+def FRET : CBCInst<(outs), (ins variable_ops), "fret.W64 fr0"> {
   let isTerminator = 1;
   let isReturn = 1;
   let isBarrier = 1;
+  let hasPostISelHook = 1;
   let Uses = [FR0, FR1];
 }

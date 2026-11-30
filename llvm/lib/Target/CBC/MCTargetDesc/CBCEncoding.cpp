@@ -282,7 +282,7 @@ void llvm::encodeCBCInst(const MCInst &MI, SmallVectorImpl<char> &CB) {
     unsigned To = static_cast<unsigned>(MI.getOperand(1).getImm());
     unsigned From = static_cast<unsigned>(MI.getOperand(2).getImm());
     unsigned S = encReg(MI.getOperand(3).getReg());
-    CB.push_back(Convert);
+    CB.push_back(Cast);
     CB.push_back(static_cast<char>((To << 4) | (From & 0xF)));
     CB.push_back(static_cast<char>((D << 4) | (S & 0xF)));
     break;
@@ -450,7 +450,7 @@ void llvm::encodeCBCInst(const MCInst &MI, SmallVectorImpl<char> &CB) {
   case CBC::CVT_F32_F64: {
     unsigned D = encReg(MI.getOperand(0).getReg());
     unsigned S = encReg(MI.getOperand(1).getReg());
-    CB.push_back(Convert);
+    CB.push_back(Cast);
     CB.push_back(static_cast<char>((10 << 4) | 9)); // F64 from F32
     CB.push_back(static_cast<char>((D << 4) | (S & 0xF)));
     break;

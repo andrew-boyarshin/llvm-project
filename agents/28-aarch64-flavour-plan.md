@@ -1,5 +1,8 @@
 # 28 — AArch64 flavour plan (Android first)
 
+> **Superseded in part by C2 (2026-11-30, see `29-c2-calls.md`):** `sret` is `x8` (`IR9`), HFAs and `__int128` follow AAPCS64 (29 §1).
+
+
 Status: **plan, not implemented.** Delivers the AArch64 CBC flavour (roadmap item F1 in
 `11-testing-and-roadmap.md` §3) for **Android arm64 only**, cross-compiled from an x86-64 Linux
 host. AArch64 Linux (glibc) is deferred (§7). Design background: `01` §3 (calling convention

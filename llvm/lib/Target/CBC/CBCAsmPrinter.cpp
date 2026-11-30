@@ -1,5 +1,4 @@
 #include "CBC.h"
-#include "CBCCallInfo.h"
 #include "CBCFileWriter.h"
 #include "CBCSubtarget.h"
 #include "CBCTargetMachine.h"
@@ -25,24 +24,6 @@ using namespace llvm;
 namespace {
 class CBCAsmPrinter : public AsmPrinter {
   std::vector<CBCCompiledMethod> Methods;
-  std::vector<CBCNativeCallee> Natives;
-  StringMap<unsigned> NativeIndex;
-
-  unsigned internNative(StringRef Name, bool Native, StringRef Params,
-                        bool RetFloat, bool Synthetic = false) {
-    std::string Key;
-    raw_string_ostream OS(Key);
-    OS << Name << ":" << Native << ":" << Params << ":" << RetFloat << ":"
-       << Synthetic;
-    auto It = NativeIndex.find(Key);
-    if (It != NativeIndex.end())
-      return It->second;
-    unsigned Idx = Natives.size();
-    Natives.push_back({Name.str(), Native, Params.str(), RetFloat, Synthetic});
-    NativeIndex[Key] = Idx;
-    return Idx;
-  }
-
   void appendULEB(SmallVectorImpl<char> &Buf, uint64_t N) {
     while (true) {
       uint8_t B = N & 0x7F;
@@ -206,15 +187,20 @@ class CBCAsmPrinter : public AsmPrinter {
     return true;
   }
 
-  /// 'i' / 'f' per IR parameter, '.' before the variadic arguments of a
-  /// variadic function (only the fixed ones are listed for a declaration).
-  static std::string irParams(const Function &F) {
-    std::string Params;
-    for (const Argument &Arg : F.args())
-      Params.push_back(Arg.getType()->isFloatingPointTy() ? 'f' : 'i');
-    if (F.isVarArg())
-      Params.push_back('.');
-    return Params;
+  /// A name that the file writer resolves to a string-pool offset: the operand of `call.c` / `ld.fnptr` is a ULEB
+  /// that is written as a placeholder of a fixed 5 bytes here and patched in place (a ULEB may be padded), so the
+  /// code size does not depend on the pool layout.
+  struct NameReloc {
+    uint32_t Offset; // of the 5 placeholder bytes, relative to the start of the encoded instruction
+    std::string Name;
+  };
+  std::optional<NameReloc> PendingReloc;
+
+  void appendNamePlaceholder(SmallVectorImpl<char> &Buf, StringRef Name) {
+    PendingReloc = NameReloc{static_cast<uint32_t>(Buf.size()), Name.str()};
+    for (int I = 0; I < 4; ++I)
+      Buf.push_back(static_cast<char>(0x80));
+    Buf.push_back(0);
   }
 
   void encodeFnPtr(const MachineInstr &MI, SmallVectorImpl<char> &Buf) {
@@ -228,72 +214,13 @@ class CBCAsmPrinter : public AsmPrinter {
     }
     if (!GV || !Dest)
       report_fatal_error("CBC ld.fnptr is missing its operand");
-    std::string Params;
-    bool RetFloat = false;
-    if (const auto *F = dyn_cast<Function>(GV)) {
-      Params = irParams(*F);
-      RetFloat = F->getReturnType()->isFloatingPointTy();
-    }
-    unsigned Idx = internNative(GV->getName(), GV->isDeclarationForLinker(),
-                                Params, RetFloat);
     Buf.push_back(CBCISA::RegSymGroup);
     Buf.push_back(static_cast<char>((CBCISA::SymLoadFuncPtr << 4) |
                                     (cbcEncodeReg(Dest) & 0xF)));
-    appendULEB(Buf, Idx);
+    appendNamePlaceholder(Buf, GV->getName());
   }
 
-  /// The signature and argument locations that LowerCall attached to a call.
-  struct CallDesc {
-    std::string Params; // 'i' / 'f' / '.' (variadic label), lowered
-    bool RetFloat = false;
-    SmallVector<unsigned, 16> Locs;
-  };
-
-  static CallDesc parseCallDesc(const MachineInstr &MI) {
-    SmallVector<int64_t, 32> Imms;
-    for (const MachineOperand &MO : MI.operands())
-      if (MO.isImm())
-        Imms.push_back(MO.getImm());
-    CallDesc D;
-    size_t P = 0;
-    auto next = [&]() -> int64_t {
-      if (P >= Imms.size())
-        report_fatal_error("CBC call is missing its signature operands");
-      return Imms[P++];
-    };
-    P += next();                // register arguments, consumed by isel
-    D.RetFloat = next() != 0;
-    for (int64_t N = next(); N > 0; --N) {
-      switch (next()) {
-      case CBCCall::SigInt:
-        D.Params.push_back('i');
-        break;
-      case CBCCall::SigFloat:
-        D.Params.push_back('f');
-        break;
-      default:
-        D.Params.push_back('.');
-        break;
-      }
-    }
-    for (int64_t N = next(); N > 0; --N)
-      D.Locs.push_back(static_cast<unsigned>(next()));
-    return D;
-  }
-
-  /// Argument list shared by the direct and indirect call encodings: the
-  /// location of every argument (not the variadic label), 0-terminated.
-  void appendLocations(const CallDesc &D, SmallVectorImpl<char> &Buf) {
-    unsigned NArgs = 0;
-    for (char K : D.Params)
-      NArgs += K != '.';
-    if (NArgs != D.Locs.size())
-      report_fatal_error("CBC call signature does not match its arguments");
-    for (unsigned L : D.Locs)
-      appendULEB(Buf, L + 1);
-    Buf.push_back(0);
-  }
-
+  /// `call.c.indirect target`: arguments and the stack slots are already where the callee expects them.
   void encodeIndirect(const MachineInstr &MI, SmallVectorImpl<char> &Buf) {
     Register Tgt;
     for (const MachineOperand &MO : MI.operands()) {
@@ -303,55 +230,32 @@ class CBCAsmPrinter : public AsmPrinter {
       }
     }
     if (!Tgt)
-      report_fatal_error("CBC call.indirect is missing its target");
-    CallDesc D = parseCallDesc(MI);
-    // One synthetic method reference of ABI kind C per lowered function type;
-    // it only carries the signature.
-    unsigned Idx = internNative("", /*Native=*/false, D.Params, D.RetFloat,
-                                /*Synthetic=*/true);
-    Buf.push_back(CBCISA::CallIndirect);
+      report_fatal_error("CBC call.c.indirect is missing its target");
+    Buf.push_back(CBCISA::CallCIndirect);
     Buf.push_back(static_cast<char>((cbcEncodeReg(Tgt) & 0xF) << 4));
-    appendULEB(Buf, Idx);
-    appendLocations(D, Buf);
+    appendULEB(Buf, callStackWords(MI));
   }
 
+  /// The outgoing stack words of a call: the immediate that follows the register list (see LowerCall).
+  static unsigned callStackWords(const MachineInstr &MI) {
+    unsigned N = MI.getOperand(1).getImm();
+    return MI.getOperand(2 + N).getImm();
+  }
+
+  /// `call.c @name`: the callee is found by linkage name when the image is loaded.
   void encodeCall(const MachineInstr &MI, SmallVectorImpl<char> &Buf) {
     StringRef Name;
-    bool Native = true;
-    const Function *CalleeFn = nullptr;
     for (const MachineOperand &MO : MI.operands()) {
-      if (MO.isGlobal()) {
+      if (MO.isGlobal())
         Name = MO.getGlobal()->getName();
-        Native = MO.getGlobal()->isDeclarationForLinker();
-        CalleeFn = dyn_cast<Function>(MO.getGlobal());
-      } else if (MO.isSymbol()) {
+      else if (MO.isSymbol())
         Name = MO.getSymbolName();
-        Native = true;
-      }
     }
-    CallDesc D = parseCallDesc(MI);
-    std::string Params = D.Params;
-    bool RetFloat = D.RetFloat;
-    // A callee defined here is matched by name and signature against its
-    // definition, which uses the IR parameter list. The lowered list must have
-    // the same length (no split / byval arguments get this far).
-    if (!Native && CalleeFn && !CalleeFn->isVarArg()) {
-      // One extra lowered argument is the hidden pointer of a demoted return.
-      size_t Extra = D.Locs.size() - std::min(D.Locs.size(), CalleeFn->arg_size());
-      if (D.Locs.size() < CalleeFn->arg_size() || Extra > 1)
-        report_fatal_error("CBC call to '" + Name +
-                           "' passes a different number of lowered arguments than the callee declares");
-      Params = irParams(*CalleeFn);
-      RetFloat = Extra == 0 && CalleeFn->getReturnType()->isFloatingPointTy();
-      if (Extra == 1)
-        Params.insert(Params.begin(), 'i');
-    }
-    unsigned Idx = internNative(Name, Native, Params, RetFloat);
-    Buf.push_back(CBCISA::CallDirect);
-    appendULEB(Buf, Idx);
-    CallDesc Placed = D;
-    Placed.Params = Params;
-    appendLocations(Placed, Buf);
+    if (Name.empty())
+      report_fatal_error("CBC call is missing its callee");
+    Buf.push_back(CBCISA::CallC);
+    appendNamePlaceholder(Buf, Name);
+    appendULEB(Buf, callStackWords(MI));
   }
 
   std::vector<uint32_t> StatePoints;
@@ -396,6 +300,7 @@ class CBCAsmPrinter : public AsmPrinter {
     const MachineBasicBlock *Target = nullptr;
     int DispOff = -1;
     bool IsCall = false;
+    std::optional<NameReloc> Reloc;
     /// Generic Bcc: low 4 bits of the displacement sit in the low nibble of
     /// the byte before DispOff, and the high part is the s16/s32 at DispOff.
     bool SplitDisp = false;
@@ -441,8 +346,11 @@ class CBCAsmPrinter : public AsmPrinter {
     Encoded E;
     E.MBB = &MBB;
     SmallVector<char, 16> Tmp;
+    PendingReloc.reset();
     encodeMI(MI, Tmp);
     E.Bytes.assign(Tmp.begin(), Tmp.end());
+    E.Reloc = std::move(PendingReloc);
+    PendingReloc.reset();
     E.IsCall = MI.getOpcode() == CBC::CALL ||
                MI.getOpcode() == CBC::CALL_INDIRECT;
     if (MI.getOpcode() == CBC::JMP || MI.getOpcode() == CBC::BCC32 ||
@@ -495,7 +403,7 @@ public:
         else if (MO.isSymbol())
           Name = MO.getSymbolName();
       }
-      OutStreamer->emitRawComment("call.direct " + Name);
+      OutStreamer->emitRawComment("call.c " + Name);
       return;
     }
     MCInst Inst;
@@ -642,6 +550,8 @@ public:
           report_fatal_error("CBC branch is out of range");
         patchDisp(E, Delta);
       }
+      if (E.Reloc)
+        M.NameRelocs.push_back({PC + E.Reloc->Offset, E.Reloc->Name});
       Buf.append(E.Bytes.begin(), E.Bytes.end());
       if (E.IsCall) {
         StatePoints.push_back(End);
@@ -672,13 +582,6 @@ public:
     M.Code.assign(reinterpret_cast<const uint8_t *>(Buf.begin()),
                   reinterpret_cast<const uint8_t *>(Buf.end()));
     const Function &Fn = MF.getFunction();
-    // A demoted return adds a hidden pointer parameter in front (and the
-    // function returns nothing in registers).
-    if (Info->DemotedSRet)
-      M.Params.push_back('i');
-    for (const Argument &Arg : Fn.args())
-      M.Params.push_back(Arg.getType()->isFloatingPointTy() ? 'f' : 'i');
-    M.RetFloat = !Info->DemotedSRet && Fn.getReturnType()->isFloatingPointTy();
     // Default-visibility *external* defs are N2C-stub candidates; local
     // linkage still uses VisibilityTypes::DefaultVisibility in LLVM IR.
     M.DefaultVis = !Fn.hasLocalLinkage() &&
@@ -728,7 +631,7 @@ public:
       }
     }
     CBCFileBuildResult Built =
-        buildCBCFile(Methods, Natives, Image, AotDeps, Wrap);
+        buildCBCFile(Methods, Image, AotDeps, Wrap);
     CBCStoreExportsOnTargetMachine(TM, std::move(Built.Exports));
     OutStreamer->switchSection(getObjFileLowering().getTextSection());
     OutStreamer->emitBytes(Built.Bytes);

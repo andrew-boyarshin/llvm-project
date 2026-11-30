@@ -1,5 +1,8 @@
 # 04 — Mapping C and C++ onto CBC
 
+> **Superseded in part by C2 (2026-11-30, see `29-c2-calls.md`):** §5, §7, §9 (lowered signatures and `Location`s on calls, N2C stubs); see 29.
+
+
 This file fixes the semantics: how every C/C++ concept is represented on CBC, on the engine
 plus the eight accepted changes E1–E8 (`13-engine-changes.md`) and nothing else. The LLVM
 components that implement each piece are specified in `05`–`10`; references point there.

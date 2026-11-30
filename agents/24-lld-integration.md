@@ -1,5 +1,8 @@
 # 24 — Integrate `cbc-ld` into lld
 
+> **Superseded in part by C2 (2026-11-30, see `29-c2-calls.md`):** the wrap output: see 29 §3.
+
+
 Authoritative over `10-linker-and-runtime.md` §2.1 (where the link step lives)
 and over `09-clang.md` §4.2 (the short linker argv). Does not change the
 whole-program compilation model (`04-architecture.md` §3), the `.cbc` format

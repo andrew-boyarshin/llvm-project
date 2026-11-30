@@ -1,6 +1,7 @@
 #include "CBCFileWriter.h"
 #include "MCTargetDesc/CBCOpcodes.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/LEB128.h"
@@ -14,17 +15,12 @@ namespace {
 /// Ids 0..20 are the predefined terms (builtin types and the variadic label);
 /// pool term `i` has id FirstTermId + i (FIRST_NON_PRIMITIVE_TERM_ID).
 constexpr uint32_t FirstTermId = 21;
-constexpr uint32_t VarArgLabelTerm = 20;
-constexpr uint32_t I64Term = 12;
-constexpr uint32_t F64Term = 19;
 
-/// Method reference flags byte (src/engine/decode/reader.cpp).
-constexpr uint8_t RefAbiKindC = 7 << 3;
 /// Method definition flags (same file): PUBLIC | FOREIGN | AOT | abiKind C.
 constexpr uint16_t DefPublic = 0x0001;
-constexpr uint16_t DefForeign = 0x0010;
-constexpr uint16_t DefAot = 0x0100;
 constexpr uint16_t DefAbiKindC = 0x7000;
+/// The method is an export of the image: it has a trampoline in the host ELF (cbc-engine MethodFlag::EXPORTED).
+constexpr uint16_t DefExported = 0x8000;
 } // namespace
 
 static void appendULEB(std::string &O, uint64_t N) {
@@ -151,14 +147,11 @@ static void emitLeaImage(std::string &O, unsigned D, unsigned Scratch) {
   O.push_back(0);
 }
 
-/// call.direct with the arguments already in IR1.. (identity Locations).
-static void emitCall(std::string &O, unsigned Idx, unsigned NArgs,
-                     SmallVectorImpl<uint32_t> &Ends) {
-  O.push_back(CBCISA::CallDirect);
-  appendULEB(O, Idx);
-  for (unsigned I = 1; I <= NArgs; ++I)
-    appendULEB(O, I + 1); // IR<I>, encoded as index + 1
-  O.push_back(0);
+/// call.c @name with the arguments already in IR1.. (LLVM's convention; nothing to place).
+static void emitCall(std::string &O, uint32_t NameOff, SmallVectorImpl<uint32_t> &Ends) {
+  O.push_back(CBCISA::CallC);
+  appendULEB(O, NameOff);
+  appendULEB(O, 0); // no stack arguments
   Ends.push_back(static_cast<uint32_t>(O.size()));
 }
 
@@ -166,8 +159,8 @@ static void emitCall(std::string &O, unsigned Idx, unsigned NArgs,
 /// across memcpy. Reloc blob R is applied the same way, then the already
 /// selected function-pointer stores run.
 static std::string imagePrologue(uint32_t BlobOff, StringRef Blob, uint32_t RelocOff,
-                                 StringRef Relocs, unsigned MemcpyIdx,
-                                 unsigned ApplyIdx, uint32_t TupleId,
+                                 StringRef Relocs, uint32_t MemcpyName,
+                                 uint32_t ApplyName, uint32_t TupleId,
                                  SmallVectorImpl<uint32_t> &CallEnds,
                                  SmallVectorImpl<uint32_t> &Slots) {
   std::string O;
@@ -179,7 +172,7 @@ static std::string imagePrologue(uint32_t BlobOff, StringRef Blob, uint32_t Relo
     emitAddi(O, 2, 2, 16);
     emitLeaImage(O, 1, 5);
     emitMovRI(O, 3, static_cast<int64_t>(Blob.size()));
-    emitCall(O, MemcpyIdx, 3, CallEnds);
+    emitCall(O, MemcpyName, CallEnds);
     Slots.push_back(TupleId);
     ++Slot;
   }
@@ -193,7 +186,7 @@ static std::string imagePrologue(uint32_t BlobOff, StringRef Blob, uint32_t Relo
     emitLeaImage(O, 1, 6);
     emitMovRI(O, 3, static_cast<int64_t>(Relocs.size() / 4));
     emitMovRR(O, 4, 1);
-    emitCall(O, ApplyIdx, 4, CallEnds);
+    emitCall(O, ApplyName, CallEnds);
     Slots.push_back(TupleId);
   }
   return O;
@@ -238,7 +231,6 @@ static std::string codeBlock(const CBCCompiledMethod &M) {
 }
 
 CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
-                                      ArrayRef<CBCNativeCallee> Natives,
                                       CBCImageInfo Image, StringRef AotDeps,
                                       bool RequireLibStart) {
   // Reorder so __cbc_lib_start is first when present / required.
@@ -258,7 +250,17 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
   }
   ArrayRef<CBCCompiledMethod> Methods = Ordered;
 
-  const StringRef EntryName = "$cbc.ex:Entry";
+  // The entry type is looked up by name across every loaded image, so each image needs its own: two images that
+  // both defined `$cbc.ex:Entry` would resolve each other's methods in the first one. The suffix hashes the method
+  // names and code, so an identical rebuild keeps its name.
+  uint64_t EntryHash = 0xcbf29ce484222325ull;
+  for (const CBCCompiledMethod &M : Methods) {
+    for (unsigned char C : M.Name)
+      EntryHash = (EntryHash ^ C) * 0x100000001b3ull;
+    EntryHash = (EntryHash ^ M.Code.size()) * 0x100000001b3ull;
+  }
+  const std::string EntryNameStorage = "$cbc.ex:Entry." + utohexstr(EntryHash);
+  const StringRef EntryName = EntryNameStorage;
   std::string Pool;
   auto add = [&](StringRef Bytes) {
     uint32_t Off = Pool.size();
@@ -276,18 +278,6 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
     return Off;
   };
 
-  std::vector<CBCNativeCallee> Callees(Natives.begin(), Natives.end());
-  auto findOrAdd = [&](StringRef Name, bool Native, StringRef Params,
-                       bool RetFloat) -> unsigned {
-    for (unsigned I = 0, E = Callees.size(); I < E; ++I) {
-      const CBCNativeCallee &C = Callees[I];
-      if (C.Name == Name && C.Native == Native && C.Params == Params &&
-          C.RetFloat == RetFloat)
-        return I;
-    }
-    Callees.push_back({Name.str(), Native, Params.str(), RetFloat});
-    return Callees.size() - 1;
-  };
   bool NeedBlob = false, NeedRelocs = false;
   for (const CBCCompiledMethod &M : Methods) {
     if (!M.NeedsImagePrologue)
@@ -297,11 +287,11 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
     NeedBlob |= !Image.Blob.empty();
     NeedRelocs |= !Image.Relocs.empty();
   }
-  unsigned MemcpyIdx = 0, ApplyIdx = 0;
+  uint32_t MemcpyName = 0, ApplyName = 0;
   if (NeedBlob)
-    MemcpyIdx = findOrAdd("memcpy", true, "iii", false);
+    MemcpyName = addString("memcpy");
   if (NeedRelocs)
-    ApplyIdx = findOrAdd("__cbc_apply_image_relocs", false, "iiii", false);
+    ApplyName = addString("__cbc_apply_image_relocs");
 
   uint32_t SEntry = addString(EntryName);
   uint32_t SAotDeps = UINT32_MAX;
@@ -322,7 +312,7 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
   uint32_t DataRefId = 0, FstId = 0, SImageName = 0, SData = 0, FieldDefOff = 0;
   if (Image.SizeBytes) {
     uint32_t NU64 = std::max<uint32_t>(1, (Image.SizeBytes + 7) / 8);
-    SData = addString("$cbc.ex:Data");
+    SData = addString("$cbc.ex:Data." + utohexstr(EntryHash));
     SImageName = addString("image");
     TermOffs.push_back(add(std::string("\x01", 1) + ulebStr(SData)));
     DataRefId = FirstTermId + TermOffs.size() - 1;
@@ -337,38 +327,6 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
     appendULEB(Fst, VaId);
     TermOffs.push_back(add(Fst));
     FstId = FirstTermId + TermOffs.size() - 1;
-  }
-
-  auto sigTerm = [&](const CBCNativeCallee &C) -> uint32_t {
-    if (C.Params.empty() && !C.RetFloat)
-      return FirstTermId;
-    std::string Sig;
-    Sig.push_back(0x0C);
-    Sig.push_back(static_cast<char>(C.Params.size()));
-    for (char K : C.Params)
-      appendULEB(Sig, K == '.' ? VarArgLabelTerm : K == 'f' ? F64Term : I64Term);
-    appendULEB(Sig, C.RetFloat ? F64Term : I64Term);
-    TermOffs.push_back(add(Sig));
-    return FirstTermId + TermOffs.size() - 1;
-  };
-
-  // Every method reference is of ABI kind C: the engine stages its arguments by
-  // the host C rules, so the signature is the lowered C signature. Natives are
-  // resolved through FOREIGN method definitions (below); a synthetic reference
-  // only carries the signature of a `call.indirect`.
-  SmallVector<uint32_t, 8> MRefs, SigIds, NameStr;
-  uint32_t EmptyName = addString("");
-  for (const CBCNativeCallee &C : Callees) {
-    NameStr.push_back(C.Synthetic ? EmptyName : addString(C.Name));
-    SigIds.push_back(sigTerm(C));
-  }
-  for (size_t I = 0; I < Callees.size(); ++I) {
-    std::string RefBytes;
-    appendU32(RefBytes, NameStr[I]);
-    RefBytes.push_back(static_cast<char>(RefAbiKindC));
-    appendULEB(RefBytes, FirstTermId + 1); // entry type
-    appendULEB(RefBytes, SigIds[I]);
-    MRefs.push_back(add(RefBytes));
   }
 
   uint32_t TupleId = 0, BlobOff = 0, RelocOff = 0;
@@ -390,13 +348,22 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
   SmallVector<uint32_t, 8> Codes, MDefs, MethodSigs;
   for (const CBCCompiledMethod &M : Methods) {
     CBCCompiledMethod Patched = M;
+    // Function names that `call.c` / `ld.fnptr` refer to: the 5 placeholder bytes become a padded ULEB of the
+    // string-pool offset.
+    for (const CBCCompiledMethod::NameReloc &R : Patched.NameRelocs) {
+      uint32_t V = addString(R.Name);
+      uint8_t *P = Patched.Code.data() + R.Offset;
+      for (int I = 0; I < 4; ++I)
+        P[I] = static_cast<uint8_t>(0x80 | ((V >> (7 * I)) & 0x7F));
+      P[4] = static_cast<uint8_t>((V >> 28) & 0x0F);
+    }
     if (M.NeedsImagePrologue && (NeedBlob || NeedRelocs)) {
       SmallVector<uint32_t, 4> CallEnds;
       SmallVector<uint32_t, 2> Slots;
       std::string Pro =
           imagePrologue(BlobOff, NeedBlob ? StringRef(Image.Blob) : StringRef(),
                         RelocOff, NeedRelocs ? StringRef(Image.Relocs) : StringRef(),
-                        MemcpyIdx, ApplyIdx, TupleId, CallEnds, Slots);
+                        MemcpyName, ApplyName, TupleId, CallEnds, Slots);
       if (NeedBlob && Pro.find(static_cast<char>(CBCISA::InitString)) == std::string::npos)
         report_fatal_error("CBC image prologue is missing initstr");
       for (CBCCompiledMethod::ExRegion &R : Patched.Regions) {
@@ -416,10 +383,7 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
       Patched.TypedSlots.assign(Slots.begin(), Slots.end());
     }
     Codes.push_back(add(codeBlock(Patched)));
-    CBCNativeCallee Sig;
-    Sig.Params = M.Params;
-    Sig.RetFloat = M.RetFloat;
-    MethodSigs.push_back(sigTerm(Sig));
+    MethodSigs.push_back(FirstTermId); // FUNCTIONAL(0 params, I64): the engine does not read C signatures
   }
   SmallVector<CBCExport, 0> Exports;
   for (size_t I = 0; I < Methods.size(); ++I) {
@@ -428,52 +392,18 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
     appendU32(Def, SEntry);
     Def.push_back(0); // region
     appendULEB(Def, MethodSigs[I]);
-    appendU16(Def, DefPublic | DefAbiKindC);
+    // Trampoline candidates only: lib_start (the image's static initialisation), default-vis externals, and
+    // address-taken functions. Other methods stay in the method table and are entered via call.2i / FuH.
+    const CBCCompiledMethod &M = Methods[I];
+    bool IsExport = M.Name == "__cbc_lib_start" || M.DefaultVis || M.AddressTaken;
+    appendU16(Def, DefPublic | DefAbiKindC | (IsExport ? DefExported : 0));
     Def.push_back(0x01);
     appendULEB(Def, Codes[I]);
     Def.push_back(0);
     uint32_t Off = add(Def);
     MDefs.push_back(Off);
-    // N2C stub candidates only: lib_start (engine entry), default-vis
-    // externals, and address-taken. Other methods stay in the method table
-    // and are entered via call.2i / FuH, not host stubs.
-    const CBCCompiledMethod &M = Methods[I];
-    if (M.Name == "__cbc_lib_start" || M.DefaultVis || M.AddressTaken)
-      Exports.push_back({M.Name, Off, M.DefaultVis, M.AddressTaken, M.VarArg,
-                         M.Params, M.RetFloat, M.MaxCalleeStackArgs});
-  }
-
-  // Natives (declarations resolved by the dynamic loader) are FOREIGN method
-  // definitions of the entry type: AOT handle, linkage name, no code. The
-  // engine looks the symbol up in the foreign libraries (libc, the executable
-  // and the file's libraries). For a variadic native the definition lists the
-  // fixed parameters and the variadic label; each call site's reference adds
-  // its actual variadic arguments.
-  StringMap<uint32_t> ForeignDefs;
-  for (size_t I = 0; I < Callees.size(); ++I) {
-    const CBCNativeCallee &C = Callees[I];
-    if (!C.Native || C.Synthetic)
-      continue;
-    std::string DefParams = C.Params;
-    size_t Label = DefParams.find('.');
-    if (Label != std::string::npos)
-      DefParams.resize(Label + 1);
-    std::string Key = C.Name + ":" + DefParams + ":" + (C.RetFloat ? "f" : "i");
-    if (ForeignDefs.count(Key))
-      continue;
-    CBCNativeCallee DefSig{C.Name, true, DefParams, C.RetFloat, false};
-    std::string Def;
-    appendU32(Def, NameStr[I]);
-    appendU32(Def, SEntry);
-    Def.push_back(0); // region
-    appendULEB(Def, sigTerm(DefSig));
-    appendU16(Def, DefPublic | DefForeign | DefAot | DefAbiKindC);
-    Def.push_back(0x04); // linkage name
-    appendULEB(Def, NameStr[I]);
-    Def.push_back(0);
-    uint32_t Off = add(Def);
-    ForeignDefs[Key] = Off;
-    MDefs.push_back(Off);
+    if (IsExport)
+      Exports.push_back({M.Name, Off, M.DefaultVis, M.AddressTaken});
   }
 
   std::string Type;
@@ -582,8 +512,6 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
   AotOffs[4] = AotOffs[3] + Empty.size();
   uint32_t AfterAot = AotOffs[4] + Empty.size();
   std::string MRefArr, FRefArr, TermArr;
-  for (uint32_t O : MRefs)
-    appendU32(MRefArr, O);
   for (uint32_t O : FRefs)
     appendU32(FRefArr, O);
   for (uint32_t O : TermOffs)
@@ -602,7 +530,7 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
   std::string Region;
   appendU16(Region, 0);
   appendU32(Region, 0);
-  appendULEB(Region, Callees.size());
+  appendULEB(Region, 0); // no method references
   appendU32(Region, MRefAt);
   appendULEB(Region, FRefs.size());
   appendU32(Region, FRefAt);

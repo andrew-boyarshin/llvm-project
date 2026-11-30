@@ -1,5 +1,8 @@
 # 13 — Accepted Engine Changes
 
+> **Superseded in part by C2 (2026-11-30, see `29-c2-calls.md`):** §6–§9 and §13 (the rebased C1 design): replaced by 29 and `cbc-engine/agents/c2_calls.md`.
+
+
 The original plan treated the engine as immutable. Eight engine changes have since
 been accepted and **are implemented on the `cbc` branch** of
 `cbc-engine-initial-stage` (`add2c976`, forked from `4e4a8ed8`). E1–E7 are small;

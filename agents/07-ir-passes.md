@@ -1,5 +1,8 @@
 # 07 — Target-Specific IR Passes
 
+> **Superseded in part by C2 (2026-11-30, see `29-c2-calls.md`):** `CBCLowerByVal` was retired; `byval` is lowered by the calling convention (29 §1).
+
+
 All passes live in `llvm/lib/Target/CBC/` and are registered in
 `CBCPassRegistry.def` (new pass manager) with legacy wrappers for `llc`. The link-time
 driver (`cbc-ld`, `10-linker-and-runtime.md` §2) runs them on the fully linked module after

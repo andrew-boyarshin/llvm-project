@@ -162,3 +162,5 @@ source: its opcode numbers, its MemSpace section, the legacy `LoadField`/`LoadSt
 and `src/cbc/isa_parser.cpp`. Where this directory disagrees with `isa_reference.md`, this
 directory was checked against the source and against bytes in `sandbox/default.cbc`.
 The full list of discrepancies is in `[02-isa-encoding.md](02-isa-encoding.md)` §9.
+
+- `29-c2-calls.md`: C2 calls (LLVM places arguments, calls name only the callee), the host ELF, tests, and the list of obsolete passages of older notes.

@@ -1,5 +1,8 @@
 # 22 — Method lookup failures in libc++
 
+> **Superseded in part by C2 (2026-11-30, see `29-c2-calls.md`):** signature matching of C calls: calls are by linkage name now (29 §2).
+
+
 Two libc++ programs compiled, launched, and died inside the engine while it
 resolved a `call.direct`. A third compiled and then flooded a GC error at a
 bytecode position that has no liveness entry. All three are calls the backend

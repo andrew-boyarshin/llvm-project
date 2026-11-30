@@ -48,10 +48,6 @@ struct CBCExport {
   uint32_t offset = 0; // pool Offset<MethodDefinition>
   bool defaultVis = false;
   bool addressTaken = false;
-  bool varArg = false;
-  std::string params; // 'i'/'f'
-  bool retFloat = false;
-  unsigned maxCalleeStackArgs = 0;
 };
 
 struct CBCLinkResult {
@@ -71,7 +67,8 @@ bool linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out);
 /// deferred native -shared link. \p hostSearchPaths are -L dirs from the CBC
 /// link.
 bool emitSharedWrap(llvm::StringRef outputPath, const CBCLinkResult &result,
-                    llvm::ArrayRef<llvm::StringRef> hostSearchPaths = {});
+                    llvm::ArrayRef<llvm::StringRef> hostSearchPaths = {},
+                    bool embed = true);
 
 /// Build host wrap module without .init_array (main calls __cbc_embed_load),
 /// codegen, deferred host-clang PIE link with -lcbc-main.

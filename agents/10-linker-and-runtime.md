@@ -1,5 +1,8 @@
 # 10 — Link Step and Runtime Libraries
 
+> **Superseded in part by C2 (2026-11-30, see `29-c2-calls.md`):** the wrap (per-export N2C stubs, `engine_load_buffer`) and the runtime dependency: see 29 §3.
+
+
 ## 1. Artifacts
 
 | Artifact | Form | Contents |

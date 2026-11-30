@@ -1,5 +1,8 @@
 # 25 — Native ELF/Mach-O libraries with an embedded `.cbc`
 
+> **Superseded in part by C2 (2026-11-30, see `29-c2-calls.md`):** N2C stubs, `engine_load_buffer`, `foreignLibs`: replaced by trampoline tables and `engine_add_cbc_buffer` (29 §3).
+
+
 Depends on `24-lld-integration.md` (CBC emit lives in `lld/CBC`, selected by
 `--cbc`). Authoritative over `24` §4 / §6.1 / §10.3 where they say CBC mode
 never runs ELF `Writer` and always writes a `.cbc`. Authoritative over

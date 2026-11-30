@@ -1,5 +1,8 @@
 # 01 — The CBC Engine as a Code-Generation Target
 
+> **Superseded in part by C2 (2026-11-30, see `29-c2-calls.md`):** §3 (calling convention, `sret`): the backend places every argument; see 29.
+
+
 This file describes the engine strictly from the point of view of a compiler backend that
 must produce correct code for it. The engine is taken as analysed (revision `4e4a8ed8`)
 **plus the eight accepted changes E1–E8** of `13-engine-changes.md`; where a fact differs

@@ -1,5 +1,8 @@
 # 02 — CBC Instruction Encoding for the LLVM Backend
 
+> **Superseded in part by C2 (2026-11-30, see `29-c2-calls.md`):** the call encodings: `call.direct` / `call.indirect` with `Location` lists are replaced by `call.c` / `call.c.indirect` (29 §2).
+
+
 > **Warning (2026-10-30):** This file was written against `cbc-engine-initial-stage`
 > at fork `4e4a8ed` / branch `cbc`. `origin/master` has since **inserted** top-level
 > opcodes (`CheckedConvert`, `NewArrGeneric`, `BoxGeneric`, `BoxTGeneric`,

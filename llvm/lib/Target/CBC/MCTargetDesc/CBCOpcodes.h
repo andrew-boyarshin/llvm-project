@@ -1,8 +1,8 @@
 // Top-level CBC opcode numbers.
 //
-// GENERATED from cbc-engine src/cbc/isa_opcodes.h (ISA_OPCODES, ISA_REG_SYM_GROUP_OPCODES, ISA_REG_GROUP_OPCODES).
-// Master keeps inserting opcodes in the middle of the table, so never hard-code a number: regenerate this file
-// from the engine header whenever it changes (see agents/13-engine-changes.md).
+// GENERATED from cbc-engine src/cbc/isa_opcodes.h (ISA_OPCODES, ISA_REG_SYM_GROUP_OPCODES, ISA_REG_GROUP_OPCODES)
+// by tools/gen_cbc_opcodes.py. Master keeps inserting opcodes in the middle of the table, so never hard-code a
+// number: regenerate this file from the engine header whenever it changes (see agents/13-engine-changes.md).
 #ifndef LLVM_LIB_TARGET_CBC_MCTARGETDESC_CBCOPCODES_H
 #define LLVM_LIB_TARGET_CBC_MCTARGETDESC_CBCOPCODES_H
 
@@ -70,8 +70,8 @@ enum Opcode : uint8_t {
   Binary64 = 0x36,
   BinaryImm32 = 0x37,
   BinaryImm64 = 0x38,
-  Convert = 0x39,
-  CheckedConvert = 0x3a,
+  Cast = 0x39,
+  CheckedCast = 0x3a,
   NewArr = 0x3b,
   NewArrGeneric = 0x3c,
   GcPoint = 0x3d,
@@ -193,7 +193,10 @@ enum Opcode : uint8_t {
   Bcc16 = 0xb1,
   Scc16 = 0xb2,
   FMathUnary16 = 0xb3,
-  CallIndirect = 0xb4,
+  TypeSize = 0xb4,
+  TypeAlign = 0xb5,
+  CallCIndirect = 0xb6,
+  CallC = 0xb7,
 };
 
 /// RegSymGroup selector (high nibble of the byte after RegSymGroup).
@@ -201,8 +204,8 @@ enum RegSymSel : uint8_t {
   SymLoadTypeInfoSig = 0,
   SymLoadTypeInfoGeneric = 1,
   SymNewObj = 2,
-  SymUnused0 = 3,
-  SymUnused1 = 4,
+  SymTypeSize = 3,
+  SymTypeAlign = 4,
   SymUnused2 = 5,
   SymSpawn = 6,
   SymSpawnFuture = 7,

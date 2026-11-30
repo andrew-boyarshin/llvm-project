@@ -1,5 +1,8 @@
 # 21 — Native aggregate returns
 
+> **Superseded in part by C2 (2026-11-30, see `29-c2-calls.md`):** the engine no longer models aggregates, `byval` or `i128` for C calls: the backend does (29 §1).
+
+
 `div(7, 3)` compiled, ran, and returned the wrong `div_t`. The check
 `d.quot != 2 || d.rem != 1` failed (`exit` status 5) in a function where `atoi`,
 `strtol`, `abs`, and `calloc` had already succeeded. Those return a scalar in

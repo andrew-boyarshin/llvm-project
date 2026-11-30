@@ -18,6 +18,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InlineAsm.h"
@@ -96,8 +97,9 @@ bool isHostAbiInterposer(StringRef Name) {
 }
 
 bool isAlwaysHiddenExport(StringRef Name) {
+  // __cbc_lib_start is deliberately not hidden: the application of a remote CBC finds it with dlsym(host).
   return Name == "main" || Name == "__cbc_main" || Name == "__cbc_entry" ||
-         Name == "__cbc_lib_start" || isHostAbiInterposer(Name);
+         isHostAbiInterposer(Name);
 }
 
 /// ELF symbol for an N2C stub. Executable wrap must not define ELF `main`
@@ -109,83 +111,81 @@ StringRef elfStubName(StringRef ExportName, bool ForExecutable) {
   return ExportName;
 }
 
-FunctionType *exportFunctionType(LLVMContext &Ctx, const cbc::CBCExport &E) {
-  Type *Ret = E.retFloat ? Type::getDoubleTy(Ctx) : Type::getVoidTy(Ctx);
-  // Non-float CBC returns are i64 in the file writer; void only for empty
-  // ret when we lack a better signal. Prefer i64 for non-float (matches
-  // MethodSigs) so declarations stay ABI-plausible.
-  if (!E.retFloat)
-    Ret = Type::getInt64Ty(Ctx);
-  SmallVector<Type *, 8> Params;
-  for (char C : E.params)
-    Params.push_back(C == 'f' ? Type::getDoubleTy(Ctx)
-                              : Type::getInt64Ty(Ctx));
-  return FunctionType::get(Ret, Params, /*isVarArg=*/false);
+/// FNV-1a over the ordered export names, each followed by a NUL. Must match HashExports in the engine
+/// (src/runtimesupport/impl/entrypoint.cpp).
+uint64_t hashExports(ArrayRef<const cbc::CBCExport *> Exports) {
+  uint64_t H = 0xcbf29ce484222325ull;
+  for (const cbc::CBCExport *E : Exports) {
+    for (unsigned char C : E->name)
+      H = (H ^ C) * 0x100000001b3ull;
+    H = (H ^ 0) * 0x100000001b3ull;
+  }
+  return H;
 }
 
-void appendX86Stub(raw_ostream &OS, StringRef Name, unsigned Index,
-                   bool Hidden) {
-  OS << "  .text\n";
-  OS << "  .p2align 4, 0x90\n";
-  OS << "  .globl " << Name << "\n";
-  if (Hidden)
-    OS << "  .hidden " << Name << "\n";
-  OS << "  .type " << Name << ",@function\n";
-  OS << Name << ":\n";
-  OS << "  movq (%rsp), %r11\n";
-  OS << "  subq $16, %rsp\n";
-  OS << "  movq %r11, (%rsp)\n";
-  OS << "  leaq .Lenter_" << Index << "(%rip), %r11\n";
-  OS << "  movq %r11, 16(%rsp)\n";
-  OS << "  movq $0, 8(%rsp)\n";
-  OS << "  jmp CJ_MCC_N2CStub@PLT\n";
-  OS << ".Lenter_" << Index << ":\n";
-  OS << "  movq __cbc_exported_handles+" << (8u * Index) << "(%rip), %rax\n";
-  OS << "  jmp *8(%rax)\n";
-  OS << "  .size " << Name << ", .-" << Name << "\n";
-}
-
-void appendAArch64Stub(raw_ostream &OS, StringRef Name, unsigned Index,
-                       bool Hidden) {
-  OS << "  .text\n";
-  OS << "  .align 2\n";
-  OS << "  .globl " << Name << "\n";
-  if (Hidden)
-    OS << "  .hidden " << Name << "\n";
-  OS << "  .type " << Name << ",%function\n";
-  OS << Name << ":\n";
-  // Plant [sp]=enter, [sp+8]=cpStackSize=0; keep x0-x7 / x30 for the caller.
-  OS << "  adr x9, .Lenter_" << Index << "\n";
-  OS << "  mov x10, #0\n";
-  OS << "  stp x9, x10, [sp, #-16]!\n";
-  OS << "  adrp x16, :got:CJ_MCC_N2CStub\n";
-  OS << "  ldr x16, [x16, :got_lo12:CJ_MCC_N2CStub]\n";
-  OS << "  br x16\n";
-  OS << ".Lenter_" << Index << ":\n";
-  OS << "  adrp x9, __cbc_exported_handles\n";
-  OS << "  add x9, x9, :lo12:__cbc_exported_handles\n";
-  OS << "  ldr x9, [x9, #" << (8u * Index) << "]\n";
-  OS << "  ldr x10, [x9, #8]\n";
-  OS << "  br x10\n";
-  OS << "  .size " << Name << ", .-" << Name << "\n";
-}
-
-std::string buildStubModuleAsm(const Triple &Host,
-                               ArrayRef<cbc::CBCExport> Exports,
-                               bool ForExecutable) {
+/// The trampoline table and the universal C2I stub (agents/c2_calls.md §6.3 of cbc-engine). Entry i is 16 bytes on
+/// both architectures; it captures an address inside itself and jumps to the universal stub, which turns it into the
+/// index of the export, loads the function handle the engine stored in __cbc_exported_handles[i] and jumps to its
+/// C2I entry (FuH + 8). No runtime stub is involved.
+std::string buildTableAsm(const Triple &Host,
+                          ArrayRef<const cbc::CBCExport *> Exports,
+                          bool ForExecutable) {
   std::string Asm;
   raw_string_ostream OS(Asm);
   bool IsAArch64 = Host.isAArch64();
+
+  OS << "  .text\n  .p2align 4\n  .hidden __cbc_universal_c2i\n"
+        "  .type __cbc_universal_c2i,@function\n__cbc_universal_c2i:\n";
+  if (IsAArch64) {
+    OS << "  bti c\n"
+          "  adrp x10, __cbc_tramp_begin\n"
+          "  add x10, x10, :lo12:__cbc_tramp_begin\n"
+          "  sub x9, x9, x10\n"
+          "  lsr x9, x9, #4\n"
+          "  adrp x10, __cbc_exported_handles\n"
+          "  add x10, x10, :lo12:__cbc_exported_handles\n"
+          "  ldr x9, [x10, x9, lsl #3]\n"
+          "  ldr x16, [x9, #8]\n"
+          "  br x16\n";
+  } else {
+    OS << "  endbr64\n"
+          "  leaq __cbc_tramp_begin(%rip), %r11\n"
+          "  subq %r11, %rax\n"
+          "  shrq $4, %rax\n"
+          "  leaq __cbc_exported_handles(%rip), %r11\n"
+          "  movq (%r11,%rax,8), %rax\n"
+          "  jmp *8(%rax)\n";
+  }
+  OS << "  .size __cbc_universal_c2i, .-__cbc_universal_c2i\n";
+
+  // Own section: --icf cannot merge entries, and the table is contiguous.
+  OS << "  .section .cbc.tramp,\"ax\",@progbits\n  .p2align 4\n"
+        "  .globl __cbc_tramp_begin\n  .hidden __cbc_tramp_begin\n"
+        "__cbc_tramp_begin:\n";
   for (unsigned I = 0, E = Exports.size(); I != E; ++I) {
-    const cbc::CBCExport &Ex = Exports[I];
-    StringRef Stub = elfStubName(Ex.name, ForExecutable);
+    const cbc::CBCExport &Ex = *Exports[I];
+    StringRef Sym = elfStubName(Ex.name, ForExecutable);
     bool Hidden =
         isAlwaysHiddenExport(Ex.name) || !(Ex.defaultVis || Ex.addressTaken);
-    if (IsAArch64)
-      appendAArch64Stub(OS, Stub, I, Hidden);
-    else
-      appendX86Stub(OS, Stub, I, Hidden);
+    OS << "  .p2align 4, 0xcc\n";
+    OS << "  .globl " << Sym << "\n";
+    if (Hidden)
+      OS << "  .hidden " << Sym << "\n";
+    OS << "  .type " << Sym << ",@function\n  .size " << Sym << ", 16\n";
+    OS << Sym << ":\n";
+    if (IsAArch64) {
+      OS << "  bti c\n"
+            "  adr x9, .\n"
+            "  b __cbc_universal_c2i\n"
+            "  nop\n";
+    } else {
+      OS << "  endbr64\n"
+            "  leaq 0(%rip), %rax\n"
+            "  jmp __cbc_universal_c2i\n";
+    }
   }
+  OS << "  .p2align 4, 0xcc\n  .globl __cbc_tramp_end\n  .hidden __cbc_tramp_end\n"
+        "__cbc_tramp_end:\n  .text\n";
   OS.flush();
   return Asm;
 }
@@ -195,7 +195,7 @@ std::string buildStubModuleAsm(const Triple &Host,
 /// ELF stub for CBC method `main` to `__cbc_entry`.
 std::unique_ptr<Module> buildWrapModule(LLVMContext &Ctx,
                                         const cbc::CBCLinkResult &Result,
-                                        bool ForExecutable) {
+                                        bool ForExecutable, bool Embed = true) {
   auto M = std::make_unique<Module>("cbc-wrap", Ctx);
   Triple Host = hostTripleFromCBC(Result.triple);
   M->setTargetTriple(Host);
@@ -204,6 +204,57 @@ std::unique_ptr<Module> buildWrapModule(LLVMContext &Ctx,
     error("CBC wrap: no method exports (missing __cbc_lib_start?)");
     return nullptr;
   }
+
+  Type *I8Ptr = PointerType::getUnqual(Ctx);
+  Type *I64 = Type::getInt64Ty(Ctx);
+  Type *I32 = Type::getInt32Ty(Ctx);
+  Type *Void = Type::getVoidTy(Ctx);
+
+  // The exports in the order the engine pairs them with trampolines: ascending definition offset (the order in
+  // which the file writer emitted the methods flagged EXPORTED).
+  SmallVector<const cbc::CBCExport *, 8> Exports;
+  for (const cbc::CBCExport &E : Result.exports)
+    Exports.push_back(&E);
+  llvm::stable_sort(Exports, [](const cbc::CBCExport *A, const cbc::CBCExport *B) {
+    return A->offset < B->offset;
+  });
+  const unsigned N = Exports.size();
+  ArrayType *HandlesTy = ArrayType::get(I8Ptr, N);
+
+  // Written by the engine at bind time, read by __cbc_universal_c2i.
+  auto *Handles = new GlobalVariable(
+      *M, HandlesTy, /*isConstant=*/false, GlobalValue::InternalLinkage,
+      Constant::getNullValue(HandlesTy), "__cbc_exported_handles");
+  Handles->setAlignment(Align(8));
+
+  // The table itself lives in module asm (section .cbc.tramp); IR sees its start only to describe it.
+  auto *TrampBegin = new GlobalVariable(
+      *M, Type::getInt8Ty(Ctx), /*isConstant=*/true,
+      GlobalValue::ExternalLinkage, nullptr, "__cbc_tramp_begin");
+  TrampBegin->setVisibility(GlobalValue::HiddenVisibility);
+  M->appendModuleInlineAsm(buildTableAsm(Host, Exports, ForExecutable));
+
+  // Host descriptor (CbcHostDescriptor in cbc-engine src/interpreter/trampolines.h).
+  constexpr uint32_t HostMagic = 0x48434243; // 'CBCH'
+  constexpr uint32_t HostAbi = 1;
+  StructType *HostTy = StructType::create(
+      Ctx, {I32, I32, I8Ptr, I32, I32, I8Ptr, I64}, "CbcHostDescriptor");
+  auto *Host_ = new GlobalVariable(
+      *M, HostTy, /*isConstant=*/false, GlobalValue::ExternalLinkage,
+      ConstantStruct::get(HostTy, {ConstantInt::get(I32, HostMagic),
+                                   ConstantInt::get(I32, HostAbi), TrampBegin,
+                                   ConstantInt::get(I32, 16),
+                                   ConstantInt::get(I32, N), Handles,
+                                   ConstantInt::get(I64, hashExports(Exports))}),
+      "__cbc_host");
+  Host_->setAlignment(Align(8));
+  // Local references to the descriptor must not be interposed by another image's exported `__cbc_host`.
+  auto *HostLocal = GlobalAlias::create(
+      HostTy, 0, GlobalValue::InternalLinkage, "__cbc_host.local", Host_, M.get());
+  
+
+  if (!Embed)
+    return M; // host-only: the application registers the CBC (engine_add_cbc_buffer)
 
   Constant *BlobInit = ConstantDataArray::get(
       Ctx, ArrayRef<uint8_t>(
@@ -215,88 +266,49 @@ std::unique_ptr<Module> buildWrapModule(LLVMContext &Ctx,
   Blob->setAlignment(Align(16));
   Blob->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
 
-  Type *I8Ptr = PointerType::getUnqual(Ctx);
-  Type *I64 = Type::getInt64Ty(Ctx);
-  Type *I32 = Type::getInt32Ty(Ctx);
-  Type *Void = Type::getVoidTy(Ctx);
+  StructType *DlsymTy = StructType::create(Ctx, {I8Ptr, I8Ptr}, "CbcDlsym");
 
-  // ExportedInfo: { ptr, i32, i32 } — 16 bytes on LP64.
-  StructType *ExportedInfoTy =
-      StructType::create(Ctx, {I8Ptr, I32, I32}, "ExportedInfo");
+  // CbcStatus engine_preset_in_host_library_resolver(CbcDlsym *, void *symbolLocation)
+  FunctionCallee HostResolver = M->getOrInsertFunction(
+      "engine_preset_in_host_library_resolver",
+      FunctionType::get(I32, {I8Ptr, I8Ptr}, false));
+  // CbcStatus engine_preset_in_executable_resolver(CbcDlsym *): a PIE cannot be dlopen'ed by path.
+  FunctionCallee ExeResolver = M->getOrInsertFunction(
+      "engine_preset_in_executable_resolver",
+      FunctionType::get(I32, {I8Ptr}, false));
+  // CbcStatus engine_add_cbc_buffer(const void *, size_t, CbcDlsym): the 16-byte struct travels as two pointer-sized
+  // scalars on both SysV x86-64 and AAPCS64.
+  FunctionCallee AddBuffer = M->getOrInsertFunction(
+      "engine_add_cbc_buffer",
+      FunctionType::get(I32, {I8Ptr, I64, I8Ptr, I8Ptr}, false));
+  FunctionCallee Load =
+      M->getOrInsertFunction("engine_load", FunctionType::get(I32, false));
+  // __cbc_lib_start is trampoline 0; the ELF is the caller that runs the static initialisation of its image. It is
+  // called through the table (not by name) so that another image's default-visibility export of the same name can
+  // never interpose.
+  FunctionType *LibStartTy = FunctionType::get(I64, false);
 
-  const unsigned N = Result.exports.size();
-  ArrayType *HandlesTy = ArrayType::get(I8Ptr, N);
-  ArrayType *InfosTy = ArrayType::get(ExportedInfoTy, N);
-
-  auto *Handles = new GlobalVariable(
-      *M, HandlesTy, /*isConstant=*/false, GlobalValue::InternalLinkage,
-      Constant::getNullValue(HandlesTy), "__cbc_exported_handles");
-  Handles->setAlignment(Align(8));
-
-  SmallVector<Constant *, 8> InfoElts;
-  for (unsigned I = 0; I < N; ++I) {
-    const cbc::CBCExport &E = Result.exports[I];
-    StringRef Stub = elfStubName(E.name, ForExecutable);
-    Function *Decl = Function::Create(exportFunctionType(Ctx, E),
-                                      GlobalValue::ExternalLinkage, Stub, *M);
-    bool Hidden =
-        isAlwaysHiddenExport(E.name) || !(E.defaultVis || E.addressTaken);
-    Decl->setVisibility(Hidden ? GlobalValue::HiddenVisibility
-                               : GlobalValue::DefaultVisibility);
-    // Body is module asm; keep as a declaration for IR references.
-    InfoElts.push_back(ConstantStruct::get(
-        ExportedInfoTy,
-        {Decl, ConstantInt::get(I32, E.offset), ConstantInt::get(I32, 0)}));
-  }
-  auto *Infos = new GlobalVariable(*M, InfosTy, /*isConstant=*/true,
-                                   GlobalValue::InternalLinkage,
-                                   ConstantArray::get(InfosTy, InfoElts),
-                                   "__cbc_exported_infos");
-  Infos->setAlignment(Align(8));
-
-  M->appendModuleInlineAsm(
-      buildStubModuleAsm(Host, Result.exports, ForExecutable));
-
-  StructType *DlInfoTy =
-      StructType::create(Ctx, {I8Ptr, I8Ptr, I8Ptr, I8Ptr}, "struct.Dl_info");
-
-  FunctionCallee Dladdr = M->getOrInsertFunction(
-      "dladdr",
-      FunctionType::get(I32, {I8Ptr, PointerType::getUnqual(Ctx)}, false));
-  FunctionCallee Realpath = M->getOrInsertFunction(
-      "realpath", FunctionType::get(I8Ptr, {I8Ptr, I8Ptr}, false));
-  FunctionCallee SetMainCbc = M->getOrInsertFunction(
-      "engine_set_main_cbc", FunctionType::get(Void, {I8Ptr}, false));
-  FunctionCallee LoadBuffer = M->getOrInsertFunction(
-      "engine_load_buffer",
-      FunctionType::get(I32, {I8Ptr, I64, I8Ptr, I32, I8Ptr, I8Ptr}, false));
-
-  // Global so libcbc-main can call it; DSO also registers it in .init_array.
+  // Global so libcbc-main can call it; DSO also registers it in .init_array. Hidden: every image has its own copy,
+  // and a default-visibility one would be interposed by the executable's (the .init_array entry of a library would
+  // run the executable's loader).
   Function *EmbedLoad = Function::Create(FunctionType::get(Void, false),
                                          GlobalValue::ExternalLinkage,
                                          "__cbc_embed_load", *M);
+  EmbedLoad->setVisibility(GlobalValue::HiddenVisibility);
   BasicBlock *BB = BasicBlock::Create(Ctx, "entry", EmbedLoad);
   IRBuilder<> B(BB);
 
-  AllocaInst *Info = B.CreateAlloca(DlInfoTy, nullptr, "info");
-  Value *EmbedPtr = EmbedLoad;
-  B.CreateCall(Dladdr, {EmbedPtr, Info});
-  Value *FnamePtr = B.CreateStructGEP(DlInfoTy, Info, 0);
-  Value *Fname = B.CreateLoad(I8Ptr, FnamePtr, "dli_fname");
-  Value *Resolved = B.CreateCall(
-      Realpath,
-      {Fname, ConstantPointerNull::get(cast<PointerType>(I8Ptr))}, "resolved");
-  Value *IsNull = B.CreateICmpEQ(
-      Resolved, ConstantPointerNull::get(cast<PointerType>(I8Ptr)));
-  Value *Path = B.CreateSelect(IsNull, Fname, Resolved, "load.name");
-
-  // Same path string for FindMain and engine_load_buffer identity.
-  B.CreateCall(SetMainCbc, {Path});
-
-  Value *BlobPtr = Blob;
-  Value *Len = ConstantInt::get(I64, Result.bytes.size());
-  Value *Count = ConstantInt::get(I32, N);
-  B.CreateCall(LoadBuffer, {BlobPtr, Len, Path, Count, Infos, Handles});
+  AllocaInst *Resolver = B.CreateAlloca(DlsymTy, nullptr, "resolver");
+  if (ForExecutable)
+    B.CreateCall(ExeResolver, {Resolver});
+  else
+    B.CreateCall(HostResolver, {Resolver, HostLocal});
+  Value *Ctx0 = B.CreateLoad(I8Ptr, B.CreateStructGEP(DlsymTy, Resolver, 0));
+  Value *Find = B.CreateLoad(I8Ptr, B.CreateStructGEP(DlsymTy, Resolver, 1));
+  B.CreateCall(AddBuffer, {Blob, ConstantInt::get(I64, Result.bytes.size()),
+                           Ctx0, Find});
+  B.CreateCall(Load);
+  B.CreateCall(LibStartTy, TrampBegin);
   B.CreateRetVoid();
 
   if (!ForExecutable) {
@@ -386,7 +398,7 @@ namespace lld {
 namespace cbc {
 
 bool emitSharedWrap(StringRef outputPath, const CBCLinkResult &result,
-                    ArrayRef<StringRef> hostSearchPaths) {
+                    ArrayRef<StringRef> hostSearchPaths, bool embed) {
   if (result.bytes.empty()) {
     error("CBC wrap: empty CBC payload");
     return false;
@@ -394,7 +406,7 @@ bool emitSharedWrap(StringRef outputPath, const CBCLinkResult &result,
 
   LLVMContext Ctx;
   std::unique_ptr<Module> M =
-      buildWrapModule(Ctx, result, /*ForExecutable=*/false);
+      buildWrapModule(Ctx, result, /*ForExecutable=*/false, embed);
   if (!M)
     return false;
   Triple Host = hostTripleFromCBC(result.triple);
@@ -420,8 +432,13 @@ bool emitSharedWrap(StringRef outputPath, const CBCLinkResult &result,
     push("-L");
     push(Dir);
   }
+  // The ELF is the CBC's host: the libraries its native symbols come from must be DT_NEEDED entries even when the
+  // ELF itself references nothing from them, and the trampoline table must never be unmapped.
+  push("-z");
+  push("nodelete");
+  push("--no-as-needed");
   push("-lcbcengine");
-  push("-l:libcangjie-runtime.so");
+  push("-lm");
   push("-ldl");
   appendAotDeps(Storage, result.aotDeps);
 
@@ -476,8 +493,10 @@ bool emitExecutableWrap(StringRef outputPath, const CBCLinkResult &result,
   }
   // -lcbc-main only on this deferred host link (never on ld.lld --cbc).
   push("-lcbc-main");
+  push("-Wl,-z,nodelete");
+  push("-Wl,--no-as-needed");
   push("-lcbcengine");
-  push("-l:libcangjie-runtime.so");
+  push("-lm");
   push("-ldl");
   appendAotDeps(Storage, result.aotDeps);
 

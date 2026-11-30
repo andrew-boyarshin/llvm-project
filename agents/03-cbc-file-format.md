@@ -1,5 +1,8 @@
 # 03 — The `.cbc` File: Byte-Exact Writer Specification
 
+> **Superseded in part by C2 (2026-11-30, see `29-c2-calls.md`):** method references, FOREIGN definitions and signature terms for C calls, and the `foreignLibs` / `aot_deps` header slots are no longer written for ClangCBC; see 29 §2.
+
+
 This is the specification `CBCObjectWriter` (`05-llvm-core-changes.md` §4) implements.
 It merges what the engine reads (`src/engine/engine.cpp:103-172`,
 `src/engine/decode/reader.cpp`, `src/engine/decode/decoder.cpp`, `src/engine/terms.cpp`)

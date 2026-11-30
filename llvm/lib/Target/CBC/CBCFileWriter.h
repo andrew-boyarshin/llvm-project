@@ -14,9 +14,13 @@ struct CBCCompiledMethod {
   std::vector<uint8_t> Code;
   /// Byte offsets of state points (the instruction after each call).
   std::vector<uint32_t> StatePoints;
-  /// 'i' or 'f' per parameter. Non-float results use the I64 term, matching calls.
-  std::string Params;
-  bool RetFloat = false;
+  /// Operands of `call.c` / `ld.fnptr` that name a function: the 5 placeholder bytes at `Offset` of `Code` are
+  /// replaced by the string-pool offset of `Name` (as a padded ULEB) when the file is written.
+  struct NameReloc {
+    uint32_t Offset = 0;
+    std::string Name;
+  };
+  std::vector<NameReloc> NameRelocs;
   bool DefaultVis = false;
   bool AddressTaken = false;
   bool VarArg = false;
@@ -46,25 +50,6 @@ struct CBCExport {
   uint32_t Offset = 0; // pool Offset<MethodDefinition>
   bool DefaultVis = false;
   bool AddressTaken = false;
-  bool VarArg = false;
-  std::string Params; // 'i'/'f'
-  bool RetFloat = false;
-  unsigned MaxCalleeStackArgs = 0;
-};
-
-/// A method reference of ABI kind C (every ClangCBC method is C-ABI). `Native`
-/// ones are declarations resolved by the dynamic loader: they become FOREIGN
-/// method definitions with a linkage name.
-struct CBCNativeCallee {
-  std::string Name;
-  bool Native = true;
-  /// Argument classes in call order: 'i' integer register, 'f' float register,
-  /// '.' marks the start of the variadic arguments (the engine's variadic label).
-  std::string Params;
-  bool RetFloat = false;
-  /// Method reference that only carries a signature (the target of a
-  /// `call.indirect`). It has no definition and no name.
-  bool Synthetic = false;
 };
 
 struct CBCImageInfo {
@@ -85,7 +70,6 @@ struct CBCFileBuildResult {
 /// AotDeps is a ':'-separated list of native library names (without lib/ .so).
 /// When RequireLibStart is true, `__cbc_lib_start` must exist and is placed first.
 CBCFileBuildResult buildCBCFile(ArrayRef<CBCCompiledMethod> Methods,
-                                ArrayRef<CBCNativeCallee> Natives = {},
                                 CBCImageInfo Image = {},
                                 StringRef AotDeps = {},
                                 bool RequireLibStart = false);

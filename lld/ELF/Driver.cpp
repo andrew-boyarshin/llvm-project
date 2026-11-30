@@ -1542,6 +1542,8 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
   ctx.arg.dependencyFile = args.getLastArgValue(OPT_dependency_file);
   ctx.arg.cbcMode = args.hasArg(OPT_cbc);
   ctx.arg.cbcCrt = args.getLastArgValue(OPT_crt);
+  ctx.arg.cbcHostOnly = args.hasArg(OPT_cbc_host_only);
+  ctx.arg.cbcEmit = args.getLastArgValue(OPT_cbc_emit);
   if (!ctx.arg.cbcMode) {
     if (args.hasArg(OPT_crt))
       ErrAlways(ctx) << "--crt may only be used with --cbc";
@@ -3488,8 +3490,22 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
     cbc::CBCLinkResult Result;
     if (!cbc::linkToMemory(req, Result))
       return;
+    if (!ctx.arg.cbcEmit.empty()) {
+      std::error_code EC;
+      raw_fd_ostream CbcOut(ctx.arg.cbcEmit, EC, sys::fs::OF_None);
+      if (EC) {
+        Err(ctx) << "CBC: cannot write " << ctx.arg.cbcEmit << ": " << EC.message();
+        return;
+      }
+      CbcOut.write(Result.bytes.data(), Result.bytes.size());
+    }
+    if (ctx.arg.cbcHostOnly && !WantShared) {
+      Err(ctx) << "CBC: --cbc-host-only requires -shared";
+      return;
+    }
     if (WantShared) {
-      if (!cbc::emitSharedWrap(ctx.arg.outputFile, Result, ctx.arg.searchPaths))
+      if (!cbc::emitSharedWrap(ctx.arg.outputFile, Result, ctx.arg.searchPaths,
+                               /*embed=*/!ctx.arg.cbcHostOnly))
         return;
     } else {
       if (!Result.hasMain) {

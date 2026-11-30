@@ -1,6 +1,5 @@
 #include "CBCISelLowering.h"
 #include "CBC.h"
-#include "CBCCallInfo.h"
 #include "MCTargetDesc/CBCEncoding.h"
 #include "CBCSubtarget.h"
 #include "CBCTargetMachine.h"
@@ -18,6 +17,125 @@ using namespace llvm;
 
 #define DEBUG_TYPE "cbc-lower"
 
+namespace {
+
+constexpr MCPhysReg X64IntRegs[] = {CBC::IR1, CBC::IR2, CBC::IR3, CBC::IR4, CBC::IR5, CBC::IR6};
+constexpr MCPhysReg A64IntRegs[] = {CBC::IR1, CBC::IR2, CBC::IR3, CBC::IR4,
+                                    CBC::IR5, CBC::IR6, CBC::IR7, CBC::IR8};
+constexpr MCPhysReg FpRegs[]     = {CBC::FR0, CBC::FR1, CBC::FR2, CBC::FR3,
+                                    CBC::FR4, CBC::FR5, CBC::FR6, CBC::FR7};
+
+/// The second half of a split value (an `i128` is two `i64` parts) is placed where the first half decided: the
+/// first call records the placement of the pair in the pending list, the last call completes it.
+void addPendingTail(CCState &State, unsigned ValNo, MVT ValVT, MVT LocVT,
+                    CCValAssign::LocInfo LocInfo) {
+  SmallVectorImpl<CCValAssign> &Pending = State.getPendingLocs();
+  CCValAssign First = Pending.pop_back_val();
+  if (First.isRegLoc())
+    State.addLoc(CCValAssign::getReg(ValNo, ValVT, First.getLocReg(), LocVT, LocInfo));
+  else
+    State.addLoc(CCValAssign::getMem(ValNo, ValVT, First.getLocMemOffset(), LocVT, LocInfo));
+}
+
+} // namespace
+
+/// System V x86-64 `__int128`: two consecutive integer registers when two are left, otherwise both halves go on
+/// the stack at 16-byte alignment (the remaining registers stay available to later arguments).
+static bool CC_CBC_Int128_X64(unsigned ValNo, MVT ValVT, MVT LocVT,
+                              CCValAssign::LocInfo LocInfo,
+                              ISD::ArgFlagsTy ArgFlags, CCState &State) {
+  if (!ArgFlags.isSplit() && !ArgFlags.isSplitEnd())
+    return false; // an ordinary i64: the next rules
+  if (ArgFlags.isSplitEnd()) {
+    addPendingTail(State, ValNo, ValVT, LocVT, LocInfo);
+    return true;
+  }
+  unsigned Idx = State.getFirstUnallocated(X64IntRegs);
+  if (Idx + 2 <= std::size(X64IntRegs)) {
+    MCRegister Lo = State.AllocateReg(X64IntRegs[Idx]);
+    MCRegister Hi = State.AllocateReg(X64IntRegs[Idx + 1]);
+    State.addLoc(CCValAssign::getReg(ValNo, ValVT, Lo, LocVT, LocInfo));
+    State.getPendingLocs().push_back(CCValAssign::getReg(ValNo, ValVT, Hi, LocVT, LocInfo));
+  } else {
+    int64_t Off = State.AllocateStack(16, Align(16));
+    State.addLoc(CCValAssign::getMem(ValNo, ValVT, Off, LocVT, LocInfo));
+    State.getPendingLocs().push_back(CCValAssign::getMem(ValNo, ValVT, Off + 8, LocVT, LocInfo));
+  }
+  return true;
+}
+
+/// AAPCS64 `__int128`: the next even/odd register pair, or the stack at 16-byte alignment with every remaining
+/// integer register marked used.
+static bool CC_CBC_Int128_A64(unsigned ValNo, MVT ValVT, MVT LocVT,
+                              CCValAssign::LocInfo LocInfo,
+                              ISD::ArgFlagsTy ArgFlags, CCState &State) {
+  if (!ArgFlags.isSplit() && !ArgFlags.isSplitEnd())
+    return false; // an ordinary i64: the next rules
+  if (ArgFlags.isSplitEnd()) {
+    addPendingTail(State, ValNo, ValVT, LocVT, LocInfo);
+    return true;
+  }
+  unsigned Idx = State.getFirstUnallocated(A64IntRegs);
+  if (Idx % 2)
+    ++Idx; // skip one register: the pair starts at an even register
+  if (Idx + 2 <= std::size(A64IntRegs)) {
+    for (unsigned I = 0; I < Idx; ++I)
+      State.AllocateReg(A64IntRegs[I]); // mark the skipped register used
+    MCRegister Lo = State.AllocateReg(A64IntRegs[Idx]);
+    MCRegister Hi = State.AllocateReg(A64IntRegs[Idx + 1]);
+    State.addLoc(CCValAssign::getReg(ValNo, ValVT, Lo, LocVT, LocInfo));
+    State.getPendingLocs().push_back(CCValAssign::getReg(ValNo, ValVT, Hi, LocVT, LocInfo));
+  } else {
+    for (MCPhysReg R : A64IntRegs)
+      State.AllocateReg(R);
+    int64_t Off = State.AllocateStack(16, Align(16));
+    State.addLoc(CCValAssign::getMem(ValNo, ValVT, Off, LocVT, LocInfo));
+    State.getPendingLocs().push_back(CCValAssign::getMem(ValNo, ValVT, Off + 8, LocVT, LocInfo));
+  }
+  return true;
+}
+
+/// AAPCS64 composite passed as an array of scalars (HFA, or up to 16 bytes of integers): every member in
+/// consecutive registers of its class, otherwise the whole block on the stack and the class's registers are
+/// used up. Members are collected until the last one arrives.
+static bool CC_CBC_Block_A64(unsigned ValNo, MVT ValVT, MVT LocVT,
+                             CCValAssign::LocInfo LocInfo,
+                             ISD::ArgFlagsTy ArgFlags, CCState &State) {
+  SmallVectorImpl<CCValAssign> &Pending = State.getPendingLocs();
+  Pending.push_back(CCValAssign::getPending(ValNo, ValVT, LocVT, LocInfo));
+  if (!ArgFlags.isInConsecutiveRegsLast())
+    return true;
+  // All members have arrived.
+  bool Float = LocVT.isFloatingPoint();
+  ArrayRef<MCPhysReg> Regs = Float ? ArrayRef<MCPhysReg>(FpRegs) : ArrayRef<MCPhysReg>(A64IntRegs);
+  unsigned Idx = State.getFirstUnallocated(Regs);
+  unsigned N = Pending.size();
+  if (!Float && ArgFlags.getNonZeroOrigAlign() >= Align(16) && Idx % 2) {
+    ++Idx; // 16-byte aligned integer composite: even register
+  }
+  SmallVector<CCValAssign, 4> Members(Pending.begin(), Pending.end());
+  Pending.clear();
+  if (Idx + N <= Regs.size()) {
+    for (unsigned I = 0; I < Idx; ++I)
+      State.AllocateReg(Regs[I]);
+    for (CCValAssign &M : Members) {
+      MCRegister R = State.AllocateReg(Regs[Idx++]);
+      State.addLoc(CCValAssign::getReg(M.getValNo(), M.getValVT(), R, M.getLocVT(), M.getLocInfo()));
+    }
+    return true;
+  }
+  for (MCPhysReg R : Regs)
+    State.AllocateReg(R);
+  if (Float && LocVT == MVT::f32)
+    report_fatal_error("CBC: a homogeneous aggregate of float members passed on the stack is not supported");
+  int64_t Off = State.AllocateStack(8 * N, Align(ArgFlags.getNonZeroOrigAlign() >= Align(16) ? 16 : 8));
+  for (CCValAssign &M : Members) {
+    State.addLoc(CCValAssign::getMem(M.getValNo(), M.getValVT(), Off, M.getLocVT(), M.getLocInfo()));
+    Off += 8;
+  }
+  return true;
+}
+
 #define GET_CALLING_CONV_IMPL
 #include "CBCGenCallingConv.inc"
 
@@ -30,6 +148,10 @@ CBCTargetLowering::CBCTargetLowering(const TargetMachine &TM,
   addRegisterClass(MVT::f32, &CBC::FPRRegClass);
   addRegisterClass(MVT::f64, &CBC::FPRRegClass);
   computeRegisterProperties(STI.getRegisterInfo());
+  // compiler-rt is linked as IR before code generation, so a libcall that only instruction selection introduces
+  // (i128 division, conversions) cannot be resolved: have the IR passes expand everything wider than 64 bits.
+  setMaxDivRemBitWidthSupported(64);
+  setMaxLargeFPConvertBitWidthSupported(64);
   setBooleanContents(ZeroOrOneBooleanContent);
   for (MVT VT : {MVT::i32, MVT::i64, MVT::f32, MVT::f64}) {
     setOperationAction(ISD::LOAD, VT, Legal);
@@ -150,9 +272,10 @@ SDValue CBCTargetLowering::LowerReturn(
   SmallVector<CCValAssign, 4> RVLocs;
   CCState CCInfo(CallConv, IsVarArg, DAG.getMachineFunction(), RVLocs,
                  *DAG.getContext());
-  CCInfo.AnalyzeReturn(Outs, RetCC_CBC);
+  CCInfo.AnalyzeReturn(Outs, IsAArch64 ? RetCC_CBC_A64 : RetCC_CBC_X64);
   SDValue Glue;
   bool HasIR1 = false, HasIR2 = false, HasFR0 = false, HasFR1 = false;
+  bool HasFR2 = false, HasFR3 = false;
   if (RVLocs.empty()) {
     Chain = DAG.getCopyToReg(Chain, DL, CBC::IR1,
                              DAG.getConstant(0, DL, MVT::i64), Glue);
@@ -172,7 +295,12 @@ SDValue CBCTargetLowering::LowerReturn(
       HasFR0 = true;
     else if (R == CBC::FR1)
       HasFR1 = true;
+    else if (R == CBC::FR2)
+      HasFR2 = true;
+    else if (R == CBC::FR3)
+      HasFR3 = true;
   }
+  bool FourFloats = HasFR2 || HasFR3; // (FR2/FR3 only exist on AArch64)
   bool FloatRet = !RVLocs.empty() && RVLocs[0].getLocReg() == CBC::FR0;
   // RET/FRET Use both result regs; define any unused half so copies into the
   // second register are not DCE'd for two-register aggregates.
@@ -187,6 +315,14 @@ SDValue CBCTargetLowering::LowerReturn(
                                DAG.getConstantFP(0.0, DL, MVT::f64), Glue);
       Glue = Chain.getValue(1);
     }
+    if (FourFloats) {
+      for (auto [Has, R] : {std::pair(HasFR2, CBC::FR2), std::pair(HasFR3, CBC::FR3)}) {
+        if (Has)
+          continue;
+        Chain = DAG.getCopyToReg(Chain, DL, R, DAG.getConstantFP(0.0, DL, MVT::f64), Glue);
+        Glue = Chain.getValue(1);
+      }
+    }
   } else {
     if (!HasIR1) {
       Chain = DAG.getCopyToReg(Chain, DL, CBC::IR1,
@@ -199,40 +335,15 @@ SDValue CBCTargetLowering::LowerReturn(
       Glue = Chain.getValue(1);
     }
   }
-  SmallVector<SDValue, 2> RetOps(1, Chain);
+  // Every register that carries the result is a use of the return (see RET in CBCInstrInfo.td).
+  SmallVector<SDValue, 8> RetOps;
+  for (CCValAssign &VA : RVLocs)
+    RetOps.push_back(DAG.getTargetConstant(VA.getLocReg(), DL, MVT::i32));
+  RetOps.push_back(Chain);
   if (Glue.getNode())
     RetOps.push_back(Glue);
   unsigned Opc = FloatRet ? CBC::FRET : CBC::RET;
   return SDValue(DAG.getMachineNode(Opc, DL, MVT::Other, RetOps), 0);
-}
-
-/// The engine places ClangCBC call arguments itself (MethodAbiKind::C) and
-/// cannot see `byval` aggregates or `i128` in a lowered signature, which would
-/// look like plain I64 words. Anything it does not model is rejected here.
-template <typename ArgT>
-static bool rejectUnsupportedArgs(SelectionDAG &DAG, const SDLoc &DL,
-                                  const SmallVectorImpl<ArgT> &Args,
-                                  StringRef Where, StringRef Callee) {
-  for (const ArgT &A : Args) {
-    const char *What = nullptr;
-    if (A.Flags.isByVal())
-      What = "by-value (byval) aggregate parameters";
-    else if (A.Flags.isSplit())
-      What = "parameters wider than 64 bits (such as __int128)";
-    if (!What)
-      continue;
-    std::string Msg =
-        (Twine("CBC does not support ") + What + " in " + Where +
-         (Callee.empty() ? Twine() : Twine(" of '") + Callee + "'") +
-         " (function '" + DAG.getMachineFunction().getName() + "')")
-            .str();
-    // A DiagnosticInfoUnsupported is only a warning-like error under LTO: lld
-    // prints it and still writes an executable that crashes at run time. Fail
-    // the compilation cleanly instead, as CBCRejectUnsupportedIR does.
-    report_fatal_error(StringRef(Msg), /*GenCrashDiag=*/false);
-    return true;
-  }
-  return false;
 }
 
 SDValue CBCTargetLowering::LowerCall(CallLoweringInfo &CLI,
@@ -240,19 +351,6 @@ SDValue CBCTargetLowering::LowerCall(CallLoweringInfo &CLI,
   SelectionDAG &DAG = CLI.DAG;
   SDLoc DL = CLI.DL;
   CLI.IsTailCall = false;
-  {
-    StringRef Name;
-    if (auto *G = dyn_cast<GlobalAddressSDNode>(CLI.Callee))
-      Name = G->getGlobal()->getName();
-    else if (auto *E = dyn_cast<ExternalSymbolSDNode>(CLI.Callee))
-      Name = E->getSymbol() ? E->getSymbol() : "";
-    if (rejectUnsupportedArgs(DAG, DL, CLI.Outs, "a call", Name)) {
-      // Keep going with a well-formed (but unused) result; the diagnostic is an error.
-      for (const ISD::InputArg &In : CLI.Ins)
-        InVals.push_back(DAG.getUNDEF(In.VT));
-      return CLI.Chain;
-    }
-  }
   SmallVector<CCValAssign, 16> ArgLocs;
   CCState CCInfo(CLI.CallConv, CLI.IsVarArg, DAG.getMachineFunction(), ArgLocs,
                  *DAG.getContext());
@@ -260,18 +358,57 @@ SDValue CBCTargetLowering::LowerCall(CallLoweringInfo &CLI,
 
   SDValue Chain = CLI.Chain;
   SDValue Glue;
-  std::string Params;
-  // Lowered signature and the source Location of every argument (CBCCallInfo.h).
-  SmallVector<int, 16> SigKinds;
-  SmallVector<unsigned, 16> Locs;
+  SmallVector<unsigned, 12> ArgRegs; // physical registers that carry arguments
   MachineRegisterInfo &MRI = DAG.getMachineFunction().getRegInfo();
   for (unsigned I = 0; I != ArgLocs.size(); ++I) {
     CCValAssign &VA = ArgLocs[I];
     SDValue Val = CLI.OutVals[I];
-    if (CLI.IsVarArg && I == CLI.NumFixedArgs)
-      SigKinds.push_back(CBCCall::SigVarArgLabel);
-    SigKinds.push_back(VA.getLocVT().isFloatingPoint() ? CBCCall::SigFloat
-                                                         : CBCCall::SigInt);
+    if (VA.isMemLoc() && CLI.Outs[I].Flags.isByVal()) {
+      // The aggregate is copied word by word into the outgoing slots; Val is the address of the source.
+      unsigned Size = CLI.Outs[I].Flags.getByValSize();
+      unsigned Slot = VA.getLocMemOffset() / 8;
+      unsigned Words = (Size + 7) / 8;
+      auto *Info = DAG.getMachineFunction().getInfo<CBCMachineFunctionInfo>();
+      Info->MaxOutgoingSlots = std::max(Info->MaxOutgoingSlots, Slot + Words);
+      for (unsigned W = 0; W != Words; ++W) {
+        unsigned Off = W * 8, Left = Size - Off;
+        SDValue Word;
+        if (Left >= 8) {
+          Word = DAG.getLoad(MVT::i64, DL, Chain,
+                             DAG.getNode(ISD::ADD, DL, MVT::i64, Val,
+                                         DAG.getConstant(Off, DL, MVT::i64)),
+                             MachinePointerInfo());
+          Chain = Word.getValue(1);
+        } else {
+          // The last, partial word: assemble exactly `Left` bytes so nothing past the object is read.
+          Word = DAG.getConstant(0, DL, MVT::i64);
+          unsigned Done = 0;
+          for (unsigned Piece : {4u, 2u, 1u}) {
+            if (Left - Done < Piece)
+              continue;
+            MVT PT = Piece == 4 ? MVT::i32 : Piece == 2 ? MVT::i16 : MVT::i8;
+            SDValue Part = DAG.getExtLoad(
+                ISD::ZEXTLOAD, DL, MVT::i64, Chain,
+                DAG.getNode(ISD::ADD, DL, MVT::i64, Val,
+                            DAG.getConstant(Off + Done, DL, MVT::i64)),
+                MachinePointerInfo(), PT);
+            Chain = Part.getValue(1);
+            if (Done)
+              Part = DAG.getNode(ISD::SHL, DL, MVT::i64, Part,
+                                 DAG.getConstant(8 * Done, DL, MVT::i64));
+            Word = DAG.getNode(ISD::OR, DL, MVT::i64, Word, Part);
+            Done += Piece;
+          }
+        }
+        Register VReg = MRI.createVirtualRegister(&CBC::GPRRegClass);
+        Chain = DAG.getCopyToReg(Chain, DL, VReg, Word);
+        SDValue Ops[] = {DAG.getRegister(VReg, MVT::i64),
+                         DAG.getTargetConstant(Slot + W, DL, MVT::i64), Chain};
+        Chain = SDValue(DAG.getMachineNode(CBC::STU64, DL, MVT::Other, Ops), 0);
+      }
+      Glue = SDValue();
+      continue;
+    }
     if (VA.isMemLoc()) {
       if (Val.getValueType() == MVT::i32)
         Val = DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i64, Val);
@@ -286,7 +423,6 @@ SDValue CBCTargetLowering::LowerCall(CallLoweringInfo &CLI,
       // while the store depends on the copy.
       Chain = DAG.getCopyToReg(Chain, DL, VReg, Val);
       unsigned Slot = VA.getLocMemOffset() / 8;
-      Locs.push_back(CBCCall::slotLoc(Slot));
       auto *Info =
           DAG.getMachineFunction().getInfo<CBCMachineFunctionInfo>();
       Info->MaxOutgoingSlots = std::max(Info->MaxOutgoingSlots, Slot + 1);
@@ -296,10 +432,7 @@ SDValue CBCTargetLowering::LowerCall(CallLoweringInfo &CLI,
       Glue = SDValue();
       continue;
     }
-    Params.push_back(VA.getLocVT().isFloatingPoint() ? 'f' : 'i');
-    Locs.push_back(VA.getLocVT().isFloatingPoint()
-                       ? CBCCall::floatRegLoc(cbcEncodeReg(VA.getLocReg()))
-                       : CBCCall::intRegLoc(cbcEncodeReg(VA.getLocReg())));
+    ArgRegs.push_back(VA.getLocReg());
     Chain = DAG.getCopyToReg(Chain, DL, VA.getLocReg(), CLI.OutVals[I], Glue);
     Glue = Chain.getValue(1);
   }
@@ -346,20 +479,16 @@ SDValue CBCTargetLowering::LowerCall(CallLoweringInfo &CLI,
     return Addr.getValue(2);
   }
 
-  bool RetFloat = !CLI.Ins.empty() && CLI.Ins[0].VT.isFloatingPoint();
+  // The call names only its callee: the engine does not place or move arguments, it enters the callee with the
+  // registers and stack slots LLVM filled in. The register arguments become implicit uses in
+  // AdjustInstrPostInstrSelection (the operand list is their classes, 1 = float).
   SmallVector<SDValue, 8> Ops;
   Ops.push_back(Callee);
-  Ops.push_back(DAG.getTargetConstant(Params.size(), DL, MVT::i32));
-  for (char K : Params)
-    Ops.push_back(DAG.getTargetConstant(K == 'f' ? 1 : 0, DL, MVT::i32));
-  Ops.push_back(DAG.getTargetConstant(RetFloat ? 1 : 0, DL, MVT::i32));
-  // Lowered signature and argument locations for the engine (CBCCallInfo.h).
-  Ops.push_back(DAG.getTargetConstant(SigKinds.size(), DL, MVT::i32));
-  for (int K : SigKinds)
-    Ops.push_back(DAG.getTargetConstant(K, DL, MVT::i32));
-  Ops.push_back(DAG.getTargetConstant(Locs.size(), DL, MVT::i32));
-  for (unsigned L : Locs)
-    Ops.push_back(DAG.getTargetConstant(L, DL, MVT::i32));
+  Ops.push_back(DAG.getTargetConstant(ArgRegs.size(), DL, MVT::i32));
+  for (unsigned R : ArgRegs)
+    Ops.push_back(DAG.getTargetConstant(R, DL, MVT::i32));
+  // Outgoing stack words of this call (the engine copies exactly these to a native callee).
+  Ops.push_back(DAG.getTargetConstant((CCInfo.getStackSize() + 7) / 8, DL, MVT::i32));
   const uint32_t *Mask =
       DAG.getSubtarget().getRegisterInfo()->getCallPreservedMask(
           DAG.getMachineFunction(), CLI.CallConv);
@@ -378,8 +507,9 @@ SDValue CBCTargetLowering::LowerCall(CallLoweringInfo &CLI,
   unsigned IntRet = 0, FloatRetN = 0;
   for (const ISD::InputArg &In : CLI.Ins) {
     Register Reg;
+    static const MCPhysReg FRets[] = {CBC::FR0, CBC::FR1, CBC::FR2, CBC::FR3};
     if (In.VT.isFloatingPoint())
-      Reg = FloatRetN++ == 0 ? CBC::FR0 : CBC::FR1;
+      Reg = FRets[FloatRetN++]; // CanLowerReturn limits the count per flavour
     else
       Reg = IntRet++ == 0 ? CBC::IR1 : CBC::IR2;
     SDValue V = DAG.getCopyFromReg(Chain, DL, Reg, In.VT, Glue);
@@ -392,30 +522,22 @@ SDValue CBCTargetLowering::LowerCall(CallLoweringInfo &CLI,
 
 void CBCTargetLowering::AdjustInstrPostInstrSelection(MachineInstr &MI,
                                                       SDNode *) const {
+  if (MI.getOpcode() == CBC::RET || MI.getOpcode() == CBC::FRET) {
+    for (unsigned I = 0, N = MI.getNumOperands(); I != N; ++I)
+      if (MI.getOperand(I).isImm())
+        MI.addOperand(MachineOperand::CreateReg(MI.getOperand(I).getImm(), /*isDef=*/false, /*isImp=*/true));
+    return;
+  }
   if ((MI.getOpcode() != CBC::CALL && MI.getOpcode() != CBC::CALL_INDIRECT) ||
       MI.getNumOperands() < 2 || !MI.getOperand(1).isImm())
     return;
   unsigned N = MI.getOperand(1).getImm();
-  static const MCPhysReg IRegs[] = {CBC::IR1, CBC::IR2, CBC::IR3, CBC::IR4,
-                                    CBC::IR5, CBC::IR6, CBC::IR7, CBC::IR8};
-  static const MCPhysReg FRegs[] = {CBC::FR0, CBC::FR1, CBC::FR2, CBC::FR3,
-                                    CBC::FR4, CBC::FR5, CBC::FR6, CBC::FR7};
-  unsigned IReg = 0, FReg = 0;
-  for (unsigned I = 0; I < N && 2 + I < MI.getNumOperands(); ++I) {
-    bool FP = MI.getOperand(2 + I).isImm() && MI.getOperand(2 + I).getImm();
-    MCPhysReg R = FP ? FRegs[FReg++] : IRegs[IReg++];
-    MI.addOperand(MachineOperand::CreateReg(R, /*isDef=*/false, /*isImp=*/true));
-  }
-  bool RetFloat = false;
-  unsigned RetIdx = 2 + N;
-  if (RetIdx < MI.getNumOperands() && MI.getOperand(RetIdx).isImm())
-    RetFloat = MI.getOperand(RetIdx).getImm() != 0;
-  MI.addOperand(MachineOperand::CreateReg(RetFloat ? CBC::FR0 : CBC::IR1,
-                                          /*isDef=*/true, /*isImp=*/true));
-  MI.addOperand(MachineOperand::CreateReg(CBC::IR2, /*isDef=*/true,
-                                          /*isImp=*/true));
-  MI.addOperand(MachineOperand::CreateReg(CBC::FR1, /*isDef=*/true,
-                                          /*isImp=*/true));
+  for (unsigned I = 0; I < N && 2 + I < MI.getNumOperands(); ++I)
+    MI.addOperand(MachineOperand::CreateReg(
+        MI.getOperand(2 + I).getImm(), /*isDef=*/false, /*isImp=*/true));
+  // Results: IR1, IR2, FR0, FR1 (the host C convention; LowerCall reads the ones its type needs).
+  for (MCPhysReg R : {CBC::IR1, CBC::IR2, CBC::FR0, CBC::FR1, CBC::FR2, CBC::FR3})
+    MI.addOperand(MachineOperand::CreateReg(R, /*isDef=*/true, /*isImp=*/true));
 }
 
 SDValue CBCTargetLowering::LowerFormalArguments(
@@ -429,13 +551,19 @@ SDValue CBCTargetLowering::LowerFormalArguments(
   if (!Ins.empty() && Ins[0].Flags.isSRet() &&
       !MF.getFunction().hasStructRetAttr())
     MF.getInfo<CBCMachineFunctionInfo>()->DemotedSRet = true;
-  if (rejectUnsupportedArgs(DAG, DL, Ins, "the parameters", "")) {
-    for (const ISD::InputArg &In : Ins)
-      InVals.push_back(DAG.getUNDEF(In.VT));
-    return Chain;
-  }
   for (unsigned I = 0; I != ArgLocs.size(); ++I) {
     CCValAssign &VA = ArgLocs[I];
+    if (VA.isMemLoc() && Ins[I].Flags.isByVal()) {
+      // The parameter is the address of the caller's copy: the incoming stack arguments are the caller's
+      // outgoing slots, which the callee may modify (they are dead after the call).
+      Register TailV = MF.getRegInfo().createVirtualRegister(&CBC::GPRRegClass);
+      MF.getRegInfo().addLiveIn(TailReg, TailV);
+      SDValue Tail = DAG.getCopyFromReg(Chain, DL, TailV, MVT::i64);
+      InVals.push_back(DAG.getNode(ISD::ADD, DL, MVT::i64, Tail,
+                                   DAG.getConstant(VA.getLocMemOffset(), DL, MVT::i64)));
+      Chain = Tail.getValue(1);
+      continue;
+    }
     if (VA.isMemLoc()) {
       if (!MF.front().isLiveIn(TailReg))
         MF.front().addLiveIn(TailReg);
@@ -704,7 +832,7 @@ bool CBCTargetLowering::CanLowerReturn(
     const Type *) const {
   SmallVector<CCValAssign, 16> RVLocs;
   CCState CCInfo(CallConv, IsVarArg, MF, RVLocs, Context);
-  return CCInfo.CheckReturn(Outs, RetCC_CBC);
+  return CCInfo.CheckReturn(Outs, IsAArch64 ? RetCC_CBC_A64 : RetCC_CBC_X64);
 }
 
 static unsigned allocaAlignLog(uint64_t Align) {

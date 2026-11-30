@@ -34,6 +34,40 @@ public:
   EmitInstrWithCustomInserter(MachineInstr &MI,
                               MachineBasicBlock *MBB) const override;
   SDValue LowerOperation(SDValue Op, SelectionDAG &DAG) const override;
+  /// AAPCS64: an array of scalars (HFA or small composite) occupies consecutive registers or none.
+  bool functionArgumentNeedsConsecutiveRegisters(
+      Type *Ty, CallingConv::ID CallConv, bool IsVarArg,
+      const DataLayout &DL) const override {
+    return IsAArch64 && Ty->isArrayTy();
+  }
+
+  /// x86-64: a `{float, float}` aggregate travels as one `<2 x float>` in the low half of an SSE register. CBC has no
+  /// vectors, so such a value is one 64-bit floating-point register that holds both floats.
+  MVT getRegisterTypeForCallingConv(LLVMContext &Context, CallingConv::ID CC,
+                                    EVT VT) const override {
+    if (VT == MVT::v2f32)
+      return MVT::f64;
+    return TargetLowering::getRegisterTypeForCallingConv(Context, CC, VT);
+  }
+  unsigned getNumRegistersForCallingConv(LLVMContext &Context,
+                                         CallingConv::ID CC,
+                                         EVT VT) const override {
+    if (VT == MVT::v2f32)
+      return 1;
+    return TargetLowering::getNumRegistersForCallingConv(Context, CC, VT);
+  }
+  unsigned getVectorTypeBreakdownForCallingConv(
+      LLVMContext &Context, CallingConv::ID CC, EVT VT, EVT &IntermediateVT,
+      unsigned &NumIntermediates, MVT &RegisterVT) const override {
+    if (VT == MVT::v2f32) {
+      IntermediateVT = RegisterVT = MVT::f64;
+      NumIntermediates = 1;
+      return 1;
+    }
+    return TargetLowering::getVectorTypeBreakdownForCallingConv(
+        Context, CC, VT, IntermediateVT, NumIntermediates, RegisterVT);
+  }
+
   bool CanLowerReturn(CallingConv::ID CallConv, MachineFunction &MF,
                       bool IsVarArg, const SmallVectorImpl<ISD::OutputArg> &Outs,
                       LLVMContext &Context, const Type *RetTy) const override;

@@ -76,16 +76,29 @@ void __cbc_check_host(void) {
   char u[390];
   u64 i = 0;
   char *machine;
+  const char *want;
   while (i < 390) {
     u[i] = 0;
     i = i + 1;
   }
   if (uname(u) != 0)
     _exit(127);
+  /* utsname is five 65-byte fields on both glibc and bionic: sysname,
+     nodename, release, version, machine. */
   machine = u + 65 * 4;
-  if (machine[0] != 'x' || machine[1] != '8' || machine[2] != '6' ||
-      machine[3] != '_' || machine[4] != '6' || machine[5] != '4' ||
-      machine[6] != 0)
+  /* The flavour is the one this crt was compiled for. */
+#if defined(__aarch64__)
+  want = "aarch64";
+#else
+  want = "x86_64";
+#endif
+  i = 0;
+  while (want[i] != 0) {
+    if (machine[i] != want[i])
+      _exit(127);
+    i = i + 1;
+  }
+  if (machine[i] != 0)
     _exit(127);
 }
 
