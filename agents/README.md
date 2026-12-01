@@ -76,6 +76,10 @@ scope**, and CBC function pointers are deliberately not executable (`13-engine-c
 | 25  | `[25-cbc-native-libraries.md](25-cbc-native-libraries.md)` | Two stages: **25a** wrap blob+ctor + `launcher` on `.cbc`/`.so`; **25b** N2C stubs / native symbols for CBC exports. Also `.a`/`.bc`/`-r` packaging. No host exe wrap. No `cbc_native`. |
 | 26  | `[26-cbc-as-native-flavor.md](26-cbc-as-native-flavor.md)` | Two stages: **26a** host triple + `-fcbc`, module flag, `long double` policy (no `cbc_native`); **26b** `__attribute__((cbc_native))` and mixed codegen. Does **not** delete `llvm/lib/Target/CBC`. |
 | 27  | `[27-objdump-and-disassembler.md](27-objdump-and-disassembler.md)` | What `llvm-objdump -d` needs for `.cbc` and wrap ELF (`CBCObjectFile`, full `decodeCBCInst`); why stock TableGen cannot emit the decoder; Wasm/format-table alternatives. |
+| 30  | `[30-native-inputs-and-asm.md](30-native-inputs-and-asm.md)` | Link `.S`/`.s`, native `.o` and native archives into a CBC product; symbol-flow rules between bytecode and native inputs (`dlsym` visibility, N2C stubs, errors); deferred-link argv; AArch64/Android notes. **Designed, not implemented.** |
+| 31  | `[31-native-functions.md](31-native-functions.md)` | **Level 1.** `[[clang::cbc(native\|bytecode\|auto)]]`, the mode list file (`-fcbc-mode-list`), module partition at link time, calls/addresses/data/ctors across the boundary, host code generation of the native part. **Designed, not implemented.** |
+| 32  | `[32-auto-native-fallback.md](32-auto-native-fallback.md)` | **Level 2.** Catalogue of unsupported constructs, one shared predicate, classifier pass at `-c` and at link, removing the intrinsic stubs, policy knobs, tests, delivery order. **Designed, not implemented.** |
+| 33  | `[33-native-escape-hatches-overview.md](33-native-escape-hatches-overview.md)` | One-page decisions and verified/unverified facts for docs 30–32. |
 
 
 
