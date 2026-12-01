@@ -10120,6 +10120,9 @@ let CategoryName = "Inline Assembly Issue" in {
 
   def err_cbc_mode_mismatch : Error<
     "'cbc(%0)' conflicts with the previous declaration's 'cbc(%1)'">;
+  def err_cbc_always_inline_native : Error<
+    "%0 is 'cbc(native)' and 'always_inline': it would be inlined into %1, "
+    "which must stay bytecode; remove 'always_inline', or make %1 native">;
   def err_cbc_native_main : Error<
     "'main' is the CBC entry point and cannot be 'cbc(native)'; move the work "
     "to a helper function">;

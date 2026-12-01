@@ -3017,6 +3017,9 @@ void CodeGenModule::setCBCModeAttr(GlobalDecl GD, llvm::Function *F) {
     return;
   if (M == Mode::Native && FD->isMain())
     return; // main is the CBC entry; the attribute diagnoses, lists are ignored
+  if (M == Mode::Native && HasBody)
+    getDiags().Report(Def->getLocation(), diag::remark_cbc_native)
+        << ("'" + FD->getQualifiedNameAsString() + "'") << Origin;
   F->addFnAttr("cbc-mode", llvm::CBCModeList::modeName(M));
   F->addFnAttr("cbc-mode-origin", Origin);
   if (!HasBody)

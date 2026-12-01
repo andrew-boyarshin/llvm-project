@@ -352,6 +352,7 @@ struct Config {
   bool cbcPrintPartition = false;
   llvm::StringRef cbcFallback;
   bool cbcNoWarnNativeHot = false;
+  bool cbcNativeRemarks = false;
   llvm::StringRef cbcHostBuiltins;
   llvm::StringRef cbcNativeClone;
   llvm::SmallVector<llvm::StringRef, 0> cbcModeLists;

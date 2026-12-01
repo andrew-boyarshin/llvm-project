@@ -404,8 +404,7 @@ Implemented and verified on x86-64 and on an arm64 Android device (`cbc-stdlib-t
 * The generated object is forwarded by the wrap before the native inputs of doc 30, temp files removed afterwards.
 * `CBCSynthesizeEntry`: a native constructor is a declaration in the bytecode module and is still called.
 
-Differences from the text above: no `err_cbc_always_inline_native`, no `-Rcbc-native`/`-Wcbc-native-hot`,
-no `"cbc-src"`, the `-fcbc-mode-list` entries are not consulted by Sema (so asm in a list-native function
+Differences from the text above: no `"cbc-src"`, the `-fcbc-mode-list` entries are not consulted by Sema (so asm in a list-native function
 still gets `-Wcbc-unsupported`), `llvm.global_dtors` of native functions untested, the TLS-in-clone check is
 conservative, `isCallSignatureLowerable` is not shared with `CBCRejectUnsupportedIR` yet.
 Not done: N2 (image-relative shared globals, `CBCNativeImageRewrite`), declaration/definition mode consistency
@@ -430,3 +429,15 @@ channel from code generation:
 * Verified: `cbc-stdlib-tests/native/l1_shared.c` (both directions, internal variable, `volatile` flag,
   constant table, static local of a helper called from both sides, address identity) on x86-64 (`-O0`, `-O1`)
   and the arm64 device.
+
+### Diagnostics added later
+
+* `err_cbc_always_inline_native` (Sema, `BuildResolvedCallExpr`): a call to a `cbc(native)` + `always_inline`
+  function from a `cbc(bytecode)` function or from `main`. From any other caller there is no error: the
+  caller becomes native automatically (doc 32 §3 step 2).
+* `-Rcbc-native`: at `-c` the remark `'f' compiled as native code (attribute | mode list file:line (overrides
+  the attribute) | -fcbc-default-mode)` for definitions (`remark_cbc_native`, from `CodeGenModule`); at link
+  (`--cbc-native-remarks`, which the driver passes for `-Rcbc-native`) one remark per native function, per
+  clone (`cloned 'h' into native code`) and per native -> bytecode call (`calls bytecode function 'g'
+  through a stub (slow path)`).
+* `-Wcbc-native-hot`: see doc 32 §15.

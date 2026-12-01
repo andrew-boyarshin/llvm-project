@@ -105,6 +105,8 @@ defm cbc_fallback: EEq<"cbc-fallback", "With --cbc: native (default) compiles fu
 defm cbc_host_builtins: EEq<"cbc-host-builtins", "With --cbc: host compiler-rt builtins archive linked with natively compiled code">;
 def no_cbc_warn_native_hot: FF<"no-cbc-warn-native-hot">,
   HelpText<"With --cbc: do not warn about native loops that call bytecode">;
+def cbc_native_remarks: FF<"cbc-native-remarks">,
+  HelpText<"With --cbc: report native functions, clones and native-to-bytecode calls (-Rcbc-native)">;
 def cbc_print_exports: FF<"cbc-print-exports">,
   HelpText<"With --cbc: print the CBC functions that get a native-to-CBC stub">;
 defm cbc_emit: EEq<"cbc-emit", "With --cbc: also write the CBC image to <file>">;

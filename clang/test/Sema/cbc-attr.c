@@ -16,3 +16,9 @@ __attribute__((cbc(bytecode))) void b(void);
 [[clang::cbc(native)]] void asm_native(void) { __asm__ volatile("nop"); }
 // With native fallback (default) no warning; with -fcbc-fallback-error there is one.
 void asm_plain(void) { __asm__ volatile("nop"); } // err-warning {{inline assembly is not available in CBC code}}
+
+// An always_inline native function would be inlined into a caller that must stay bytecode.
+[[clang::cbc(native)]] __attribute__((always_inline)) static inline int nat_inl(int x) { return x + 1; }
+[[clang::cbc(bytecode)]] int bc_caller(int x) { return nat_inl(x); } // expected-error {{'nat_inl' is 'cbc(native)' and 'always_inline'}}
+[[clang::cbc(native)]] int nat_caller(int x) { return nat_inl(x); }
+int auto_caller(int x) { return nat_inl(x); } // the classifier makes this native: no error

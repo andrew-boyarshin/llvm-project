@@ -7249,6 +7249,25 @@ ExprResult Sema::BuildResolvedCallExpr(Expr *Fn, NamedDecl *NDecl,
     }
   };
 
+  // CBC: an always_inline native function is inlined before the bytecode /
+  // native partition can keep the two apart, so its caller would become
+  // native too. That is automatic (agents/32) unless the caller is not
+  // allowed to be native.
+  if (FDecl && isCBCCompilation())
+    if (const auto *CA = FDecl->getAttr<CBCModeAttr>())
+      if (CA->getMode() == CBCModeAttr::Native &&
+          FDecl->hasAttr<AlwaysInlineAttr>())
+        if (const FunctionDecl *Caller = getCurFunctionDecl(/*AllowLambda=*/true)) {
+          const auto *CallerA = Caller->getAttr<CBCModeAttr>();
+          bool CallerNative = CallerA && CallerA->getMode() == CBCModeAttr::Native;
+          bool CallerBytecode =
+              (CallerA && CallerA->getMode() == CBCModeAttr::Bytecode) ||
+              Caller->isMain();
+          if (!CallerNative && CallerBytecode)
+            Diag(Fn->getExprLoc(), diag::err_cbc_always_inline_native)
+                << FDecl << Caller;
+        }
+
   // Forbid any call to setjmp/longjmp and friends inside a '_Defer' statement.
   if (!CurrentDefer.empty() && IsSJLJ()) {
     // Note: If we ever start supporting '_Defer' in C++ we'll have to check

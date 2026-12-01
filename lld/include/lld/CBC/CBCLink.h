@@ -46,6 +46,7 @@ struct CBCLinkRequest {
   llvm::ArrayRef<llvm::StringRef> modeLists;
   bool printPartition = false;
   bool warnNativeHot = true;
+  bool nativeRemarks = false;
   /// Host compiler-rt builtins for natively compiled code (optional).
   llvm::StringRef hostBuiltins;
   /// --cbc-fallback=error: unsupported constructs are errors, nothing falls

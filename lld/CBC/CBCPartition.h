@@ -30,6 +30,7 @@ void applyModeList(llvm::Module &M, const llvm::CBCModeList &List);
 struct PartitionOptions {
   bool cloneInternal = true; // --cbc-native-clone=internal
   bool print = false;        // --cbc-print-partition
+  bool remarks = false;      // --cbc-native-remarks (-Rcbc-native)
   bool warnHot = true;       // warn about native loops that call bytecode
 };
 

@@ -115,6 +115,9 @@ void cbc::Linker::ConstructJob(Compilation &C, const JobAction &JA,
         CmdArgs.push_back(Args.MakeArgString("--cbc-host-builtins=" + Found));
     }
   }
+  for (const Arg *A : Args.filtered(options::OPT_R_Joined))
+    if (StringRef(A->getValue()) == "cbc-native")
+      CmdArgs.push_back("--cbc-native-remarks");
   for (const Arg *A : Args.filtered(options::OPT_W_Joined))
     if (StringRef(A->getValue()) == "no-cbc-native-hot") {
       A->claim();

@@ -40,6 +40,8 @@ def warn_fe_backend_resource_limit: Warning<"%0 (%1) exceeds limit (%2) in '%3'"
 def err_fe_backend_resource_limit: Error<"%0 (%1) exceeds limit (%2) in '%3'">, BackendInfo;
 def note_fe_backend_resource_limit: Note<"%0 (%1) exceeds limit (%2) in '%3'">, BackendInfo;
 
+def remark_cbc_native : Remark<"%0 compiled as native code (%1)">,
+  InGroup<CBCNativeRemark>;
 def remark_fe_backend_plugin: Remark<"%0">, BackendInfo, InGroup<RemarkBackendPlugin>;
 def note_fe_backend_plugin: Note<"%0">, BackendInfo;
 

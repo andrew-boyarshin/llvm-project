@@ -254,6 +254,7 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
     PO.cloneInternal = request.nativeCloneInternal;
     PO.print = request.printPartition;
     PO.warnHot = request.warnNativeHot;
+    PO.remarks = request.nativeRemarks;
     std::unique_ptr<Module> NativeMod;
     if (!cbc::partitionComposite(*Composite, NativeMod, PO))
       return false;

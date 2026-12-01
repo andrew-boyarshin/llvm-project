@@ -224,6 +224,8 @@ def CBCUnsupported : DiagGroup<"cbc-unsupported">;
 // Reported by ld.lld --cbc (a native loop calls bytecode); the driver maps
 // -Wno-cbc-native-hot to --no-cbc-warn-native-hot.
 def CBCNativeHot : DiagGroup<"cbc-native-hot">;
+// -Rcbc-native: which functions are compiled as native code, and why.
+def CBCNativeRemark : DiagGroup<"cbc-native">;
 def Comment : DiagGroup<"comment">;
 def GNUComplexInteger : DiagGroup<"gnu-complex-integer">;
 def GNUConditionalOmittedOperand : DiagGroup<"gnu-conditional-omitted-operand">;

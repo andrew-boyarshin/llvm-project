@@ -526,6 +526,31 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
       return false;
     }
 
+  if (Opts.remarks) {
+    for (Function *F : P.Native)
+      message("remark: " + describeFn(*F) + " compiled as native code (" +
+              P.Reason.lookup(F) + ") [-Rcbc-native]");
+    for (Function *F : P.Clones)
+      message("remark: " + describeFn(*F) +
+              " cloned into native code [-Rcbc-native]");
+    SmallPtrSet<const Function *, 16> StubSet(Stubs.begin(), Stubs.end());
+    auto edges = [&](Function *F) {
+      SmallPtrSet<const Function *, 4> Seen;
+      for (BasicBlock &BB : *F)
+        for (Instruction &I : BB)
+          if (auto *CB = dyn_cast<CallBase>(&I))
+            if (const Function *Callee = CB->getCalledFunction())
+              if (StubSet.contains(Callee) && Seen.insert(Callee).second)
+                message("remark: native function " + describeFn(*F) +
+                        " calls bytecode function " + describeFn(*Callee) +
+                        " through a stub (slow path) [-Rcbc-native]");
+    };
+    for (Function *F : P.Native)
+      edges(F);
+    for (Function *F : P.Clones)
+      edges(F);
+  }
+
   // A native loop that calls bytecode on every iteration pays a native ->
   // bytecode transition each time (agents/32 §10, measured costs).
   if (Opts.warnHot) {

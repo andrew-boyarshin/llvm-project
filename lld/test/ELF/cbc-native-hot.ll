@@ -9,6 +9,12 @@
 ; RUN: FileCheck %s --check-prefix=QUIET --allow-empty < log2
 ; QUIET-NOT: cbc-native-hot
 
+;; --cbc-native-remarks (-Rcbc-native).
+; RUN: ld.lld --cbc --cbc-native-remarks hot.bc -shared -o out.so > log3 2>&1 || true
+; RUN: FileCheck %s --check-prefix=REMARK < log3
+; REMARK-DAG: remark: 'hot' compiled as native code (attribute) [-Rcbc-native]
+; REMARK-DAG: remark: native function 'hot' calls bytecode function 'leaf' through a stub (slow path) [-Rcbc-native]
+
 #--- hot.ll
 target triple = "x86_64-unknown-linux-gnu"
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"

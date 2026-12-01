@@ -353,7 +353,7 @@ Torture: `990413-2` (x87 asm) and 15 `long double` files (`20040709-1/2/3`, `mem
 `long double`, calls a function with a `long double`/`_Float16` signature, or has inline asm (needs
 outlining, §10 item 1), or because Clang lacks the `_FloatN` builtins.
 
-Not done: `-fcbc-fallback-target-attr`, `-Rcbc-native`, `err_cbc_always_inline_native`, the unit test over
+Not done: `-fcbc-fallback-target-attr`, the unit test over
 every IR function and the corpus/Headers tests of §9, per-statement outlining and the call-cost model (S5),
 `__builtin_setjmp`.
 
