@@ -208,6 +208,7 @@ public:
   LinkerDriver(LinkerDriver &) = delete;
   void linkerMain(ArrayRef<const char *> args);
   void addFile(StringRef path, bool withLOption);
+  bool classifyCBCArchive(StringRef path, MemoryBufferRef mb, bool withLOption);
   void addFile(std::unique_ptr<ELFFileBase> ef);
   void addLibrary(StringRef name);
 
@@ -240,6 +241,13 @@ public:
   SmallVector<std::pair<StringRef, unsigned>, 0> archiveFiles;
   // Unresolved -l stems for CBC aotDeps (not found as file; not launcher-omitted).
   SmallVector<StringRef, 0> cbcNativeStems;
+  // Host ELF objects / archives on a --cbc link line, in command-line order.
+  struct CBCNativeItem {
+    enum Kind { Object, Archive, WholeArchive } kind;
+    StringRef path;
+    MemoryBufferRef mb;
+  };
+  SmallVector<CBCNativeItem, 0> cbcNativeItems;
   // True while reading a linker script (INPUT/GROUP/etc.).
   bool fromScript = false;
 };

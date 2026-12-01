@@ -436,6 +436,16 @@ bool emitSharedWrap(StringRef outputPath, const CBCLinkResult &result,
   push("-o");
   push(outputPath);
   push(TmpPath);
+  // Native inputs (agents/30 §5): original order, right after the wrap object.
+  for (const std::string &Item : result.nativeForward)
+    push(Item);
+  // CBC code reaches native symbols by name (dlsym), not through a relocation:
+  // -u pulls archive members, the dynamic symbol makes dlsym succeed.
+  for (const std::string &Sym : result.nativeSymbols) {
+    push("-u");
+    push(Sym);
+    push("--export-dynamic-symbol=" + Sym);
+  }
   for (StringRef Dir : hostSearchPaths) {
     if (Dir.empty())
       continue;
@@ -495,6 +505,14 @@ bool emitExecutableWrap(StringRef outputPath, const CBCLinkResult &result,
   push("-o");
   push(outputPath);
   push(TmpPath);
+  for (const std::string &Item : result.nativeForward) {
+    if (StringRef(Item).starts_with("--"))
+      push("-Wl," + Item);
+    else
+      push(Item);
+  }
+  for (const std::string &Sym : result.nativeSymbols)
+    push("-Wl,-u," + Sym);
   for (StringRef Dir : hostSearchPaths) {
     if (Dir.empty())
       continue;

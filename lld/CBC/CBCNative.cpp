@@ -1,0 +1,310 @@
+//===- CBCNative.cpp - Native (host ELF) inputs of a CBC link -------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Symbol flow between the CBC composite module and host ELF objects/archives
+// (agents/30 §4, rules R1-R8). Uses llvm::object only; native inputs never
+// enter lld's ELF symbol table.
+//
+//===----------------------------------------------------------------------===//
+
+#include "CBCNative.h"
+#include "lld/Common/ErrorHandler.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringSet.h"
+#include "llvm/BinaryFormat/ELF.h"
+#include "llvm/IR/Module.h"
+#include "llvm/Object/Archive.h"
+#include "llvm/Object/ELFObjectFile.h"
+
+using namespace llvm;
+using namespace lld;
+
+namespace {
+
+struct NativeDef {
+  uint8_t visibility = ELF::STV_DEFAULT;
+  uint8_t type = ELF::STT_NOTYPE;
+  bool weak = false;
+};
+
+struct NativeMember {
+  std::string name; // "x.o" or "libx.a(member.o)"
+  std::unique_ptr<object::ObjectFile> obj;
+  StringMap<NativeDef> defs;
+  StringSet<> undefs;
+  bool hasInitArray = false;
+  bool lazy = false;
+  bool extracted = false;
+};
+
+bool scanMember(NativeMember &M) {
+  auto *ELFObj = dyn_cast<object::ELFObjectFileBase>(M.obj.get());
+  if (!ELFObj) {
+    error("CBC: native input '" + M.name + "' is not an ELF object");
+    return false;
+  }
+  for (const object::ELFSymbolRef Sym : ELFObj->symbols()) {
+    Expected<StringRef> Name = Sym.getName();
+    if (!Name) {
+      consumeError(Name.takeError());
+      continue;
+    }
+    if (Name->empty())
+      continue;
+    Expected<uint32_t> Flags = Sym.getFlags();
+    if (!Flags) {
+      consumeError(Flags.takeError());
+      continue;
+    }
+    if (!(*Flags & object::SymbolRef::SF_Global) &&
+        !(*Flags & object::SymbolRef::SF_Weak))
+      continue;
+    if (*Flags & object::SymbolRef::SF_Undefined) {
+      M.undefs.insert(*Name);
+      continue;
+    }
+    if (*Flags & (object::SymbolRef::SF_Common))
+      continue;
+    NativeDef D;
+    D.visibility = Sym.getOther() & 3;
+    D.type = Sym.getELFType();
+    D.weak = *Flags & object::SymbolRef::SF_Weak;
+    M.defs[*Name] = D;
+  }
+  for (const object::SectionRef Sec : ELFObj->sections()) {
+    Expected<StringRef> SName = Sec.getName();
+    if (!SName) {
+      consumeError(SName.takeError());
+      continue;
+    }
+    if (SName->starts_with(".init_array") || SName->starts_with(".ctors"))
+      M.hasInitArray = true;
+  }
+  return true;
+}
+
+} // namespace
+
+bool cbc::analyzeNativeInputs(Module &Composite,
+                              ArrayRef<CBCNativeInput> Inputs,
+                              const Triple &T, CBCLinkResult &Out) {
+  if (Inputs.empty())
+    return true;
+
+  // Forwarded argv, original order.
+  for (const CBCNativeInput &In : Inputs) {
+    if (In.kind == CBCNativeInput::WholeArchive)
+      Out.nativeForward.push_back("--whole-archive");
+    Out.nativeForward.push_back(In.path);
+    if (In.kind == CBCNativeInput::WholeArchive)
+      Out.nativeForward.push_back("--no-whole-archive");
+  }
+
+  std::vector<std::unique_ptr<NativeMember>> Members;
+  for (const CBCNativeInput &In : Inputs) {
+    if (In.kind == CBCNativeInput::Object) {
+      auto M = std::make_unique<NativeMember>();
+      M->name = In.path;
+      Expected<std::unique_ptr<object::ObjectFile>> O =
+          object::ObjectFile::createObjectFile(In.mb);
+      if (!O) {
+        error("CBC: cannot read native input '" + In.path +
+              "': " + toString(O.takeError()));
+        return false;
+      }
+      M->obj = std::move(*O);
+      Members.push_back(std::move(M));
+      continue;
+    }
+    Expected<std::unique_ptr<object::Archive>> Ar =
+        object::Archive::create(In.mb);
+    if (!Ar) {
+      error("CBC: not an archive: '" + In.path +
+            "': " + toString(Ar.takeError()));
+      return false;
+    }
+    Error Err = Error::success();
+    for (const object::Archive::Child &C : (*Ar)->children(Err)) {
+      Expected<MemoryBufferRef> MB = C.getMemoryBufferRef();
+      if (!MB) {
+        consumeError(MB.takeError());
+        continue;
+      }
+      Expected<std::unique_ptr<object::ObjectFile>> O =
+          object::ObjectFile::createObjectFile(*MB);
+      if (!O) {
+        consumeError(O.takeError());
+        continue;
+      }
+      auto M = std::make_unique<NativeMember>();
+      M->name = In.path + "(" + MB->getBufferIdentifier().str() + ")";
+      M->obj = std::move(*O);
+      M->lazy = In.kind == CBCNativeInput::Archive;
+      Members.push_back(std::move(M));
+    }
+    if (Err) {
+      error("CBC: bad archive '" + In.path + "': " + toString(std::move(Err)));
+      return false;
+    }
+  }
+  for (auto &M : Members)
+    if (!scanMember(*M))
+      return false;
+
+  // Composite view.
+  StringMap<GlobalValue *> CbcDefs;
+  StringSet<> CbcUsedDecls;
+  for (GlobalValue &GV : Composite.global_values()) {
+    if (GV.getName().empty() || GV.getName().starts_with("llvm."))
+      continue;
+    if (GV.isDeclaration()) {
+      if (!GV.use_empty())
+        CbcUsedDecls.insert(GV.getName());
+    } else if (!GV.hasLocalLinkage()) {
+      CbcDefs[GV.getName()] = &GV;
+    }
+  }
+
+  // Closure: eager members, then lazy members that define something needed.
+  StringSet<> Needed;
+  for (auto &E : CbcUsedDecls)
+    Needed.insert(E.getKey());
+  for (auto &M : Members)
+    if (!M->lazy) {
+      M->extracted = true;
+      for (auto &U : M->undefs)
+        Needed.insert(U.getKey());
+    }
+  for (bool Progress = true; Progress;) {
+    Progress = false;
+    for (auto &M : Members) {
+      if (M->extracted)
+        continue;
+      bool Hit = false;
+      for (auto &D : M->defs)
+        if (Needed.contains(D.getKey())) {
+          Hit = true;
+          break;
+        }
+      if (!Hit)
+        continue;
+      M->extracted = true;
+      Progress = true;
+      for (auto &U : M->undefs)
+        Needed.insert(U.getKey());
+    }
+  }
+
+  bool Ok = true;
+  StringMap<NativeMember *> NativeDefs; // symbol -> first definer
+  for (auto &M : Members) {
+    if (!M->extracted)
+      continue;
+    for (auto &D : M->defs) {
+      StringRef Name = D.getKey();
+      const NativeDef &Def = D.getValue();
+      auto It = NativeDefs.find(Name);
+      if (It == NativeDefs.end() || (It->second->defs[Name].weak && !Def.weak))
+        NativeDefs[Name] = M.get();
+      // R5.
+      auto C = CbcDefs.find(Name);
+      if (C == CbcDefs.end())
+        continue;
+      GlobalValue *GV = C->second;
+      if (Def.weak)
+        continue; // CBC wins silently.
+      if (Name == "main") {
+        error("CBC: a native 'main' ('" + M->name +
+              "') is not supported; CBC provides main via libcbc-main");
+        Ok = false;
+      } else if (GV->isWeakForLinker()) {
+        // Weak CBC definition loses to the native one.
+        if (auto *F = dyn_cast<Function>(GV)) {
+          F->deleteBody();
+          F->setLinkage(GlobalValue::ExternalLinkage);
+        } else if (auto *V = dyn_cast<GlobalVariable>(GV)) {
+          V->setInitializer(nullptr);
+          V->setLinkage(GlobalValue::ExternalLinkage);
+        } else {
+          continue;
+        }
+        CbcUsedDecls.insert(Name);
+        CbcDefs.erase(C);
+      } else {
+        error("CBC: '" + Name + "' is defined both as CBC code and in native "
+              "input " + M->name);
+        Ok = false;
+      }
+    }
+  }
+
+  // R1/R6/R7: CBC references a native definition.
+  for (auto &E : CbcUsedDecls) {
+    StringRef Name = E.getKey();
+    auto It = NativeDefs.find(Name);
+    if (It == NativeDefs.end())
+      continue;
+    const NativeDef &D = It->second->defs[Name];
+    if (D.type == ELF::STT_TLS) {
+      error("CBC: native thread-local '" + Name + "' (" + It->second->name +
+            ") cannot be used from CBC code: CBC TLS is emulated");
+      Ok = false;
+      continue;
+    }
+    if (D.type == ELF::STT_GNU_IFUNC && T.isAndroid()) {
+      error("CBC: native ifunc '" + Name + "' (" + It->second->name +
+            ") is not supported on Android");
+      Ok = false;
+      continue;
+    }
+    if (D.visibility != ELF::STV_DEFAULT) {
+      error("CBC: native symbol '" + Name + "' (" + It->second->name +
+            ") is referenced from CBC code but is hidden; remove '.hidden' "
+            "or mark it .globl default");
+      Ok = false;
+      continue;
+    }
+    Out.nativeSymbols.push_back(Name.str());
+  }
+
+  // R2/R3: native code references a CBC definition.
+  bool HasImports = false;
+  StringSet<> Reported;
+  for (auto &M : Members) {
+    if (!M->extracted)
+      continue;
+    for (auto &U : M->undefs) {
+      auto C = CbcDefs.find(U.getKey());
+      if (C == CbcDefs.end())
+        continue;
+      GlobalValue *GV = C->second;
+      if (auto *F = dyn_cast<Function>(GV)) {
+        F->addFnAttr("cbc-export");
+        HasImports = true;
+      } else if (isa<GlobalVariable>(GV) || isa<GlobalAlias>(GV)) {
+        if (Reported.insert(U.getKey()).second) {
+          error("CBC: native object '" + M->name + "' references CBC data '" +
+                U.getKey() + "'; CBC globals have no ELF address. Pass a "
+                "pointer, or define '" + U.getKey() + "' on the native side.");
+          Ok = false;
+        }
+      }
+    }
+  }
+  // R8.
+  if (HasImports)
+    for (auto &M : Members)
+      if (M->extracted && M->hasInitArray)
+        warn("CBC: native constructor in '" + M->name +
+             "' may run before the CBC image is loaded; give it "
+             "init_priority > 65535");
+
+  llvm::sort(Out.nativeSymbols);
+  return Ok;
+}

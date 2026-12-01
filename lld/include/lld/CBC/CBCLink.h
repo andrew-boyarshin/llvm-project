@@ -25,6 +25,14 @@
 namespace lld {
 namespace cbc {
 
+/// A host ELF object or archive on the link line (agents/30). Kept in command
+/// line order and forwarded to the deferred native link.
+struct CBCNativeInput {
+  enum Kind { Object, Archive, WholeArchive } kind = Object;
+  std::string path;
+  llvm::MemoryBufferRef mb;
+};
+
 struct CBCLinkRequest {
   // crt first (via ELF addFile), then positional / --whole-archive bitcode.
   llvm::ArrayRef<llvm::MemoryBufferRef> wholeModules;
@@ -33,6 +41,7 @@ struct CBCLinkRequest {
   // Opaque dlopen tokens (SONAMEs, then unresolved -l stems).
   llvm::ArrayRef<llvm::StringRef> aotDeps;
   llvm::StringRef outputPath;
+  llvm::ArrayRef<CBCNativeInput> nativeInputs;
   // From the first bitcode module; do not hardcode a CBC arch triple.
   llvm::Triple triple;
   // Always true for clang/lld products: set module flag cbc-wrap and emit
@@ -58,6 +67,12 @@ struct CBCLinkResult {
   llvm::SmallVector<CBCExport, 0> exports;
   bool hasMain = false;
   bool wrap = false;
+  /// Ordered argv items (paths, --whole-archive/--no-whole-archive) for the
+  /// deferred native link.
+  llvm::SmallVector<std::string, 0> nativeForward;
+  /// Native symbols CBC code references by name (forced into the final link
+  /// with -u and exported from the DSO).
+  llvm::SmallVector<std::string, 0> nativeSymbols;
 };
 
 /// IR-link, O2, policy checks, CBC codegen into memory.

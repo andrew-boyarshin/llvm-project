@@ -395,7 +395,8 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
     // Trampoline candidates only: lib_start (the image's static initialisation), default-vis externals, and
     // address-taken functions. Other methods stay in the method table and are entered via call.2i / FuH.
     const CBCCompiledMethod &M = Methods[I];
-    bool IsExport = M.Name == "__cbc_lib_start" || M.DefaultVis || M.AddressTaken;
+    bool IsExport = M.Name == "__cbc_lib_start" || M.DefaultVis || M.AddressTaken ||
+                    M.ForceExport;
     appendU16(Def, DefPublic | DefAbiKindC | (IsExport ? DefExported : 0));
     Def.push_back(0x01);
     appendULEB(Def, Codes[I]);

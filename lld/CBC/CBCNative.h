@@ -1,0 +1,31 @@
+//===- CBCNative.h ----------------------------------------------*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef LLD_CBC_CBCNATIVE_H
+#define LLD_CBC_CBCNATIVE_H
+
+#include "lld/CBC/CBCLink.h"
+
+namespace llvm {
+class Module;
+}
+
+namespace lld {
+namespace cbc {
+
+/// Scan native inputs, apply rules R1-R8 of agents/30 §4 against \p Composite
+/// (before O2), fill \p Out.nativeForward / nativeSymbols and mark CBC
+/// functions called from native code with the "cbc-export" attribute.
+bool analyzeNativeInputs(llvm::Module &Composite,
+                         llvm::ArrayRef<CBCNativeInput> Inputs,
+                         const llvm::Triple &T, CBCLinkResult &Out);
+
+} // namespace cbc
+} // namespace lld
+
+#endif

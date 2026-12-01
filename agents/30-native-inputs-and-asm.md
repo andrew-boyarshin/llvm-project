@@ -1,6 +1,6 @@
 # 30 — Native inputs in a CBC link: assembly files, native objects, native archives
 
-Status: **design, not implemented.** Foundation for `31-native-functions.md` (Level 1) and
+Status: **first landing implemented** (see §12); the rest is design. Foundation for `31-native-functions.md` (Level 1) and
 `32-auto-native-fallback.md` (Level 2). Paths are relative to `llvm-project-upstream`.
 Existing documents live in `agents/` (e.g. `agents/24-lld-integration.md`,
 `agents/25-cbc-native-libraries.md`, `agents/26-cbc-as-native-flavor.md`,
@@ -265,3 +265,25 @@ error, archive order, script-dropped `libc_nonshared`. End-to-end in `cbc-stdlib
    ("passes all argument registers and the caller's stack arguments through"), but
    `cbc-stdlib-tests/remaining-issues.md` still lists stack-argument N2C as future work for exports.
    Verify with test 2 in §8 before relying on it.
+
+## 12. Implementation status
+
+Implemented (x86-64 verified; `cbc-stdlib-tests/native/run.sh`, `clang/test/Driver/cbc-asm.s`):
+
+* Classification (§3.1): positional/whole-archive ET_REL objects and user archives of ET_REL members
+  (positional or `-l`) are recorded in `LinkerDriver::cbcNativeItems` (`lld/ELF/Driver.cpp`,
+  `classifyCBCArchive`); archives mixing bitcode and ET_REL are an error; script-reached and
+  launcher-host (`-lc`, `-lm`, …) or sysroot archives are still dropped.
+* `lld/CBC/CBCNative.cpp`: scanning with `llvm::object`, archive closure fixpoint, rules R1 (hidden
+  error), R2 (`"cbc-export"` function attribute; `CBCCompiledMethod::ForceExport` makes the writer
+  emit an N2C stub, hidden unless default-visible), R3, R5 (strong/strong error, native `main`,
+  weak CBC definition replaced by the native one), R6, R7 (Android only), R8 (warning).
+* Deferred link argv: `nativeForward` right after the wrap object, original order, with
+  `--whole-archive` markers; each R1 symbol adds `-u sym` (CBC reaches natives by `dlsym`, so no ELF
+  relocation would pull an archive member) and, for the DSO, `--export-dynamic-symbol`.
+* Verified by run: `asm_call_cb` calls a hidden CBC function with 8 integer arguments (two on the
+  stack), so **open question 2 is answered for x86-64: stack-argument N2C works**.
+
+Not done: `-lc`/`-lgcc` for native objects (§3.3), AArch64 BTI warning (§6), PIC hint (§2.2 item 2),
+`--cbc-print-exports`, lld lit tests, R1 re-evaluation after O2, hidden-symbol thunks (§9), AArch64
+run.

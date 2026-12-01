@@ -23,6 +23,8 @@ struct CBCCompiledMethod {
   std::vector<NameReloc> NameRelocs;
   bool DefaultVis = false;
   bool AddressTaken = false;
+  /// Function attribute "cbc-export": native input code references it.
+  bool ForceExport = false;
   bool VarArg = false;
   unsigned UntypedSlots = 0;
   uint32_t UntypedMemSize = 0;

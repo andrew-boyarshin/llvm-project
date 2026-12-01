@@ -1,5 +1,6 @@
 add_lld_library(lldCBC
   CBCLink.cpp
+  CBCNative.cpp
   CBCWrap.cpp
 
   LINK_COMPONENTS

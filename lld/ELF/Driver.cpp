@@ -304,6 +304,52 @@ std::vector<std::pair<MemoryBufferRef, uint64_t>> static getArchiveMembers(
   return v;
 }
 
+// --cbc: a user archive of host ELF objects is a native input forwarded whole
+// to the deferred native link (agents/30 §3.1). Returns true when \p path was
+// recorded as such. Archives with bitcode members keep the existing path;
+// archives mixing both kinds are an error.
+bool LinkerDriver::classifyCBCArchive(StringRef path, MemoryBufferRef mbref,
+                                      bool withLOption) {
+  Expected<std::unique_ptr<Archive>> ar = Archive::create(mbref);
+  if (!ar) {
+    consumeError(ar.takeError());
+    return false;
+  }
+  bool hasBitcode = false, hasElf = false;
+  Error err = Error::success();
+  for (const Archive::Child &c : (*ar)->children(err)) {
+    Expected<MemoryBufferRef> mb = c.getMemoryBufferRef();
+    if (!mb) {
+      consumeError(mb.takeError());
+      continue;
+    }
+    file_magic m = identify_magic(mb->getBuffer());
+    hasBitcode |= m == file_magic::bitcode;
+    hasElf |= m == file_magic::elf_relocatable;
+  }
+  consumeError(std::move(err));
+  if (!hasElf)
+    return false;
+  if (hasBitcode) {
+    Err(ctx) << "CBC: archive '" << path
+             << "' mixes bitcode and native members";
+    return true;
+  }
+  if (withLOption) {
+    // System static libraries (libc.a, ...) must keep being dropped.
+    StringRef name = path::filename(path);
+    if (name.starts_with("lib") && name.ends_with(".a") &&
+        isLauncherHostLib(name.drop_front(3).drop_back(2)))
+      return false;
+    if (!ctx.arg.sysroot.empty() && path.starts_with(ctx.arg.sysroot))
+      return false;
+  }
+  cbcNativeItems.push_back({inWholeArchive ? CBCNativeItem::WholeArchive
+                                           : CBCNativeItem::Archive,
+                            path, mbref});
+  return true;
+}
+
 // Opens a file and create a file object. Path has to be resolved already.
 // Every regular input (not binary-format or linker scripts) is recorded as a
 // LoadJob. Inside createFiles() jobs batch up and are expanded in parallel at
@@ -342,6 +388,9 @@ void LinkerDriver::addFile(StringRef path, bool withLOption) {
     LoadJob::Kind kind;
     switch (magic) {
     case file_magic::archive:
+      if (ctx.arg.cbcMode && !fromScript && classifyCBCArchive(path, mbref,
+                                                              withLOption))
+        return;
       kind = LoadJob::Archive;
       break;
     case file_magic::elf_relocatable:
@@ -350,8 +399,9 @@ void LinkerDriver::addFile(StringRef path, bool withLOption) {
         // dropped. A user positional .o is an error.
         if (fromScript || withLOption)
           return;
-        Err(ctx) << "CBC links LLVM bitcode, not ELF objects: '" << path
-                 << "'";
+        cbcNativeItems.push_back({inWholeArchive ? CBCNativeItem::WholeArchive
+                                                 : CBCNativeItem::Object,
+                                  path, mbref});
         return;
       }
       kind = LoadJob::Obj;
@@ -3472,6 +3522,16 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
     req.wholeModules = wholeMods;
     req.lazyArchives = lazyArchives;
     req.aotDeps = aotDeps;
+    SmallVector<cbc::CBCNativeInput, 0> nativeInputs;
+    for (const auto &it : ctx.driver.cbcNativeItems)
+      nativeInputs.push_back(
+          {it.kind == LinkerDriver::CBCNativeItem::Object
+               ? cbc::CBCNativeInput::Object
+               : it.kind == LinkerDriver::CBCNativeItem::Archive
+                     ? cbc::CBCNativeInput::Archive
+                     : cbc::CBCNativeInput::WholeArchive,
+           it.path.str(), it.mb});
+    req.nativeInputs = nativeInputs;
     req.outputPath = ctx.arg.outputFile;
     req.triple = triple;
     req.wrap = true;

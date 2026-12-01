@@ -34,6 +34,7 @@
 #include "llvm/TargetParser/CBCABI.h"
 #include "llvm/TargetParser/Triple.h"
 #include "CBCFileWriter.h"
+#include "CBCNative.h"
 #include <set>
 #include <utility>
 #include <vector>
@@ -210,6 +211,10 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
     }
   }
   if (HasNativeCxx)
+    return false;
+
+  if (!cbc::analyzeNativeInputs(*Composite, request.nativeInputs,
+                                ExpectedTriple, out))
     return false;
 
   Composite->setTargetTriple(ExpectedTriple);

@@ -587,6 +587,7 @@ public:
     M.DefaultVis = !Fn.hasLocalLinkage() &&
                    Fn.getVisibility() == GlobalValue::DefaultVisibility;
     M.AddressTaken = Fn.hasAddressTaken();
+    M.ForceExport = Fn.hasFnAttribute("cbc-export");
     M.VarArg = Fn.isVarArg();
     M.StatePoints = std::move(StatePoints);
     Methods.push_back(std::move(M));
