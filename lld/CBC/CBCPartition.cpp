@@ -13,6 +13,10 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalAlias.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
+#include "llvm/IR/Constant.h"
+#include "llvm/IR/ReplaceConstant.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
@@ -23,6 +27,7 @@
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Demangle/Demangle.h"
 
 using namespace llvm;
@@ -94,6 +99,7 @@ struct Partitioner {
   SetVector<Function *> Clones;     // internal copies placed in N
   SetVector<GlobalVariable *> NativeData;
   SetVector<GlobalVariable *> CloneConst;
+  SetVector<GlobalVariable *> Shared; // image variables native code reaches by slot
   /// Clones whose original is still used by bytecode (it stays in C).
   SetVector<Function *> LiveClones;
   bool Failed = false;
@@ -376,27 +382,43 @@ struct Partitioner {
               Wanted.insert(V);
       }
     }
-    // Shared variables.
-    for (GlobalVariable *G : NativeData) {
-      const Function *UserFn = nullptr;
-      if (!usedFromBytecode(G, UserFn))
-        continue;
-      std::string NativeUser = "native code";
-      for (Function *F : Native) {
-        SmallVector<GlobalValue *, 16> Refs;
-        refsOf(*F, Refs);
-        if (llvm::is_contained(Refs, G)) {
-          NativeUser = "native function " + describeFn(*F);
-          break;
+    // Variables used by both sides stay in the image; native code reaches
+    // them through a pointer slot the bytecode side fills at startup (N2).
+    for (bool Changed = true; Changed;) {
+      Changed = false;
+      for (GlobalVariable *G : NativeData) {
+        const Function *UserFn = nullptr;
+        if (!usedFromBytecode(G, UserFn))
+          continue;
+        if (G->isThreadLocal()) {
+          err("thread-local '" + demangle(G->getName()) +
+              "' is used by native and bytecode code; CBC TLS is emulated and "
+              "native TLS is not, so it cannot be shared");
         }
+        Shared.insert(G);
+        NativeData.remove(G);
+        Changed = true;
+        break;
       }
-      err("global '" + demangle(G->getName()) + "' is used by " + NativeUser +
-          " and by " +
-          (UserFn ? "bytecode function " + describeFn(*UserFn)
-                  : std::string("bytecode code")) +
-          "; globals shared between bytecode and native code are not supported "
-          "yet (agents/31 N2)");
     }
+    // Static data cannot hold the address of a shared variable.
+    auto checkInit = [&](GlobalVariable *G) {
+      if (!G->hasInitializer())
+        return;
+      SmallVector<GlobalValue *, 8> Refs;
+      SmallPtrSet<const Constant *, 16> Seen;
+      collectRefs(G->getInitializer(), Seen, Refs);
+      for (GlobalValue *R : Refs)
+        if (auto *V = dyn_cast<GlobalVariable>(R))
+          if (Shared.count(V))
+            err("the initializer of native data '" + demangle(G->getName()) +
+                "' takes the address of '" + demangle(V->getName()) +
+                "', which is shared with bytecode code");
+    };
+    for (GlobalVariable *G : NativeData)
+      checkInit(G);
+    for (GlobalVariable *G : CloneConst)
+      checkInit(G);
   }
 
   /// Bytecode-side functions called or address-taken from N.
@@ -464,6 +486,9 @@ struct Partitioner {
     for (GlobalVariable *G : NativeData)
       lld::outs() << "cbc-partition: global " << demangle(G->getName())
              << " native-owned\n";
+    for (GlobalVariable *G : Shared)
+      lld::outs() << "cbc-partition: global " << demangle(G->getName())
+             << " shared (image variable, native access through a slot)\n";
   }
 };
 
@@ -586,6 +611,62 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
   }
   // Hidden/internal definitions in C that N still declares keep their
   // visibility (same output object).
+
+  // N2: shared variables. N reaches them through a slot it defines; C stores
+  // the image address of each into its slot before any constructor runs.
+  if (!P.Shared.empty()) {
+    LLVMContext &Ctx = C.getContext();
+    Type *PtrTy = PointerType::get(Ctx, 0);
+    Function *Bind = Function::Create(
+        FunctionType::get(Type::getVoidTy(Ctx), false),
+        GlobalValue::InternalLinkage, "__cbc_native_bind", &C);
+    Bind->addFnAttr(Attribute::NoInline);
+    IRBuilder<> B(BasicBlock::Create(Ctx, "entry", Bind));
+    for (GlobalVariable *G : P.Shared) {
+      std::string SlotName = "__cbc_shared." + G->getName().str();
+      auto *CSlot = new GlobalVariable(C, PtrTy, false,
+                                       GlobalValue::ExternalLinkage, nullptr,
+                                       SlotName);
+      B.CreateStore(G, CSlot);
+
+      auto *NSlot = new GlobalVariable(
+          *N, PtrTy, false, GlobalValue::ExternalLinkage,
+          Constant::getNullValue(PtrTy), SlotName);
+      auto *NG = cast<GlobalVariable>(VMap[G]);
+      SmallVector<Constant *, 1> One{NG};
+      convertUsersOfConstantsToInstructions(One);
+      SmallVector<Use *, 8> Uses;
+      for (Use &U : NG->uses())
+        Uses.push_back(&U);
+      for (Use *U : Uses) {
+        auto *I = cast<Instruction>(U->getUser());
+        BasicBlock::iterator At = I->getIterator();
+        if (auto *PN = dyn_cast<PHINode>(I))
+          At = PN->getIncomingBlock(*U)->getTerminator()->getIterator();
+        IRBuilder<> LB(At->getParent(), At);
+        U->set(LB.CreateLoad(PtrTy, NSlot, G->getName() + ".addr"));
+      }
+      NG->eraseFromParent();
+    }
+    B.CreateRetVoid();
+    // Priority 0 runs before every other constructor (stable sort, first).
+    StructType *EntryTy = StructType::get(
+        Type::getInt32Ty(Ctx), PtrTy, PtrTy);
+    SmallVector<Constant *, 8> Entries;
+    Entries.push_back(ConstantStruct::get(
+        EntryTy, ConstantInt::get(Type::getInt32Ty(Ctx), 0), Bind,
+        Constant::getNullValue(PtrTy)));
+    if (GlobalVariable *Old = C.getGlobalVariable("llvm.global_ctors")) {
+      if (Old->hasInitializer())
+        if (auto *Arr = dyn_cast<ConstantArray>(Old->getInitializer()))
+          for (Value *Op : Arr->operands())
+            Entries.push_back(cast<Constant>(Op));
+      Old->eraseFromParent();
+    }
+    auto *ArrTy = ArrayType::get(EntryTy, Entries.size());
+    new GlobalVariable(C, ArrTy, false, GlobalValue::AppendingLinkage,
+                       ConstantArray::get(ArrTy, Entries), "llvm.global_ctors");
+  }
 
   // Strip bodies of the native functions from C; native-owned data and cloned
   // constants without remaining users disappear.

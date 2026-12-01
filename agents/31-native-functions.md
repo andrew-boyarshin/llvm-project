@@ -1,6 +1,6 @@
 # 31 — Level 1: functions compiled as host machine code (`[[clang::cbc(native)]]`)
 
-Status: **N1 implemented** (see §14); N2 (shared globals) and the remaining items of §14 are design. Supersedes `agents/26-cbc-as-native-flavor.md` §6
+Status: **N1 and N2 implemented** (see §14); the remaining items of §14 are design. Supersedes `agents/26-cbc-as-native-flavor.md` §6
 (`cbc_native`): same idea, with a concrete attribute, a mode list file, a data model that does not
 forbid shared globals, and the current wrap pipeline (no standalone `.cbc` output exists any more,
 so the "link error for `.cbc`" rule of 26 §6.3 is moot). Depends on `30-native-inputs-and-asm.md`
@@ -410,3 +410,23 @@ still gets `-Wcbc-unsupported`), `llvm.global_dtors` of native functions unteste
 conservative, `isCallSignatureLowerable` is not shared with `CBCRejectUnsupportedIR` yet.
 Not done: N2 (image-relative shared globals, `CBCNativeImageRewrite`), declaration/definition mode consistency
 across TUs (§4.3, metadata is emitted but not checked).
+
+### N2 (implemented): shared globals through pointer slots
+
+§6 proposed image base + offsets from the CBC layout, which needs the data layout of module C before
+module N can be finished. The implementation uses a simpler scheme with the same effect and no side
+channel from code generation:
+
+* A variable used by both sides stays in the image of C (`P.Shared` in `CBCPartition.cpp`).
+* Module N defines, for each shared variable `g`, a default-visibility slot
+  `ptr @__cbc_shared.g = null` (default visibility so `dlsym` finds it); every use of `g` in N becomes
+  `load ptr, @__cbc_shared.g`.
+* Module C declares the slot as native data (the existing `llvm.cbc.native.addr` path) and a synthesized
+  internal function `__cbc_native_bind` stores `&g` into it. It is entered **first** in `llvm.global_ctors`
+  (priority 0), so it runs after the image initialization and before every other constructor, native
+  constructors included.
+* Errors: a thread-local used by both sides (emutls vs native TLS), and static data in N (native-owned
+  variable or cloned constant) whose initializer takes the address of a shared variable.
+* Verified: `cbc-stdlib-tests/native/l1_shared.c` (both directions, internal variable, `volatile` flag,
+  constant table, static local of a helper called from both sides, address identity) on x86-64 (`-O0`, `-O1`)
+  and the arm64 device.

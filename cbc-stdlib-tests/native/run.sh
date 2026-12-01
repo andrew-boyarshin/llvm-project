@@ -77,8 +77,14 @@ $CLANG -fcbc -O1 "$HERE/l1_modelist.c" -o l1m_none -Wno-cbc-unsupported > err 2>
 if [[ $? -ne 0 ]]; then echo "PASS l1-asm-without-list-fails"; else echo "FAIL l1-asm-without-list-fails"; fail=1; fi
 $CLANG -fcbc "$HERE/l1_main_native.c" -o l1x > err 2>&1
 if grep -q "cannot be 'cbc(native)'" err; then echo "PASS l1-native-main-error"; else echo "FAIL l1-native-main-error"; cat err; fail=1; fi
-$CLANG -fcbc "$HERE/l1_shared_global.c" -o l1y > err 2>&1
-if grep -q "used by native function" err; then echo "PASS l1-shared-global-error"; else echo "FAIL l1-shared-global-error"; cat err; fail=1; fi
+$CLANG -fcbc -O1 "$HERE/l1_shared.c" -o l1s
+check l1-shared-globals 0 ./l1s
+$CLANG -fcbc -O0 "$HERE/l1_shared.c" -o l1s0
+check l1-shared-globals-O0 0 ./l1s0
+$CLANG -fcbc "$HERE/l1_shared_tls.c" -o l1t > err 2>&1
+if grep -q "CBC TLS is emulated" err; then echo "PASS l1-shared-tls-error"; else echo "FAIL l1-shared-tls-error"; cat err; fail=1; fi
+$CLANG -fcbc "$HERE/l1_shared_init.c" -o l1i > err 2>&1
+if grep -q "takes the address of" err; then echo "PASS l1-shared-init-error"; else echo "FAIL l1-shared-init-error"; cat err; fail=1; fi
 $PREFIX/bin/clang++ -fcbc "$HERE/l1_eh.cpp" -o l1z > err 2>&1
 if grep -q "cannot contain C++ exception handling" err; then echo "PASS l1-eh-error"; else echo "FAIL l1-eh-error"; cat err; fail=1; fi
 exit $fail
