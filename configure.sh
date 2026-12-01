@@ -10,7 +10,7 @@ if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
 fi
 set -euo pipefail
 
-# Usage: ./configure.sh <debug|release> [flavor...]
+# Usage: [LLVM_ENABLE_ASSERTIONS=ON] ./configure.sh <debug|release> [flavor...]
 #   flavors (default x86_64): x86_64, aarch64 (Android; needs an NDK and, until the AArch64
 #   CBC backend lands, only configures the crt targets, see agents/28)
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -63,6 +63,7 @@ cmake -G Ninja -S "$ROOT/llvm" -B "$BUILD" \
   -DLLVM_ENABLE_PROJECTS="clang;lld" \
   -DLLVM_ENABLE_RUNTIMES= \
   -DLLVM_PARALLEL_LINK_JOBS="${LLVM_PARALLEL_LINK_JOBS:-2}" \
+  -DLLVM_ENABLE_ASSERTIONS="${LLVM_ENABLE_ASSERTIONS:-OFF}" \
   -DBUILD_SHARED_LIBS=ON \
   -DLLVM_BUILD_TOOLS=ON \
   -DLLVM_TARGETS_TO_BUILD="X86;AArch64" \

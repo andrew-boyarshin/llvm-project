@@ -5,7 +5,7 @@
 # Usage: PREFIX=<clang install> ENGINE_LIB_DIR=<dir with the Android libcbcengine.so> [ANDROID_SERIAL=<id>] [TORTURE=1] [CJ_ANDROID_RUNTIME=<dir with libcangjie-runtime.so>] ./run-android.sh
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-PREFIX="${PREFIX:-$HERE/../build-install}"
+PREFIX="${PREFIX:-$HERE/../build-install-release}"   # what ./build.sh release installs
 NDK="${ANDROID_NDK_HOME:-$(ls -d "$HOME"/Android/Sdk/ndk/* | sort -V | tail -1)}"
 TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
 : "${ENGINE_LIB_DIR:?directory with the Android libcbcengine.so}"
