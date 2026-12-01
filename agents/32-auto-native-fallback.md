@@ -21,6 +21,11 @@ Three requirements follow:
 
 ## 1. The unsupported-construct catalogue
 
+> State before implementation (2026-12-01); the "Today" column is historical. Two rows were **corrected by
+> experiment** during implementation: U8 (vector parameters work between bytecode functions; only calls to
+> *declarations*, i.e. host-ABI callees, and native callees force a caller native) and the handling of `main`
+> (never marked; see §14).
+
 Verified by experiment on 2026-12-01 (`-fcbc -O1`, link with the SDK) unless marked *(code)*, which
 is read from `llvm/lib/Target/CBC/*.cpp`:
 
@@ -171,6 +176,9 @@ effective and the final decision authoritative.
 
 ### 3.1 `main` and entry points
 
+> **Changed:** `main` and `__cbc_*` are never marked by the classifier; what they still contain after
+> optimization is rejected by `CBCRejectUnsupportedIR` (§14). Outlining (§10 item 1) is the way out.
+
 `needsNative(main)` is an error (31 §4.2) unless the construct can be isolated: Level 2 prints
 `note: move the code that needs '<construct>' into a separate function; the compiler can do that
 automatically for single statements with -fcbc-outline-asm (see §10)`.
@@ -192,7 +200,7 @@ resolver. Not supported on bionic (error `ifunc is not supported on Android CBC`
 | construct inside a function with C++ EH regions (31 §4.2) | error naming both; suggest isolating the construct in a leaf function (and, later, `-fcbc-outline-asm`) |
 | upward forcing reaches `main` or a `mode=bytecode` function | error with the chain (31 §4.1.1) |
 | native function needs a shared `thread_local` | error (31 §4.2) |
-| shared global while only stage N1 is implemented | error `err_cbc_shared_global` (31 §6); **Level 2 requires N2** (image-relative access), otherwise the most common real case — a `cpuid` helper that writes `static int cpu_features` read elsewhere — fails |
+| shared global | **Supported since N2** (31 §14). Still an error: a thread-local used by both sides, and native data whose initializer takes the address of a shared variable |
 | `-fcbc-fallback=error` | no fallback: the legacy hard error, but from the shared predicate, naming function, construct, and source line (replaces `LLVM ERROR` aborts, which currently give no source location and sometimes no function: U6) |
 | fallback on a target whose host back end is not linked into the toolchain | not applicable (x86 and AArch64 are always linked into `ld.lld`: `InitializeAllTargets()` in `lld/ELF/Driver.cpp`) |
 
@@ -278,6 +286,9 @@ tests.
 
 ## 11. Delivery order
 
+> Status 2026-12-02: S0, S1, S2, S3 done; S4 done except `-fcbc-fallback-target-attr` and the unit/corpus tests;
+> S5: the call-cost model is done (§15), outline-asm is not.
+
 | Step | Content | Doc |
 |---|---|---|
 | S0 | Native inputs (`.S`, `.o`, native archives) | 30 |
@@ -304,10 +315,10 @@ S3 must not land before S2 (see §6).
 
 ## 13. Open questions
 
-1. Should `-fcbc-fallback` default to `native` for AArch64 Android on day one? The device path
-   (N2C attach, bionic `dlsym`) is less exercised than x86-64; a staged default (`error` on Android
-   until the abi-parity suite covers the native→bytecode direction for fallback shapes) is the
-   conservative choice.
+1. **(Resolved: `native` on both.)** Should `-fcbc-fallback` default to `native` for AArch64 Android on day
+   one? The device path was exercised with `nat_l1`..`nat_l5` and the GCC torture corpus on the device
+   (doc 31 §14, doc 32 §14–§15); the known gap is native→bytecode calls with stack arguments on arm64
+   (`33` §5 item 3).
 2. Remarks at `-c` fire for header functions in every TU (e.g. every includer of `<cpuid.h>`).
    Default remarks off; add `-Rcbc-native-fallback` filtering by `-fcbc-remark-user-code-only`
    (system headers excluded) if the volume is a problem.

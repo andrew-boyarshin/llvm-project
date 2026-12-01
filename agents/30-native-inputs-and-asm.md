@@ -1,6 +1,7 @@
 # 30 — Native inputs in a CBC link: assembly files, native objects, native archives
 
-Status: **first landing implemented** (see §12); the rest is design. Foundation for `31-native-functions.md` (Level 1) and
+Status: **implemented** except the optional extensions of §9 (see §12); remaining work is listed in
+`33-native-escape-hatches-overview.md` §5. Foundation for `31-native-functions.md` (Level 1) and
 `32-auto-native-fallback.md` (Level 2). Paths are relative to `llvm-project-upstream`.
 Existing documents live in `agents/` (e.g. `agents/24-lld-integration.md`,
 `agents/25-cbc-native-libraries.md`, `agents/26-cbc-as-native-flavor.md`,
@@ -261,10 +262,10 @@ error, archive order, script-dropped `libc_nonshared`. End-to-end in `cbc-stdlib
 1. Is the `STV_DEFAULT` requirement for R1 acceptable, or should the thunk (§9) be mandatory? The
    thunk costs a few bytes per native function and removes the failure mode; recommended if the
    hidden-symbol error shows up in real asm.
-2. Does the C2I universal stub accept an R2 call with stack arguments? `agents/29` says yes
-   ("passes all argument registers and the caller's stack arguments through"), but
-   `cbc-stdlib-tests/remaining-issues.md` still lists stack-argument N2C as future work for exports.
-   Verify with test 2 in §8 before relying on it.
+2. ~~Does the C2I universal stub accept an R2 call with stack arguments?~~ **Answered (2026-12-02):**
+   yes on x86-64 (`cbc-stdlib-tests/native/asm_add.S`, 8 integer arguments, two on the stack), **no on
+   arm64** (an N2C call with more than 8 integer arguments crashes with a bus error on the device; see
+   §12 and `33` §5, item 3).
 
 ## 12. Implementation status
 

@@ -1,6 +1,7 @@
 # 31 — Level 1: functions compiled as host machine code (`[[clang::cbc(native)]]`)
 
-Status: **N1 and N2 implemented** (see §14); the remaining items of §14 are design. Supersedes `agents/26-cbc-as-native-flavor.md` §6
+Status: **N1 and N2 implemented** (see §14); remaining work is listed in
+`33-native-escape-hatches-overview.md` §5. Supersedes `agents/26-cbc-as-native-flavor.md` §6
 (`cbc_native`): same idea, with a concrete attribute, a mode list file, a data model that does not
 forbid shared globals, and the current wrap pipeline (no standalone `.cbc` output exists any more,
 so the "link error for `.cbc`" rule of 26 §6.3 is moot). Depends on `30-native-inputs-and-asm.md`
@@ -8,6 +9,9 @@ so the "link error for `.cbc`" rule of 26 §6.3 is moot). Depends on `30-native-
 reuses everything here; its only addition is *who decides* a function is native.
 
 ## 0. Problem
+
+> The table below describes the state **before** docs 30–32 were implemented (2026-12-01). Today
+> inline asm, intrinsics, `long double`, `_Float16` and ifunc no longer stop the build; see doc 32 §14.
 
 Anything CBC bytecode cannot represent stops the build: inline assembly, target SIMD intrinsics,
 x87/quad `long double`, `_Float16`/`__bf16` arithmetic, ifunc, `naked`, … Verified on the installed
@@ -255,6 +259,9 @@ stay hidden/internal. Pollution is limited to functions that bytecode actually c
 
 ## 6. Data
 
+> **Implemented differently:** shared variables are reached through pointer slots filled by a synthesized
+> constructor, not through `__cbc_image_base + offset`; see §14 "N2". The text below is the original design.
+
 The data image is a single block laid out by `CBCLowerGlobals` and addressed through
 `llvm.cbc.image.base` (`agents/07` §3). Native code cannot name a CBC global through ELF
 relocations. Policy per global definition `G`, using users **after** partition and cloning:
@@ -372,14 +379,20 @@ All run with `cbc-stdlib-tests/run.sh` (x86-64) and `run-android.sh` (device), a
 ## 13. Open questions
 
 1. Is cloning internal callees the right default, or should native→bytecode edges always be stubs
-   (simplest, slowest)? The flag makes it switchable; measure on a SIMD kernel with helpers.
+   (simplest, slowest)? The flag makes it switchable. **Partly answered:** a stub edge costs one native→bytecode
+   transition (41 ns on the arm64 device, doc 32 §15) against ~1 ns of native work per loop iteration, so
+   cloning stays the default; `--cbc-native-clone=none` is kept for code-size experiments. No SIMD kernel with
+   helpers has been measured end to end.
 2. `src:` at link time cannot see header-defined functions (no per-function origin). Emit
    `"cbc-src"="<path>"` per function in clang when a mode list is in use? Costs a string per
    function; recommend only when `-fcbc-mode-list` is given at compile time.
-3. `areInlineCompatible` is bypassed for `always_inline` callees: verified in this tree
+3. **(Resolved)** `areInlineCompatible` is bypassed for `always_inline` callees: verified in this tree
    (`llvm/lib/Analysis/InlineCost.cpp`: the `AlwaysInline` check at line ~3215 precedes
    `functionsHaveCompatibleAttributes` at ~3230). Hence Level 2's explicit propagation (§32 §3).
-4. Android: bionic's `dlsym` on a DSO handle for hidden-versioned symbols — verify the CBC-facing
+4. **(Answered for functions)** The CBC-facing names are plain default-visibility functions
+   (`__cbc_nat.<name>`), not aliases, and resolve on the arm64 device (`nat_l1`..`nat_l5`). Not tested: a
+   hidden-versioned alias (none is generated) and ifunc, which is rejected on Android by design. Original
+   question: bionic's `dlsym` on a DSO handle for hidden-versioned symbols — verify the CBC-facing
    aliases resolve with `RTLD_LOCAL` (the engine opens the host library with
    `dlopen(dli_fname, RTLD_LAZY|RTLD_LOCAL)`, `cbc-engine/src/runtimesupport/impl/presets.cpp`).
 
@@ -405,7 +418,7 @@ Implemented and verified on x86-64 and on an arm64 Android device (`cbc-stdlib-t
 * `CBCSynthesizeEntry`: a native constructor is a declaration in the bytecode module and is still called.
 
 Differences from the text above: no `"cbc-src"`, the `-fcbc-mode-list` entries are not consulted by Sema (so asm in a list-native function
-still gets `-Wcbc-unsupported`), `llvm.global_dtors` of native functions untested, the TLS-in-clone check is
+still gets `-Wcbc-unsupported`), `__attribute__((destructor))` does not run under `-fcbc` at all (pre-existing, see doc 33 R10), the TLS-in-clone check is
 conservative, `isCallSignatureLowerable` is not shared with `CBCRejectUnsupportedIR` yet.
 Not done: N2 (image-relative shared globals, `CBCNativeImageRewrite`), declaration/definition mode consistency
 across TUs (§4.3, metadata is emitted but not checked).
