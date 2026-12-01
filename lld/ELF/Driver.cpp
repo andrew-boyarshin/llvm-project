@@ -1594,6 +1594,7 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
   ctx.arg.cbcCrt = args.getLastArgValue(OPT_crt);
   ctx.arg.cbcHostOnly = args.hasArg(OPT_cbc_host_only);
   ctx.arg.cbcEmit = args.getLastArgValue(OPT_cbc_emit);
+  ctx.arg.cbcPrintExports = args.hasArg(OPT_cbc_print_exports);
   if (!ctx.arg.cbcMode) {
     if (args.hasArg(OPT_crt))
       ErrAlways(ctx) << "--crt may only be used with --cbc";
@@ -3550,6 +3551,11 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
     cbc::CBCLinkResult Result;
     if (!cbc::linkToMemory(req, Result))
       return;
+    if (ctx.arg.cbcPrintExports)
+      for (const cbc::CBCExport &E : Result.exports)
+        Msg(ctx) << "cbc-export: " << E.name
+                 << (E.defaultVis ? " default" : " hidden")
+                 << (E.addressTaken ? " address-taken" : "");
     if (!ctx.arg.cbcEmit.empty()) {
       std::error_code EC;
       raw_fd_ostream CbcOut(ctx.arg.cbcEmit, EC, sys::fs::OF_None);

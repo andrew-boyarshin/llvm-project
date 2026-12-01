@@ -282,6 +282,13 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
       PB.buildPerModuleDefaultPipeline(OptimizationLevel::O2);
   MPM.run(*Composite, MAM);
 
+  // R1 re-evaluated after O2 (agents/30 §4.2): drop native symbols that no
+  // CBC code references any more.
+  llvm::erase_if(out.nativeSymbols, [&](const std::string &Name) {
+    GlobalValue *GV = Composite->getNamedValue(Name);
+    return !GV || GV->use_empty();
+  });
+
   // N2C stubs make CBC callbacks legal for qsort/pthread_create/etc. Keep
   // rejecting pthread_atfork (fork, not attach) and the existing
   // signal/sigaction async crt guard.

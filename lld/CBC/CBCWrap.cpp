@@ -28,6 +28,9 @@
 #include "llvm/IR/Type.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/FileUtilities.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Program.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
@@ -387,6 +390,33 @@ void appendAotDeps(SmallVectorImpl<std::string> &Storage,
   }
 }
 
+/// Compiler runtime for host code in native inputs (__udivti3, __atomic_*...):
+/// the CBC-side builtins are bitcode and do not serve ELF code. Asks the host
+/// clang next to ld.lld; returns an empty string when it is not found.
+std::string findHostBuiltins(const Triple &Host) {
+  std::string Self =
+      sys::fs::getMainExecutable(/*Argv0=*/nullptr, (void *)&findHostBuiltins);
+  SmallString<256> Clang(Self);
+  sys::path::remove_filename(Clang);
+  sys::path::append(Clang, "clang");
+  if (!sys::fs::can_execute(Clang))
+    return {};
+  SmallString<128> Out;
+  if (sys::fs::createTemporaryFile("cbc-rt", "txt", Out))
+    return {};
+  FileRemover Remove(Out);
+  std::string Target = "--target=" + Host.str();
+  StringRef Args[] = {Clang, Target, "--print-libgcc-file-name"};
+  std::optional<StringRef> Redir[] = {std::nullopt, StringRef(Out), std::nullopt};
+  if (sys::ExecuteAndWait(Clang, Args, std::nullopt, Redir) != 0)
+    return {};
+  auto Buf = MemoryBuffer::getFile(Out);
+  if (!Buf)
+    return {};
+  std::string Path = (*Buf)->getBuffer().trim().str();
+  return sys::fs::exists(Path) ? Path : std::string();
+}
+
 /// Absolute path to host clang next to this ld.lld binary.
 std::string findSiblingClang() {
   // MainExecAddr lets Linux resolve via /proc/self/exe when argv0 is absent.
@@ -461,6 +491,13 @@ bool emitSharedWrap(StringRef outputPath, const CBCLinkResult &result,
   push("-lm");
   push("-ldl");
   appendAotDeps(Storage, result.aotDeps);
+  if (!result.nativeForward.empty()) {
+    if (!Host.isAndroid())
+      push("-lc");
+    std::string Builtins = findHostBuiltins(Host);
+    if (!Builtins.empty())
+      push(Builtins);
+  }
 
   SmallVector<const char *, 32> Argv;
   for (const std::string &S : Storage)

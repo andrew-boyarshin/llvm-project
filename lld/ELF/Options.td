@@ -97,6 +97,8 @@ defm crt: EEq<"crt", "Bitcode runtime linked whole first">;
 def cbc_host_only: FF<"cbc-host-only">,
   HelpText<"With --cbc -shared: emit only the host ELF (trampolines, descriptor); the CBC is not embedded and is "
            "registered by the application (engine_add_cbc_buffer)">;
+def cbc_print_exports: FF<"cbc-print-exports">,
+  HelpText<"With --cbc: print the CBC functions that get a native-to-CBC stub">;
 defm cbc_emit: EEq<"cbc-emit", "With --cbc: also write the CBC image to <file>">;
 def no_native_validation: FF<"no-native-validation">,
   HelpText<"Accepted and ignored (native dynsym validation is not implemented)">;

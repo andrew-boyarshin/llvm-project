@@ -205,8 +205,14 @@ int unsafeLldMain(llvm::ArrayRef<const char *> args,
         }
         if (ElfDriver) {
           // exitEarly=false so we can remove the temp object and return status.
-          WrapR = !ElfDriver(Deferred, stdoutOS, stderrOS,
+          std::string Captured;
+          raw_string_ostream CapOS(Captured);
+          WrapR = !ElfDriver(Deferred, stdoutOS, CapOS,
                              /*exitEarly=*/false, inTestOutputDisabled);
+          stderrOS << Captured;
+          if (WrapR && StringRef(Captured).contains("recompile with -fPIC"))
+            stderrOS << "note: native input objects in a CBC product must be "
+                        "position independent (agents/30)\n";
           CommonLinkerContext::destroy();
         } else {
           err("CBC wrap: ELF driver not available for deferred -shared link");

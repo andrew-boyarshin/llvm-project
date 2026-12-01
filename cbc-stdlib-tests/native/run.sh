@@ -48,4 +48,22 @@ if grep -q "references CBC data 'g_cbc'" err; then echo "PASS cbc-data-error"; e
 $CLANG -fcbc -c "$HERE/dup.S" -o dup.o
 $CLANG -fcbc "$HERE/main4.c" dup.o -o t7 > err 2>&1
 if grep -q "defined both as CBC code" err || grep -q "native 'main'" err; then echo "PASS duplicate-main-error"; else echo "FAIL duplicate-main-error"; cat err; fail=1; fi
+# 5. non-PIC assembly in a shared product: hint after the lld failure (x86-64 only)
+if [[ "$(uname -m)" == x86_64 ]]; then
+  $CLANG -fcbc -c "$HERE/nonpic.S" -o nonpic.o
+  $CLANG -fcbc -fPIC "$HERE/main5.c" nonpic.o -shared -o libnp.so > err 2>&1
+  if grep -q "must be position independent" err; then echo "PASS pic-hint"; else echo "FAIL pic-hint"; cat err; fail=1; fi
+fi
+# 6. exports listing and compiler-runtime libcall in native C (__udivti3 / __int128 division)
+cat > rt.c <<'EOT'
+__int128 rt_div(__int128 a, __int128 b) { return a / b; }
+EOT
+cat > mainrt.c <<'EOT'
+__int128 rt_div(__int128, __int128);
+int main(void) { return rt_div(84, 2) == 42 ? 0 : 1; }
+EOT
+$CLANG -fno-cbc -fPIC -O1 -c rt.c -o rt.o && $CLANG -fcbc -O1 mainrt.c rt.o -o t8
+check native-runtime-libcall 0 ./t8
+$CLANG -fcbc -O1 -fPIC mainrt.c rt.o -shared -o librt.so
+if "$PREFIX/bin/llvm-nm" -D librt.so | grep -q ' U __divti3'; then echo "FAIL shared-builtins (__divti3 unresolved)"; fail=1; else echo "PASS shared-builtins"; fi
 exit $fail

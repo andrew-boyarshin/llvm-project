@@ -284,6 +284,23 @@ Implemented (x86-64 verified; `cbc-stdlib-tests/native/run.sh`, `clang/test/Driv
 * Verified by run: `asm_call_cb` calls a hidden CBC function with 8 integer arguments (two on the
   stack), so **open question 2 is answered for x86-64: stack-argument N2C works**.
 
-Not done: `-lc`/`-lgcc` for native objects (§3.3), AArch64 BTI warning (§6), PIC hint (§2.2 item 2),
-`--cbc-print-exports`, lld lit tests, R1 re-evaluation after O2, hidden-symbol thunks (§9), AArch64
-run.
+Also implemented in the second pass:
+
+* `-lc` (not on Android) and the host compiler runtime (`clang --print-libgcc-file-name` of the
+  sibling clang, only if the file exists) appended to the deferred DSO link when native inputs exist;
+  the PIE link gets both from the clang driver.
+* AArch64: warning when an extracted native member lacks the BTI GNU property
+  (`-Wl,-z,force-bti` is passed through by the driver).
+* PIC hint: the deferred DSO link's stderr is captured; on `recompile with -fPIC` a note is added.
+* `--cbc-print-exports` (lists every N2C stub candidate); R1 re-evaluated after O2 so only still
+  referenced native symbols produce `-u`/`--export-dynamic-symbol`.
+* Tests: `lld/test/ELF/cbc-native-input.s` (R1, R3, R2 export listing), `cbc-stdlib-tests/native/run.sh`
+  (PIC hint, `__int128` libcall in native C, shared builtins), and a native-inputs section in
+  `run-android.sh` (arm64 device: assembly with an N2C callback, native object).
+
+Android finding: an N2C callback with **stack arguments** (more than 8 integer arguments) crashes
+on arm64 (bus error), while 8 register arguments work. This is the existing gap listed in
+`cbc-stdlib-tests/remaining-issues.md`, independent of native inputs; the AArch64 asm test therefore
+uses 8 register arguments. On x86-64 stack arguments work (§12 above).
+
+Not done: hidden-symbol thunks (§9), by decision.

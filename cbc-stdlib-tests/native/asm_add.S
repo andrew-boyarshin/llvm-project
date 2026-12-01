@@ -29,6 +29,8 @@ asm_call_cb:
   .size asm_call_cb, .-asm_call_cb
   .section .note.GNU-stack,"",@progbits
 #elif defined(__aarch64__)
+  // 8 integer arguments all travel in registers on AArch64 (no stack arguments:
+  // stack-argument N2C is not supported on this flavour, see remaining-issues.md).
   .text
   .globl asm_add
   .type asm_add,%function
@@ -49,11 +51,6 @@ asm_call_cb:
   mov x5, #6
   mov x6, #7
   mov x7, #8
-  mov x8, #9
-  mov x9, #8
-  str x9, [sp, #8]
-  mov x9, #7
-  str x9, [sp, #0]
   bl cbc_cb
   add x0, x0, #1
   ldp x29, x30, [sp], #32

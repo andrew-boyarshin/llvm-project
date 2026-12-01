@@ -21,6 +21,8 @@
 #include "llvm/IR/Module.h"
 #include "llvm/Object/Archive.h"
 #include "llvm/Object/ELFObjectFile.h"
+#include "llvm/Support/Endian.h"
+#include "llvm/Support/MathExtras.h"
 
 using namespace llvm;
 using namespace lld;
@@ -39,9 +41,34 @@ struct NativeMember {
   StringMap<NativeDef> defs;
   StringSet<> undefs;
   bool hasInitArray = false;
+  bool hasBTI = false;
   bool lazy = false;
   bool extracted = false;
 };
+
+// GNU property note: GNU_PROPERTY_AARCH64_FEATURE_1_AND (0xc0000000), bit 0 is
+// BTI.
+bool noteHasBTI(StringRef Data) {
+  auto U32 = [&](size_t Off) {
+    return support::endian::read32le(Data.data() + Off);
+  };
+  size_t Off = 0;
+  while (Off + 16 <= Data.size()) {
+    uint32_t NameSz = U32(Off), DescSz = U32(Off + 4), Type = U32(Off + 8);
+    size_t Desc = Off + 12 + alignTo(NameSz, 4);
+    size_t End = Desc + alignTo(DescSz, 8);
+    if (End > Data.size() || Type != 5 /*NT_GNU_PROPERTY_TYPE_0*/)
+      return false;
+    for (size_t P = Desc; P + 8 <= Desc + DescSz;) {
+      uint32_t PType = U32(P), PSize = U32(P + 4);
+      if (PType == 0xc0000000u && PSize >= 4 && P + 12 <= Data.size())
+        return U32(P + 8) & 1;
+      P += 8 + alignTo(PSize, 8);
+    }
+    Off = End;
+  }
+  return false;
+}
 
 bool scanMember(NativeMember &M) {
   auto *ELFObj = dyn_cast<object::ELFObjectFileBase>(M.obj.get());
@@ -85,6 +112,13 @@ bool scanMember(NativeMember &M) {
     }
     if (SName->starts_with(".init_array") || SName->starts_with(".ctors"))
       M.hasInitArray = true;
+    if (*SName == ".note.gnu.property") {
+      Expected<StringRef> Data = Sec.getContents();
+      if (Data)
+        M.hasBTI = noteHasBTI(*Data);
+      else
+        consumeError(Data.takeError());
+    }
   }
   return true;
 }
@@ -304,6 +338,14 @@ bool cbc::analyzeNativeInputs(Module &Composite,
         warn("CBC: native constructor in '" + M->name +
              "' may run before the CBC image is loaded; give it "
              "init_priority > 65535");
+
+  // BTI (AArch64): one unmarked input drops the whole product's marking.
+  if (T.isAArch64())
+    for (auto &M : Members)
+      if (M->extracted && !M->hasBTI)
+        warn("CBC: native input '" + M->name +
+             "' lacks BTI; the product will not be BTI-guarded (pass "
+             "-Wl,-z,force-bti to force it)");
 
   llvm::sort(Out.nativeSymbols);
   return Ok;

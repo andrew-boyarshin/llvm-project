@@ -43,6 +43,19 @@ if [[ -n "${CJ_ANDROID_RUNTIME:-}" && -f "$CJ_ANDROID_RUNTIME/libcangjie-runtime
   printf 'CBC with the Cangjie runtime in the process: '; run ./mixed ./liba.so 2>&1 | tail -1 | grep -q '^OK$' && echo ok || { echo FAIL; fail=1; }
 fi
 
+echo "== native inputs (agents/30): assembly, native object, native archive"
+NAT="$HERE/native"
+cbcc clang -c "$NAT/asm_add.S" -o "$work/asm_add.o" \
+ && "$TC/bin/aarch64-linux-android23-clang" -fPIC -O1 -c "$NAT/vendor.c" -o "$work/vendor.o" \
+ && cbcc clang -fvisibility=default -shared -fPIC -Dmain=cbc_test_main "$NAT/main.c" "$work/asm_add.o" -o "$work/out/nat_asm.so" \
+ && cbcc clang -fvisibility=default -shared -fPIC -Dmain=cbc_test_main "$NAT/main2.c" "$work/vendor.o" -o "$work/out/nat_obj.so" \
+ && "${ADB[@]}" push "$work/out/nat_asm.so" "$work/out/nat_obj.so" "$REMOTE/t/" >/dev/null 2>&1 \
+ || { echo "native inputs: BUILD FAIL"; fail=1; }
+for b in nat_asm nat_obj; do
+  rc=$(run "./driver t/$b.so >/dev/null 2>&1; echo \$?" | tail -1 | tr -d '\r')
+  [[ $rc == 0 ]] && echo "$b: ok" || { echo "$b: rc=$rc"; fail=1; }
+done
+
 echo "== examples (puts, stdio-file, iostream write to /tmp, which Android lacks: expected rc=1)"
 for f in "$HERE"/c/*.c "$HERE"/cxx/*.cpp; do
   n=$(basename "$f"); b=${n%.*}; drv=clang; std=; [[ $f == *.cpp ]] && { drv=clang++; std=-std=c++20; }

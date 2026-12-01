@@ -348,6 +348,7 @@ struct Config {
   llvm::StringRef cbcCrt;
   bool cbcHostOnly = false;
   llvm::StringRef cbcEmit;
+  bool cbcPrintExports = false;
   bool cbcWarnedStatic = false;
   BsymbolicKind bsymbolic = BsymbolicKind::None;
   CGProfileSortKind callGraphProfileSort;
