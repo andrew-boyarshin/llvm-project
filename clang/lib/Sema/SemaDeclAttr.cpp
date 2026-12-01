@@ -3925,6 +3925,38 @@ static void handleEnumExtensibilityAttr(Sema &S, Decl *D,
                  EnumExtensibilityAttr(S.Context, AL, ExtensibilityKind));
 }
 
+static void handleCBCModeAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
+  if (!AL.isArgIdent(0)) {
+    S.Diag(AL.getLoc(), diag::err_attribute_argument_n_type)
+        << AL << 0 << AANT_ArgumentIdentifier;
+    return;
+  }
+  CBCModeAttr::Kind Mode;
+  IdentifierInfo *II = AL.getArgAsIdent(0)->getIdentifierInfo();
+  if (!CBCModeAttr::ConvertStrToKind(II->getName(), Mode)) {
+    S.Diag(AL.getLoc(), diag::warn_attribute_type_not_supported) << AL << II;
+    return;
+  }
+  if (const auto *FD = dyn_cast<FunctionDecl>(D)) {
+    if (Mode == CBCModeAttr::Native && FD->isMain() && S.isCBCCompilation()) {
+      S.Diag(AL.getLoc(), diag::err_cbc_native_main);
+      return;
+    }
+    for (const FunctionDecl *Prev = FD->getPreviousDecl(); Prev;
+         Prev = Prev->getPreviousDecl())
+      if (const auto *PA = Prev->getAttr<CBCModeAttr>()) {
+        if (PA->getMode() != Mode) {
+          S.Diag(AL.getLoc(), diag::err_cbc_mode_mismatch)
+              << II->getName() << CBCModeAttr::ConvertKindToStr(PA->getMode());
+          S.Diag(PA->getLocation(), diag::note_previous_attribute);
+          return;
+        }
+        break;
+      }
+  }
+  D->addAttr(::new (S.Context) CBCModeAttr(S.Context, AL, Mode));
+}
+
 /// Handle __attribute__((format_arg((idx)))) attribute based on
 /// https://gcc.gnu.org/onlinedocs/gcc/Common-Function-Attributes.html
 static void handleFormatArgAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
@@ -7842,6 +7874,9 @@ ProcessDeclAttribute(Sema &S, Decl *D, const ParsedAttr &AL,
     break;
   case ParsedAttr::AT_OptimizeNone:
     handleOptimizeNoneAttr(S, D, AL);
+    break;
+  case ParsedAttr::AT_CBCMode:
+    handleCBCModeAttr(S, D, AL);
     break;
   case ParsedAttr::AT_EnumExtensibility:
     handleEnumExtensibilityAttr(S, D, AL);

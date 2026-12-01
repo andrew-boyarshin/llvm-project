@@ -349,6 +349,9 @@ struct Config {
   bool cbcHostOnly = false;
   llvm::StringRef cbcEmit;
   bool cbcPrintExports = false;
+  bool cbcPrintPartition = false;
+  llvm::StringRef cbcNativeClone;
+  llvm::SmallVector<llvm::StringRef, 0> cbcModeLists;
   bool cbcWarnedStatic = false;
   BsymbolicKind bsymbolic = BsymbolicKind::None;
   CGProfileSortKind callGraphProfileSort;

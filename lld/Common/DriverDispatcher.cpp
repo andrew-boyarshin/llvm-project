@@ -219,8 +219,10 @@ int unsafeLldMain(llvm::ArrayRef<const char *> args,
           WrapR = 1;
         }
       }
-      if (!TmpObj.empty())
-        fs::remove(TmpObj);
+      // Newline separated list (wrap object, generated native objects).
+      for (StringRef F : llvm::split(TmpObj, '\n'))
+        if (!F.empty())
+          fs::remove(F);
       if (WrapR)
         r = WrapR;
     }

@@ -13,6 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "clang/AST/ASTContext.h"
+#include "clang/AST/Attr.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/Type.h"
 #include "clang/Basic/SourceManager.h"
@@ -35,8 +36,14 @@ bool Sema::cbcForbidsLongDouble() const {
 }
 
 bool Sema::shouldDiagnoseCBCUnsupported(SourceLocation Loc) const {
-  return isCBCCompilation() && Loc.isValid() &&
-         !SourceMgr.isInSystemHeader(Loc);
+  if (!isCBCCompilation() || !Loc.isValid() || SourceMgr.isInSystemHeader(Loc))
+    return false;
+  // A function marked native is compiled to host code: nothing to warn about.
+  if (const FunctionDecl *FD = getCurFunctionDecl(/*AllowLambda=*/true))
+    if (const auto *A = FD->getAttr<CBCModeAttr>())
+      if (A->getMode() == CBCModeAttr::Native)
+        return false;
+  return true;
 }
 
 bool Sema::isCBCForbiddenLongDouble(QualType T) const {

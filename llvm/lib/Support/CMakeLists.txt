@@ -177,6 +177,7 @@ add_llvm_component_library(LLVMSupport
   BlockFrequency.cpp
   BranchProbability.cpp
   BuryPointer.cpp
+  CBCModeList.cpp
   CachePruning.cpp
   Caching.cpp
   CHERICapabilityFormat.cpp

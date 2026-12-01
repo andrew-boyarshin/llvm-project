@@ -2029,6 +2029,14 @@ def FlagEnum : InheritableAttr {
   let SimpleHandler = 1;
 }
 
+def CBCMode : InheritableAttr {
+  let Spellings = [Clang<"cbc">];
+  let Subjects = SubjectList<[Function]>;
+  let Args = [EnumArgument<"Mode", "Kind", /*is_string=*/false,
+              ["native", "bytecode", "auto"], ["Native", "Bytecode", "Auto"]>];
+  let Documentation = [CBCModeDocs];
+}
+
 def EnumExtensibility : InheritableAttr {
   let Spellings = [Clang<"enum_extensibility">];
   let Subjects = SubjectList<[Enum]>;

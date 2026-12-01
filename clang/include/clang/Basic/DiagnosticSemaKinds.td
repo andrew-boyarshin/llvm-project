@@ -10118,6 +10118,11 @@ let CategoryName = "Inline Assembly Issue" in {
   def err_asm_operand_empty_string : Error<
      "cannot use an empty string literal in 'asm'">;
 
+  def err_cbc_mode_mismatch : Error<
+    "'cbc(%0)' conflicts with the previous declaration's 'cbc(%1)'">;
+  def err_cbc_native_main : Error<
+    "'main' is the CBC entry point and cannot be 'cbc(native)'; move the work "
+    "to a helper function">;
   def warn_cbc_long_double : Warning<
     "'long double' operations are not available in CBC code">,
     InGroup<CBCUnsupported>;

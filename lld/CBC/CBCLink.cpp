@@ -27,6 +27,8 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Object/Archive.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/CBCModeList.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Support/SourceMgr.h"
@@ -35,6 +37,9 @@
 #include "llvm/TargetParser/Triple.h"
 #include "CBCFileWriter.h"
 #include "CBCNative.h"
+#include "CBCPartition.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/VirtualFileSystem.h"
 #include <set>
 #include <utility>
 #include <vector>
@@ -73,6 +78,19 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
     return false;
   }
 
+  std::unique_ptr<CBCModeList> ModeList;
+  if (!request.modeLists.empty()) {
+    std::vector<std::string> Paths;
+    for (StringRef P : request.modeLists)
+      Paths.push_back(P.str());
+    std::string ListErr;
+    ModeList = CBCModeList::create(Paths, *vfs::getRealFileSystem(), ListErr);
+    if (!ModeList) {
+      error("cannot read --cbc-mode-list: " + ListErr);
+      return false;
+    }
+  }
+
   LLVMContext Ctx;
   SMDiagnostic Err;
   auto Composite = std::make_unique<Module>("lld-cbc", Ctx);
@@ -89,6 +107,8 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
     }
     if (!checkCBCModuleFlag(*M, MB.getBufferIdentifier()))
       return false;
+    if (ModeList)
+      cbc::applyModeList(*M, *ModeList);
     SawCBC = true;
     Triple MT(M->getTargetTriple());
     if (ExpectedTriple.getTriple().empty())
@@ -183,6 +203,8 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
         }
         if (!checkCBCModuleFlag(*M, Path.str() + "(" + Item.second + ")"))
           return false;
+        if (ModeList)
+          cbc::applyModeList(*M, *ModeList);
         if (L.linkInModule(std::move(M))) {
           error("failed to link member of " + Path + " defining " +
                 Item.second);
@@ -212,6 +234,33 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
   }
   if (HasNativeCxx)
     return false;
+
+  // Level 1 (agents/31): split off the natively compiled functions before any
+  // optimization, so nothing is inlined across the boundary.
+  {
+    cbc::PartitionOptions PO;
+    PO.cloneInternal = request.nativeCloneInternal;
+    PO.print = request.printPartition;
+    std::unique_ptr<Module> NativeMod;
+    if (!cbc::partitionComposite(*Composite, NativeMod, PO))
+      return false;
+    if (NativeMod) {
+      SmallVector<char, 0> Obj;
+      if (!cbc::compileNativeModule(*NativeMod, ExpectedTriple, Obj))
+        return false;
+      SmallString<256> Tmp;
+      int FD = -1;
+      if (std::error_code EC =
+              sys::fs::createTemporaryFile("cbc-native", "o", FD, Tmp)) {
+        error("CBC: cannot create temp object: " + EC.message());
+        return false;
+      }
+      raw_fd_ostream FOS(FD, /*shouldClose=*/true);
+      FOS.write(Obj.data(), Obj.size());
+      FOS.close();
+      out.generatedObjects.push_back(std::string(Tmp));
+    }
+  }
 
   if (!cbc::analyzeNativeInputs(*Composite, request.nativeInputs,
                                 ExpectedTriple, out))

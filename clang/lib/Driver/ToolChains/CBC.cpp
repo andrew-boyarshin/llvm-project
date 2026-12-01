@@ -92,6 +92,11 @@ void cbc::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     CmdArgs.push_back("-shared");
   CmdArgs.push_back("-o");
   CmdArgs.push_back(Output.getFilename());
+  for (const Arg *A : Args.filtered(options::OPT_fcbc_mode_list_EQ)) {
+    A->claim();
+    CmdArgs.push_back(
+        Args.MakeArgString(Twine("--cbc-mode-list=") + A->getValue()));
+  }
 
   const std::string TargetDir = cbc::getTargetDirName(getToolChain().getTriple());
   SmallString<256> Crt(getToolChain().getDriver().Dir);

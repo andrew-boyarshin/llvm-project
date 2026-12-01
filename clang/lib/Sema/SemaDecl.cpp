@@ -2961,6 +2961,17 @@ static bool mergeDeclAttribute(Sema &S, NamedDecl *D,
         AA->getDeprecated(), AA->getObsoleted(), AA->getUnavailable(),
         AA->getMessage(), AA->getStrict(), AA->getReplacement(), AMK,
         AA->getPriority(), AA->getEnvironment(), InferredPlatformII);
+  } else if (const auto *CA = dyn_cast<CBCModeAttr>(Attr)) {
+    if (const auto *Existing = D->getAttr<CBCModeAttr>()) {
+      if (Existing->getMode() != CA->getMode()) {
+        S.Diag(Existing->getLocation(), diag::err_cbc_mode_mismatch)
+            << CBCModeAttr::ConvertKindToStr(Existing->getMode())
+            << CBCModeAttr::ConvertKindToStr(CA->getMode());
+        S.Diag(CA->getLocation(), diag::note_previous_attribute);
+      }
+      return false;
+    }
+    NewAttr = cast<InheritableAttr>(CA->clone(S.Context));
   } else if (const auto *VA = dyn_cast<VisibilityAttr>(Attr))
     NewAttr = S.mergeVisibilityAttr(D, *VA, VA->getVisibility());
   else if (const auto *VA = dyn_cast<TypeVisibilityAttr>(Attr))

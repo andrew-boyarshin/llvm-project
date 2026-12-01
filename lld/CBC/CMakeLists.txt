@@ -1,6 +1,7 @@
 add_lld_library(lldCBC
   CBCLink.cpp
   CBCNative.cpp
+  CBCPartition.cpp
   CBCWrap.cpp
 
   LINK_COMPONENTS
@@ -9,6 +10,7 @@ add_lld_library(lldCBC
   BitReader
   CodeGen
   Core
+  Demangle
   IPO
   IRReader
   Linker

@@ -1197,6 +1197,13 @@ void CodeGenModule::Release() {
   EmitVTablesOpportunistically();
   applyGlobalValReplacements();
   applyReplacements();
+  if (!CBCModeDecls.empty()) {
+    llvm::NamedMDNode *NMD = TheModule.getOrInsertNamedMetadata("cbc.mode.decls");
+    for (const auto &[Name, Mode] : CBCModeDecls)
+      NMD->addOperand(llvm::MDNode::get(
+          getLLVMContext(), {llvm::MDString::get(getLLVMContext(), Name),
+                             llvm::MDString::get(getLLVMContext(), Mode)}));
+  }
   emitMultiVersionFunctions();
   emitPFPFieldsWithEvaluatedOffset();
   emitGlobalDeleteForwardingBodies();
@@ -2945,6 +2952,73 @@ void CodeGenModule::SetLLVMFunctionAttributes(GlobalDecl GD,
   }
   F->setAttributes(PAL);
   F->setCallingConv(static_cast<llvm::CallingConv::ID>(CallingConv));
+  if (getLangOpts().CBC && !IsThunk)
+    setCBCModeAttr(GD, F);
+}
+
+void CodeGenModule::setCBCModeAttr(GlobalDecl GD, llvm::Function *F) {
+  const auto *FD = dyn_cast_or_null<FunctionDecl>(GD.getDecl());
+  if (!FD)
+    return;
+  using Mode = llvm::CBCModeList::Mode;
+  Mode M = Mode::None;
+  std::string Origin;
+  const FunctionDecl *Def = nullptr;
+  bool HasBody = FD->hasBody(Def);
+  if (const auto *A = FD->getMostRecentDecl()->getAttr<CBCModeAttr>()) {
+    M = A->getMode() == CBCModeAttr::Native     ? Mode::Native
+        : A->getMode() == CBCModeAttr::Bytecode ? Mode::Bytecode
+                                                : Mode::Auto;
+    Origin = "attribute";
+  }
+  if (HasBody && !getCodeGenOpts().CBCModeListFiles.empty()) {
+    if (!CBCModesLoaded) {
+      CBCModesLoaded = true;
+      std::string Err;
+      CBCModes = llvm::CBCModeList::create(getCodeGenOpts().CBCModeListFiles,
+                                           *getFileSystem(), Err);
+      if (!CBCModes)
+        getDiags().Report(diag::err_fe_error_reading)
+            << getCodeGenOpts().CBCModeListFiles.front() << Err;
+    }
+    if (CBCModes) {
+      const SourceManager &SM = getContext().getSourceManager();
+      SourceLocation Loc = SM.getFileLoc(Def->getLocation());
+      StringRef Src = SM.getFilename(Loc);
+      StringRef Main;
+      if (OptionalFileEntryRef E = SM.getFileEntryRefForID(SM.getMainFileID()))
+        Main = E->getName();
+      std::string Qual = FD->getQualifiedNameAsString();
+      llvm::CBCModeList::Match Hit =
+          CBCModes->query(Src, Main, F->getName(), Qual);
+      if (Hit.M != Mode::None) {
+        if (M != Mode::None && M != Hit.M)
+          Origin = "mode list " + CBCModes->describe(Hit) +
+                   " (overrides the attribute)";
+        else
+          Origin = "mode list " + CBCModes->describe(Hit);
+        M = Hit.M;
+      }
+    }
+  }
+  if (M == Mode::None && HasBody) {
+    StringRef D = getCodeGenOpts().CBCDefaultMode;
+    if (D == "native")
+      M = Mode::Native;
+    else if (D == "bytecode")
+      M = Mode::Bytecode;
+    if (M != Mode::None)
+      Origin = "-fcbc-default-mode";
+  }
+  if (M == Mode::None || M == Mode::Auto)
+    return;
+  if (M == Mode::Native && FD->isMain())
+    return; // main is the CBC entry; the attribute diagnoses, lists are ignored
+  F->addFnAttr("cbc-mode", llvm::CBCModeList::modeName(M));
+  F->addFnAttr("cbc-mode-origin", Origin);
+  if (!HasBody)
+    CBCModeDecls.emplace_back(F->getName().str(),
+                              llvm::CBCModeList::modeName(M));
 }
 
 static void removeImageAccessQualifier(std::string& TyName) {

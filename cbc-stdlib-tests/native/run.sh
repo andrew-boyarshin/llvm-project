@@ -66,4 +66,19 @@ $CLANG -fno-cbc -fPIC -O1 -c rt.c -o rt.o && $CLANG -fcbc -O1 mainrt.c rt.o -o t
 check native-runtime-libcall 0 ./t8
 $CLANG -fcbc -O1 -fPIC mainrt.c rt.o -shared -o librt.so
 if "$PREFIX/bin/llvm-nm" -D librt.so | grep -q ' U __divti3'; then echo "FAIL shared-builtins (__divti3 unresolved)"; fail=1; else echo "PASS shared-builtins"; fi
+# 7. Level 1: native functions (agents/31)
+$CLANG -fcbc -O1 "$HERE/l1_native.c" -o l1
+check l1-native-functions 0 ./l1
+$CLANG -fcbc -O2 "$HERE/l1_native.c" -o l1o2
+check l1-native-functions-O2 0 ./l1o2
+$CLANG -fcbc -O1 -fcbc-mode-list="$HERE/l1_modelist.txt" "$HERE/l1_modelist.c" -o l1m
+check l1-mode-list 0 ./l1m
+$CLANG -fcbc -O1 "$HERE/l1_modelist.c" -o l1m_none -Wno-cbc-unsupported > err 2>&1
+if [[ $? -ne 0 ]]; then echo "PASS l1-asm-without-list-fails"; else echo "FAIL l1-asm-without-list-fails"; fail=1; fi
+$CLANG -fcbc "$HERE/l1_main_native.c" -o l1x > err 2>&1
+if grep -q "cannot be 'cbc(native)'" err; then echo "PASS l1-native-main-error"; else echo "FAIL l1-native-main-error"; cat err; fail=1; fi
+$CLANG -fcbc "$HERE/l1_shared_global.c" -o l1y > err 2>&1
+if grep -q "used by native function" err; then echo "PASS l1-shared-global-error"; else echo "FAIL l1-shared-global-error"; cat err; fail=1; fi
+$PREFIX/bin/clang++ -fcbc "$HERE/l1_eh.cpp" -o l1z > err 2>&1
+if grep -q "cannot contain C++ exception handling" err; then echo "PASS l1-eh-error"; else echo "FAIL l1-eh-error"; cat err; fail=1; fi
 exit $fail

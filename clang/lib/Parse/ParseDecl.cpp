@@ -502,6 +502,11 @@ unsigned Parser::ParseAttributeArgsCommon(
   if (ChangeKWThisToIdent && Tok.is(tok::kw_this))
     Tok.setKind(tok::identifier);
 
+  // cbc(auto): 'auto' is a keyword in C23 and C++ but names a mode here.
+  if (Tok.is(tok::kw_auto) && AttrName->getName().trim("_") == "cbc" &&
+      NextToken().is(tok::r_paren))
+    Tok.setKind(tok::identifier);
+
   ArgsVector ArgExprs;
   if (Tok.is(tok::identifier)) {
     // If this attribute wants an 'identifier' argument, make it so.

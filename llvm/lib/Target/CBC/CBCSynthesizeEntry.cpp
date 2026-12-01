@@ -41,7 +41,10 @@ void callSortedCtors(IRBuilder<> &B, Module &M) {
           auto *PriC = dyn_cast<ConstantInt>(CS->getOperand(0));
           Value *FnV = CS->getOperand(1)->stripPointerCasts();
           auto *Fn = dyn_cast<Function>(FnV);
-          if (!PriC || !Fn || Fn->isDeclaration())
+          // A native function (agents/31) is a declaration here, called by name.
+          if (!PriC || !Fn ||
+              (Fn->isDeclaration() &&
+               Fn->getFnAttribute("cbc-mode").getValueAsString() != "native"))
             continue;
           Items.push_back({(int)PriC->getSExtValue(), Fn});
         }

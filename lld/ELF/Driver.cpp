@@ -1595,6 +1595,10 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
   ctx.arg.cbcHostOnly = args.hasArg(OPT_cbc_host_only);
   ctx.arg.cbcEmit = args.getLastArgValue(OPT_cbc_emit);
   ctx.arg.cbcPrintExports = args.hasArg(OPT_cbc_print_exports);
+  ctx.arg.cbcPrintPartition = args.hasArg(OPT_cbc_print_partition);
+  ctx.arg.cbcNativeClone = args.getLastArgValue(OPT_cbc_native_clone);
+  for (auto *arg : args.filtered(OPT_cbc_mode_list))
+    ctx.arg.cbcModeLists.push_back(arg->getValue());
   if (!ctx.arg.cbcMode) {
     if (args.hasArg(OPT_crt))
       ErrAlways(ctx) << "--crt may only be used with --cbc";
@@ -3533,6 +3537,15 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
                      : cbc::CBCNativeInput::WholeArchive,
            it.path.str(), it.mb});
     req.nativeInputs = nativeInputs;
+    req.modeLists = ctx.arg.cbcModeLists;
+    req.printPartition = ctx.arg.cbcPrintPartition;
+    if (!ctx.arg.cbcNativeClone.empty()) {
+      if (ctx.arg.cbcNativeClone != "none" && ctx.arg.cbcNativeClone != "internal") {
+        Err(ctx) << "--cbc-native-clone must be none or internal";
+        return;
+      }
+      req.nativeCloneInternal = ctx.arg.cbcNativeClone == "internal";
+    }
     req.outputPath = ctx.arg.outputFile;
     req.triple = triple;
     req.wrap = true;

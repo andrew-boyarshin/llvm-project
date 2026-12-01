@@ -587,6 +587,16 @@ void Linux::addClangTargetOptions(const llvm::opt::ArgList &DriverArgs,
                                   Action::OffloadKind DeviceOffloadKind) const {
   if (CBCMode) {
     CC1Args.push_back("-fcbc");
+    for (const llvm::opt::Arg *A :
+         DriverArgs.filtered(options::OPT_fcbc_mode_list_EQ)) {
+      A->claim();
+      CC1Args.push_back(DriverArgs.MakeArgString(
+          llvm::Twine("-fcbc-mode-list=") + A->getValue()));
+    }
+    if (const llvm::opt::Arg *A =
+            DriverArgs.getLastArg(options::OPT_fcbc_default_mode_EQ))
+      CC1Args.push_back(DriverArgs.MakeArgString(
+          llvm::Twine("-fcbc-default-mode=") + A->getValue()));
     CC1Args.push_back("-femulated-tls");
     CC1Args.push_back("-fno-common");
     // Dynsym APIs are opt-in (visibility("default")) for both DSO and PIE wrap.

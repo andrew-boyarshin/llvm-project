@@ -1,0 +1,646 @@
+//===- CBCPartition.cpp - Native functions in a CBC product ---------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "CBCPartition.h"
+#include "lld/Common/ErrorHandler.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SetVector.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/GlobalAlias.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/LegacyPassManager.h"
+#include "llvm/IR/Module.h"
+#include "llvm/MC/TargetRegistry.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/raw_ostream.h"
+#include "llvm/Target/TargetMachine.h"
+#include "llvm/Target/TargetOptions.h"
+#include "llvm/TargetParser/Host.h"
+#include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Demangle/Demangle.h"
+
+using namespace llvm;
+using namespace lld;
+
+void cbc::applyModeList(Module &M, const CBCModeList &List) {
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    std::string Demangled = demangle(F.getName());
+    CBCModeList::Match Hit =
+        List.query(M.getSourceFileName(), M.getSourceFileName(), F.getName(),
+                   Demangled == F.getName() ? StringRef() : StringRef(Demangled));
+    if (Hit.M == CBCModeList::Mode::None)
+      continue;
+    F.removeFnAttr("cbc-mode");
+    if (Hit.M != CBCModeList::Mode::Auto)
+      F.addFnAttr("cbc-mode", CBCModeList::modeName(Hit.M));
+    F.addFnAttr("cbc-mode-origin", "mode list " + List.describe(Hit));
+  }
+}
+
+namespace {
+
+bool isForbiddenSigType(Type *Ty) {
+  if (Ty->isVectorTy() || Ty->isX86_FP80Ty() || Ty->isFP128Ty() ||
+      Ty->isHalfTy() || Ty->isBFloatTy())
+    return true;
+  if (auto *ST = dyn_cast<StructType>(Ty)) {
+    for (Type *E : ST->elements())
+      if (isForbiddenSigType(E))
+        return true;
+  }
+  if (auto *AT = dyn_cast<ArrayType>(Ty))
+    return isForbiddenSigType(AT->getElementType());
+  return false;
+}
+
+/// Can a call with this signature cross the bytecode/native boundary?
+bool sigLegal(FunctionType *FT) {
+  if (isForbiddenSigType(FT->getReturnType()))
+    return false;
+  for (Type *P : FT->params())
+    if (isForbiddenSigType(P))
+      return false;
+  return true;
+}
+
+bool isNativeMode(const Function &F) {
+  return F.getFnAttribute("cbc-mode").getValueAsString() == "native";
+}
+
+std::string describeFn(const Function &F) {
+  std::string D = demangle(F.getName());
+  return "'" + D + "'";
+}
+
+std::string origin(const Function &F) {
+  Attribute A = F.getFnAttribute("cbc-mode-origin");
+  return A.isValid() ? A.getValueAsString().str() : std::string();
+}
+
+struct Partitioner {
+  Module &C;
+  const cbc::PartitionOptions &Opts;
+  SetVector<Function *> Native;     // definitions compiled natively
+  DenseMap<Function *, std::string> Reason;
+  DenseMap<Function *, Function *> ForcedBy; // callee that forced F native
+  SetVector<Function *> Clones;     // internal copies placed in N
+  SetVector<GlobalVariable *> NativeData;
+  SetVector<GlobalVariable *> CloneConst;
+  /// Clones whose original is still used by bytecode (it stays in C).
+  SetVector<Function *> LiveClones;
+  bool Failed = false;
+
+  Partitioner(Module &C, const cbc::PartitionOptions &O) : C(C), Opts(O) {}
+
+  void err(const Twine &T) {
+    error("CBC: " + T);
+    Failed = true;
+  }
+
+  /// A function whose body lives in the bytecode module.
+  bool bytecodeSide(const Function *F) const {
+    return !Native.count(const_cast<Function *>(F)) &&
+           (!Clones.count(const_cast<Function *>(F)) ||
+            LiveClones.count(const_cast<Function *>(F)));
+  }
+
+  void computeLiveClones() {
+    bool Changed = true;
+    while (Changed) {
+      Changed = false;
+      for (Function *H : Clones) {
+        if (LiveClones.count(H))
+          continue;
+        for (const User *U : H->users()) {
+          bool Live = false;
+          if (auto *I = dyn_cast<Instruction>(U))
+            Live = bytecodeSide(I->getFunction());
+          else
+            Live = true;
+          if (Live) {
+            LiveClones.insert(H);
+            Changed = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  bool inN(const Function *F) const {
+    return Native.count(const_cast<Function *>(F)) ||
+           Clones.count(const_cast<Function *>(F));
+  }
+
+  static bool isForbiddenName(StringRef N) {
+    return N == "main" || N == "__cbc_main" || N.starts_with("__cbc_");
+  }
+
+  /// Functions that contain C++ exception handling or call the unwinder.
+  static bool hasEH(const Function &F) {
+    for (const BasicBlock &BB : F)
+      for (const Instruction &I : BB) {
+        if (isa<InvokeInst>(I) || isa<LandingPadInst>(I) || isa<ResumeInst>(I) ||
+            isa<CleanupReturnInst>(I) || isa<CatchReturnInst>(I))
+          return true;
+        if (const auto *CB = dyn_cast<CallBase>(&I))
+          if (const Function *Callee = CB->getCalledFunction()) {
+            StringRef N = Callee->getName();
+            if (N.starts_with("__cxa_") || N.starts_with("_Unwind_"))
+              return true;
+          }
+      }
+    return false;
+  }
+
+  /// Callers (functions with a call or other instruction use) of \p F.
+  void forEachInstructionUser(Function *F,
+                              function_ref<void(Function *Caller, bool Direct)> CB) {
+    for (Use &U : F->uses()) {
+      auto *I = dyn_cast<Instruction>(U.getUser());
+      if (!I)
+        continue;
+      auto *Call = dyn_cast<CallBase>(I);
+      bool Direct = Call && Call->getCalledOperand() == F &&
+                    !Call->isArgOperand(&U);
+      CB(I->getFunction(), Direct);
+    }
+  }
+
+  bool seed() {
+    for (Function &F : C) {
+      if (F.isDeclaration() || !isNativeMode(F))
+        continue;
+      if (isForbiddenName(F.getName())) {
+        err("'" + F.getName() +
+            "' is part of the CBC runtime or entry and cannot be native" +
+            (origin(F).empty() ? "" : " (" + origin(F) + ")"));
+        continue;
+      }
+      if (hasEH(F)) {
+        err(describeFn(F) +
+            ": native functions cannot contain C++ exception handling; use "
+            "-fno-exceptions for this function or isolate the native code in a "
+            "leaf function");
+        continue;
+      }
+      Native.insert(&F);
+      Reason[&F] = origin(F).empty() ? "attribute" : origin(F);
+    }
+    return !Failed;
+  }
+
+  /// Upward forcing: callers/address-takers of native functions whose
+  /// signature cannot cross the boundary become native themselves.
+  void forceUpward() {
+    SmallVector<Function *, 16> Work(Native.begin(), Native.end());
+    while (!Work.empty()) {
+      Function *N = Work.pop_back_val();
+      if (sigLegal(N->getFunctionType()))
+        continue;
+      forEachInstructionUser(N, [&](Function *Caller, bool) {
+        if (Native.count(Caller))
+          return;
+        if (Caller->getFnAttribute("cbc-mode").getValueAsString() ==
+            "bytecode") {
+          err(describeFn(*Caller) + " is 'cbc(bytecode)' but would have to be "
+              "native because it uses " + describeFn(*N) +
+              ", whose signature cannot cross the bytecode/native boundary");
+          return;
+        }
+        if (isForbiddenName(Caller->getName())) {
+          err("'" + demangle(Caller->getName()) +
+              "' would have to be native because it calls " + describeFn(*N) +
+              "; " + describeFn(*N) + " is native and its signature cannot "
+              "cross the bytecode/native boundary: wrap the vector code in a "
+              "function taking pointers/scalars, or mark both 'native'");
+          return;
+        }
+        if (hasEH(*Caller)) {
+          err(describeFn(*Caller) + " would have to be native because it uses " +
+              describeFn(*N) + " but contains C++ exception handling");
+          return;
+        }
+        Native.insert(Caller);
+        Reason[Caller] = "calls " + demangle(N->getName()) +
+                         " whose signature cannot cross the boundary";
+        Work.push_back(Caller);
+      });
+    }
+  }
+
+  static bool cloneable(const Function &F) {
+    if (F.isDeclaration() || F.isIntrinsic())
+      return false;
+    switch (F.getLinkage()) {
+    case GlobalValue::InternalLinkage:
+    case GlobalValue::PrivateLinkage:
+    case GlobalValue::LinkOnceODRLinkage:
+    case GlobalValue::WeakODRLinkage:
+    case GlobalValue::AvailableExternallyLinkage:
+      break;
+    default:
+      return false;
+    }
+    if (isForbiddenName(F.getName()) || hasEH(F))
+      return false;
+    for (const BasicBlock &BB : F)
+      for (const Instruction &I : BB)
+        for (const Use &Op : I.operands())
+          if (auto *GV = dyn_cast<GlobalVariable>(Op.get()->stripPointerCasts()))
+            if (GV->isThreadLocal())
+              return false;
+    return true;
+  }
+
+  /// Add the stay-native closure: direct callees that are internal or
+  /// linkonce are cloned into N.
+  void closure() {
+    if (!Opts.cloneInternal)
+      return;
+    SmallVector<Function *, 16> Work(Native.begin(), Native.end());
+    while (!Work.empty()) {
+      Function *F = Work.pop_back_val();
+      for (BasicBlock &BB : *F)
+        for (Instruction &I : BB)
+          if (auto *Call = dyn_cast<CallBase>(&I))
+            if (Function *Callee = Call->getCalledFunction())
+              if (!inN(Callee) && cloneable(*Callee)) {
+                Clones.insert(Callee);
+                Work.push_back(Callee);
+              }
+    }
+  }
+
+  /// Collect the functions and variables an instruction-level / initializer
+  /// operand tree references.
+  static void collectRefs(const Value *V, SmallPtrSetImpl<const Constant *> &Seen,
+                          SmallVectorImpl<GlobalValue *> &Out) {
+    if (auto *GV = dyn_cast<GlobalValue>(V)) {
+      Out.push_back(const_cast<GlobalValue *>(GV));
+      if (auto *GA = dyn_cast<GlobalAlias>(GV))
+        collectRefs(GA->getAliasee(), Seen, Out);
+      return;
+    }
+    auto *Cst = dyn_cast<Constant>(V);
+    if (!Cst || !Seen.insert(Cst).second)
+      return;
+    for (const Use &Op : Cst->operands())
+      collectRefs(Op.get(), Seen, Out);
+  }
+
+  void refsOf(const Function &F, SmallVectorImpl<GlobalValue *> &Out) {
+    SmallPtrSet<const Constant *, 16> Seen;
+    for (const BasicBlock &BB : F)
+      for (const Instruction &I : BB)
+        for (const Use &Op : I.operands())
+          collectRefs(Op.get(), Seen, Out);
+  }
+
+  /// Does a use of \p V from the bytecode side exist (function not in N, or a
+  /// global initializer/alias that stays in C)?
+  bool usedFromBytecode(const GlobalValue *G, const Function *&UserFn) {
+    SmallVector<const User *, 8> Work;
+    SmallPtrSet<const User *, 16> Seen;
+    for (const User *U : G->users())
+      Work.push_back(U);
+    while (!Work.empty()) {
+      const User *U = Work.pop_back_val();
+      if (!Seen.insert(U).second)
+        continue;
+      if (auto *I = dyn_cast<Instruction>(U)) {
+        if (bytecodeSide(I->getFunction())) {
+          UserFn = I->getFunction();
+          return true;
+        }
+        continue;
+      }
+      if (auto *GV = dyn_cast<GlobalVariable>(U)) {
+        if (GV->getName().starts_with("llvm."))
+          continue; // llvm.used / ctor lists stay in C and name functions only
+        if (!NativeData.count(const_cast<GlobalVariable *>(GV)) &&
+            !CloneConst.count(const_cast<GlobalVariable *>(GV)))
+          return true;
+        continue;
+      }
+      if (isa<GlobalAlias>(U) || isa<GlobalIFunc>(U))
+        return true;
+      for (const User *UU : U->users())
+        Work.push_back(UU);
+    }
+    return false;
+  }
+
+  /// Data placement for N1: constants are cloned, variables used only by native
+  /// code move to N, variables used by both sides are an error.
+  void classifyData() {
+    SetVector<GlobalVariable *> Wanted;
+    auto scan = [&](Function *F) {
+      SmallVector<GlobalValue *, 16> Refs;
+      refsOf(*F, Refs);
+      for (GlobalValue *GV : Refs)
+        if (auto *V = dyn_cast<GlobalVariable>(GV))
+          if (!V->isDeclaration() && !V->getName().starts_with("llvm."))
+            Wanted.insert(V);
+    };
+    for (Function *F : Native)
+      scan(F);
+    for (Function *F : Clones)
+      scan(F);
+    for (size_t I = 0; I < Wanted.size(); ++I) {
+      GlobalVariable *G = Wanted[I];
+      bool Const = G->isConstant() &&
+                   (G->hasPrivateLinkage() || G->hasLocalLinkage() ||
+                    G->hasGlobalUnnamedAddr() || G->hasLinkOnceODRLinkage());
+      if (Const) {
+        CloneConst.insert(G);
+      } else {
+        NativeData.insert(G);
+      }
+      // An initializer pulls what it references into N.
+      if (G->hasInitializer()) {
+        SmallVector<GlobalValue *, 8> Refs;
+        SmallPtrSet<const Constant *, 16> Seen;
+        collectRefs(G->getInitializer(), Seen, Refs);
+        for (GlobalValue *R : Refs)
+          if (auto *V = dyn_cast<GlobalVariable>(R))
+            if (!V->isDeclaration())
+              Wanted.insert(V);
+      }
+    }
+    // Shared variables.
+    for (GlobalVariable *G : NativeData) {
+      const Function *UserFn = nullptr;
+      if (!usedFromBytecode(G, UserFn))
+        continue;
+      std::string NativeUser = "native code";
+      for (Function *F : Native) {
+        SmallVector<GlobalValue *, 16> Refs;
+        refsOf(*F, Refs);
+        if (llvm::is_contained(Refs, G)) {
+          NativeUser = "native function " + describeFn(*F);
+          break;
+        }
+      }
+      err("global '" + demangle(G->getName()) + "' is used by " + NativeUser +
+          " and by " +
+          (UserFn ? "bytecode function " + describeFn(*UserFn)
+                  : std::string("bytecode code")) +
+          "; globals shared between bytecode and native code are not supported "
+          "yet (agents/31 N2)");
+    }
+  }
+
+  /// Bytecode-side functions called or address-taken from N.
+  SmallVector<Function *, 16> stubTargets() {
+    SetVector<Function *> Out;
+    auto scan = [&](Function *F) {
+      SmallVector<GlobalValue *, 16> Refs;
+      refsOf(*F, Refs);
+      for (GlobalValue *GV : Refs)
+        if (auto *Fn = dyn_cast<Function>(GV))
+          if (!Fn->isIntrinsic() && !inN(Fn) && !Fn->isDeclaration())
+            Out.insert(Fn);
+    };
+    for (Function *F : Native)
+      scan(F);
+    for (Function *F : Clones)
+      scan(F);
+    for (GlobalVariable *G : NativeData) {
+      SmallVector<GlobalValue *, 8> Refs;
+      SmallPtrSet<const Constant *, 16> Seen;
+      if (G->hasInitializer())
+        collectRefs(G->getInitializer(), Seen, Refs);
+      for (GlobalValue *R : Refs)
+        if (auto *Fn = dyn_cast<Function>(R))
+          if (!Fn->isIntrinsic() && !inN(Fn) && !Fn->isDeclaration())
+            Out.insert(Fn);
+    }
+    return SmallVector<Function *, 16>(Out.begin(), Out.end());
+  }
+
+  /// Is the address (not just a direct call) of \p F used by native code?
+  bool addressTakenFromN(const Function *F) {
+    for (const Use &U : F->uses()) {
+      const User *Usr = U.getUser();
+      if (auto *I = dyn_cast<Instruction>(Usr)) {
+        if (!inN(I->getFunction()))
+          continue;
+        auto *Call = dyn_cast<CallBase>(I);
+        if (Call && Call->getCalledOperand() == F && !Call->isArgOperand(&U))
+          continue;
+        return true;
+      }
+      if (isa<GlobalVariable>(Usr) &&
+          NativeData.count(const_cast<GlobalVariable *>(cast<GlobalVariable>(Usr))))
+        return true;
+      if (isa<Constant>(Usr) && !isa<GlobalVariable>(Usr))
+        return true; // conservative: reached through a constant expression
+    }
+    return false;
+  }
+
+  bool needsRename(const Function &F) const {
+    bool Plain = F.getLinkage() == GlobalValue::ExternalLinkage &&
+                 F.getVisibility() == GlobalValue::DefaultVisibility;
+    return !Plain || F.getName().starts_with("_Z");
+  }
+
+  void print() {
+    for (Function *F : Native)
+      lld::outs() << "cbc-partition: " << demangle(F->getName()) << " native ("
+             << Reason.lookup(F) << ")\n";
+    for (Function *F : Clones)
+      lld::outs() << "cbc-partition: " << demangle(F->getName())
+             << " cloned into native\n";
+    for (GlobalVariable *G : NativeData)
+      lld::outs() << "cbc-partition: global " << demangle(G->getName())
+             << " native-owned\n";
+  }
+};
+
+} // namespace
+
+bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
+                             const PartitionOptions &Opts) {
+  N.reset();
+  Partitioner P(C, Opts);
+  if (!P.seed())
+    return false;
+  if (P.Native.empty())
+    return true;
+  P.forceUpward();
+  if (P.Failed)
+    return false;
+  P.closure();
+  P.computeLiveClones();
+  P.classifyData();
+  if (P.Failed)
+    return false;
+  if (Opts.print)
+    P.print();
+
+  // Bytecode functions called from N need a stub; their signature must be
+  // representable.
+  SmallVector<Function *, 16> Stubs = P.stubTargets();
+  for (Function *F : Stubs)
+    if (!sigLegal(F->getFunctionType())) {
+      error("CBC: native code uses bytecode function " + describeFn(*F) +
+            " whose signature cannot cross the boundary; mark it native");
+      return false;
+    }
+
+  // Names the bytecode side uses for native functions.
+  for (Function *F : P.Native) {
+    bool UsedByC = false;
+    for (const User *U : F->users()) {
+      if (auto *I = dyn_cast<Instruction>(U)) {
+        if (P.bytecodeSide(I->getFunction()))
+          UsedByC = true;
+      } else {
+        UsedByC = true; // initializers, ctor lists, aliases, constant users
+      }
+    }
+    if (UsedByC && P.needsRename(*F)) {
+      F->setName("__cbc_nat." + F->getName());
+      F->setLinkage(GlobalValue::ExternalLinkage);
+      F->setVisibility(GlobalValue::DefaultVisibility);
+      F->setUnnamedAddr(GlobalValue::UnnamedAddr::None);
+      F->setComdat(nullptr);
+      F->setDSOLocal(false);
+    } else if (UsedByC) {
+      F->setUnnamedAddr(GlobalValue::UnnamedAddr::None);
+    }
+  }
+  // Bytecode functions called from native code: the wrap emits a stub with
+  // the same name; internal ones need an external, hidden name first.
+  for (Function *F : Stubs) {
+    if (F->hasLocalLinkage() || F->isWeakForLinker() ||
+        F->hasAvailableExternallyLinkage()) {
+      F->setLinkage(GlobalValue::ExternalLinkage);
+      F->setVisibility(GlobalValue::HiddenVisibility);
+      F->setComdat(nullptr);
+    }
+    F->setUnnamedAddr(GlobalValue::UnnamedAddr::None);
+    F->addFnAttr("cbc-export");
+    if (P.addressTakenFromN(F))
+      F->addFnAttr("cbc-addr-taken");
+  }
+
+  // Clone, then strip C.
+  ValueToValueMapTy VMap;
+  auto Keep = [&](const GlobalValue *GV) {
+    if (const auto *F = dyn_cast<Function>(GV))
+      return P.inN(F);
+    if (const auto *V = dyn_cast<GlobalVariable>(GV))
+      return P.NativeData.count(const_cast<GlobalVariable *>(V)) ||
+             P.CloneConst.count(const_cast<GlobalVariable *>(V));
+    return false;
+  };
+  N = CloneModule(C, VMap, Keep);
+
+  // Hosts: clones and internal constants are private to N.
+  for (Function *F : P.Clones) {
+    auto *NF = cast<Function>(VMap[F]);
+    NF->setLinkage(GlobalValue::InternalLinkage);
+    NF->setVisibility(GlobalValue::DefaultVisibility);
+    NF->setComdat(nullptr);
+  }
+  for (GlobalVariable *G : P.CloneConst) {
+    auto *NG = cast<GlobalVariable>(VMap[G]);
+    if (!NG->hasLocalLinkage())
+      NG->setLinkage(GlobalValue::InternalLinkage);
+    NG->setComdat(nullptr);
+  }
+  for (GlobalVariable *G : P.NativeData) {
+    auto *NG = cast<GlobalVariable>(VMap[G]);
+    if (NG->isWeakForLinker() && NG->hasLinkOnceLinkage())
+      NG->setLinkage(GlobalValue::WeakODRLinkage);
+    // CBC visibility rules: nothing but explicit default-visibility externals
+    // is exported from the host module.
+  }
+  // Drop what must never reach the host module.
+  SmallVector<GlobalVariable *, 4> Drop;
+  for (GlobalVariable &G : N->globals())
+    if (G.getName().starts_with("llvm.") && G.isDeclaration())
+      Drop.push_back(&G);
+  for (GlobalVariable *G : Drop)
+    G->eraseFromParent();
+  if (NamedMDNode *MD = N->getNamedMetadata("cbc.aotDeps"))
+    N->eraseNamedMetadata(MD);
+  if (NamedMDNode *MD = N->getNamedMetadata("cbc.mode.decls"))
+    N->eraseNamedMetadata(MD);
+  for (Function &F : *N) {
+    F.removeFnAttr("cbc");
+    F.removeFnAttr("no-jump-tables");
+    F.removeFnAttr("cbc-export");
+    F.removeFnAttr("cbc-addr-taken");
+  }
+  // Hidden/internal definitions in C that N still declares keep their
+  // visibility (same output object).
+
+  // Strip bodies of the native functions from C; native-owned data and cloned
+  // constants without remaining users disappear.
+  for (Function *F : P.Native) {
+    F->deleteBody();
+    F->setLinkage(GlobalValue::ExternalLinkage);
+    F->setComdat(nullptr);
+  }
+  for (GlobalVariable *G : P.NativeData) {
+    G->replaceAllUsesWith(PoisonValue::get(G->getType()));
+    G->eraseFromParent();
+  }
+  return true;
+}
+
+bool cbc::compileNativeModule(Module &N, const Triple &Host,
+                              SmallVectorImpl<char> &Obj) {
+  std::string Err;
+  const Target *T = TargetRegistry::lookupTarget(Host, Err);
+  if (!T) {
+    error("CBC: no host target for native functions: " + Err);
+    return false;
+  }
+  TargetOptions Options;
+  auto TM = std::unique_ptr<TargetMachine>(T->createTargetMachine(
+      Host, "", "", Options, Reloc::PIC_, CodeModel::Small,
+      CodeGenOptLevel::Default));
+  if (!TM) {
+    error("CBC: cannot create host target machine");
+    return false;
+  }
+  N.setTargetTriple(Host);
+  N.setDataLayout(TM->createDataLayout());
+
+  LoopAnalysisManager LAM;
+  FunctionAnalysisManager FAM;
+  CGSCCAnalysisManager CGAM;
+  ModuleAnalysisManager MAM;
+  PassBuilder PB(TM.get());
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+  ModulePassManager MPM =
+      PB.buildPerModuleDefaultPipeline(OptimizationLevel::O2);
+  MPM.run(N, MAM);
+
+  raw_svector_ostream OS(Obj);
+  legacy::PassManager CodeGen;
+  if (TM->addPassesToEmitFile(CodeGen, OS, nullptr,
+                              CodeGenFileType::ObjectFile)) {
+    error("CBC: host target cannot emit an object file");
+    return false;
+  }
+  CodeGen.run(N);
+  return errorCount() == 0;
+}

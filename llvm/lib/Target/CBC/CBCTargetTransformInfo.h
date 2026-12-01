@@ -33,6 +33,17 @@ public:
   void getUnrollingPreferences(Loop *L, ScalarEvolution &SE,
                                TTI::UnrollingPreferences &UP,
                                OptimizationRemarkEmitter *ORE) const override;
+
+  /// "cbc-mode"="native" functions are host code: never inline across the
+  /// bytecode/native boundary in either direction (agents/31 §3.1). Absent,
+  /// "bytecode" and "auto" are compatible with each other.
+  bool areInlineCompatible(const Function *Caller,
+                           const Function *Callee) const override {
+    auto IsNative = [](const Function *F) {
+      return F->getFnAttribute("cbc-mode").getValueAsString() == "native";
+    };
+    return IsNative(Caller) == IsNative(Callee);
+  }
 };
 
 } // namespace llvm

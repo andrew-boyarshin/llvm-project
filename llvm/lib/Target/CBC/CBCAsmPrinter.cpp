@@ -586,7 +586,8 @@ public:
     // linkage still uses VisibilityTypes::DefaultVisibility in LLVM IR.
     M.DefaultVis = !Fn.hasLocalLinkage() &&
                    Fn.getVisibility() == GlobalValue::DefaultVisibility;
-    M.AddressTaken = Fn.hasAddressTaken();
+    M.AddressTaken =
+        Fn.hasAddressTaken() || Fn.hasFnAttribute("cbc-addr-taken");
     M.ForceExport = Fn.hasFnAttribute("cbc-export");
     M.VarArg = Fn.isVarArg();
     M.StatePoints = std::move(StatePoints);

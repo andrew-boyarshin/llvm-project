@@ -1,6 +1,6 @@
 # 31 — Level 1: functions compiled as host machine code (`[[clang::cbc(native)]]`)
 
-Status: **design, not implemented.** Supersedes `agents/26-cbc-as-native-flavor.md` §6
+Status: **N1 implemented** (see §14); N2 (shared globals) and the remaining items of §14 are design. Supersedes `agents/26-cbc-as-native-flavor.md` §6
 (`cbc_native`): same idea, with a concrete attribute, a mode list file, a data model that does not
 forbid shared globals, and the current wrap pipeline (no standalone `.cbc` output exists any more,
 so the "link error for `.cbc`" rule of 26 §6.3 is moot). Depends on `30-native-inputs-and-asm.md`
@@ -382,3 +382,31 @@ All run with `cbc-stdlib-tests/run.sh` (x86-64) and `run-android.sh` (device), a
 4. Android: bionic's `dlsym` on a DSO handle for hidden-versioned symbols — verify the CBC-facing
    aliases resolve with `RTLD_LOCAL` (the engine opens the host library with
    `dlopen(dli_fname, RTLD_LAZY|RTLD_LOCAL)`, `cbc-engine/src/runtimesupport/impl/presets.cpp`).
+
+## 14. Implementation status (N1)
+
+Implemented and verified on x86-64 and on an arm64 Android device (`cbc-stdlib-tests/native/l1_*.c`,
+`run-android.sh`, `clang/test/{Sema,CodeGen}/cbc-*.c`, `lld/test/ELF/cbc-native-input.s`):
+
+* Attribute `[[clang::cbc(native|bytecode|auto)]]` / `__attribute__((cbc(...)))` (`Attr.td`, `SemaDeclAttr.cpp`;
+  `auto` is a keyword, accepted by a special case in `ParseDecl.cpp`), ignored without `-fcbc`;
+  redeclaration mismatch and `main` errors; `-Wcbc-unsupported` is not issued inside native functions.
+* `-fcbc-mode-list=` / `--cbc-mode-list=` (`llvm/Support/CBCModeList`), `-fcbc-default-mode=`; IR attribute
+  `"cbc-mode"` plus `"cbc-mode-origin"`, `!cbc.mode.decls`. Link-time list applies per module before
+  `linkInModule` (`src:`/`mainfile:` both match the module source file).
+* `CBCTTIImpl::areInlineCompatible`.
+* `lld/CBC/CBCPartition.cpp`: seeds, EH/runtime-name errors, upward forcing for illegal signatures,
+  cloning of internal/linkonce callees (`--cbc-native-clone=none` disables), data placement N1 (native-owned
+  variables, cloned constants, **shared variable = error**), stubs for bytecode functions called from N
+  (`"cbc-export"`, `"cbc-addr-taken"` when the address escapes), `__cbc_nat.<name>` for natives called from
+  bytecode that are not default-visibility externals (and all `_Z` names), split by `CloneModule`, host O2
+  pipeline and object code (`compileNativeModule`), `--cbc-print-partition`.
+* The generated object is forwarded by the wrap before the native inputs of doc 30, temp files removed afterwards.
+* `CBCSynthesizeEntry`: a native constructor is a declaration in the bytecode module and is still called.
+
+Differences from the text above: no `err_cbc_always_inline_native`, no `-Rcbc-native`/`-Wcbc-native-hot`,
+no `"cbc-src"`, the `-fcbc-mode-list` entries are not consulted by Sema (so asm in a list-native function
+still gets `-Wcbc-unsupported`), `llvm.global_dtors` of native functions untested, the TLS-in-clone check is
+conservative, `isCallSignatureLowerable` is not shared with `CBCRejectUnsupportedIR` yet.
+Not done: N2 (image-relative shared globals, `CBCNativeImageRewrite`), declaration/definition mode consistency
+across TUs (§4.3, metadata is emitted but not checked).

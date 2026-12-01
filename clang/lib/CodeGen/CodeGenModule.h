@@ -31,6 +31,7 @@
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Basic/XRayLists.h"
 #include "clang/Lex/PreprocessorOptions.h"
+#include "llvm/Support/CBCModeList.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
@@ -456,6 +457,12 @@ private:
   std::vector<GlobalDecl> MultiVersionFuncs;
 
   llvm::MapVector<StringRef, llvm::TrackingVH<llvm::Constant>> Replacements;
+
+  /// -fcbc-mode-list state; loaded on first use.
+  std::unique_ptr<llvm::CBCModeList> CBCModes;
+  bool CBCModesLoaded = false;
+  /// (name, mode) of annotated declarations without a body in this TU.
+  SmallVector<std::pair<std::string, std::string>, 0> CBCModeDecls;
 
   /// List of global values to be replaced with something else. Used when we
   /// want to replace a GlobalValue but can't identify it by its mangled name
@@ -1487,6 +1494,9 @@ public:
                                      const CGFunctionInfo &FI);
 
   /// Set the LLVM function attributes (sext, zext, etc).
+  /// -fcbc: record the function's CBC mode (attribute, mode list, default) as
+  /// the "cbc-mode" IR attribute (agents/31 §2.3).
+  void setCBCModeAttr(GlobalDecl GD, llvm::Function *F);
   void SetLLVMFunctionAttributes(GlobalDecl GD, const CGFunctionInfo &Info,
                                  llvm::Function *F, bool IsThunk);
 

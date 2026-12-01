@@ -4222,6 +4222,14 @@ def fcbc : Flag<["-"], "fcbc">, Group<f_Group>,
   HelpText<"Compile for the CBC bytecode runtime on the host triple "
            "(x86_64-unknown-linux-gnu -fcbc). Implies bitcode -c and "
            "ld.lld --cbc at link time.">;
+def fcbc_mode_list_EQ : Joined<["-"], "fcbc-mode-list=">, Group<f_Group>,
+  Visibility<[ClangOption, CC1Option]>,
+  HelpText<"With -fcbc: file assigning native/bytecode/auto mode to functions (see agents/31)">,
+  MarshallingInfoStringVector<CodeGenOpts<"CBCModeListFiles">>;
+def fcbc_default_mode_EQ : Joined<["-"], "fcbc-default-mode=">, Group<f_Group>,
+  Visibility<[ClangOption, CC1Option]>,
+  HelpText<"With -fcbc: mode of functions without attribute or list entry (bytecode, native, auto)">,
+  MarshallingInfoString<CodeGenOpts<"CBCDefaultMode">>;
 def fno_cbc : Flag<["-"], "fno-cbc">, Group<f_Group>,
   Visibility<[ClangOption, CC1Option]>;
 

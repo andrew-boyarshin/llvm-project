@@ -97,6 +97,10 @@ defm crt: EEq<"crt", "Bitcode runtime linked whole first">;
 def cbc_host_only: FF<"cbc-host-only">,
   HelpText<"With --cbc -shared: emit only the host ELF (trampolines, descriptor); the CBC is not embedded and is "
            "registered by the application (engine_add_cbc_buffer)">;
+defm cbc_mode_list: EEq<"cbc-mode-list", "With --cbc: file assigning native/bytecode/auto mode to functions">;
+defm cbc_native_clone: EEq<"cbc-native-clone", "With --cbc: none|internal. Internal callees of native functions are cloned into the native part (default internal)">;
+def cbc_print_partition: FF<"cbc-print-partition">,
+  HelpText<"With --cbc: print which functions are native and why">;
 def cbc_print_exports: FF<"cbc-print-exports">,
   HelpText<"With --cbc: print the CBC functions that get a native-to-CBC stub">;
 defm cbc_emit: EEq<"cbc-emit", "With --cbc: also write the CBC image to <file>">;

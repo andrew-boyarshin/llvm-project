@@ -417,6 +417,14 @@ std::string findHostBuiltins(const Triple &Host) {
   return sys::fs::exists(Path) ? Path : std::string();
 }
 
+/// Temp files to delete after the deferred link: newline separated.
+std::string joinTemps(StringRef Wrap, ArrayRef<std::string> Extra) {
+  std::string S = Wrap.str();
+  for (const std::string &E : Extra)
+    S += "\n" + E;
+  return S;
+}
+
 /// Absolute path to host clang next to this ld.lld binary.
 std::string findSiblingClang() {
   // MainExecAddr lets Linux resolve via /proc/self/exe when argv0 is absent.
@@ -466,7 +474,10 @@ bool emitSharedWrap(StringRef outputPath, const CBCLinkResult &result,
   push("-o");
   push(outputPath);
   push(TmpPath);
-  // Native inputs (agents/30 §5): original order, right after the wrap object.
+  // Native part of the module (agents/31), then native inputs (agents/30 §5)
+  // in original order, right after the wrap object.
+  for (const std::string &Obj : result.generatedObjects)
+    push(Obj);
   for (const std::string &Item : result.nativeForward)
     push(Item);
   // CBC code reaches native symbols by name (dlsym), not through a relocation:
@@ -502,7 +513,7 @@ bool emitSharedWrap(StringRef outputPath, const CBCLinkResult &result,
   SmallVector<const char *, 32> Argv;
   for (const std::string &S : Storage)
     Argv.push_back(S.c_str());
-  setDeferredNativeLink(Argv, TmpPath);
+  setDeferredNativeLink(Argv, joinTemps(TmpPath, result.generatedObjects));
   return true;
 }
 
@@ -542,6 +553,8 @@ bool emitExecutableWrap(StringRef outputPath, const CBCLinkResult &result,
   push("-o");
   push(outputPath);
   push(TmpPath);
+  for (const std::string &Obj : result.generatedObjects)
+    push(Obj);
   for (const std::string &Item : result.nativeForward) {
     if (StringRef(Item).starts_with("--"))
       push("-Wl," + Item);
@@ -568,7 +581,7 @@ bool emitExecutableWrap(StringRef outputPath, const CBCLinkResult &result,
   SmallVector<const char *, 48> Argv;
   for (const std::string &S : Storage)
     Argv.push_back(S.c_str());
-  setDeferredExternalLink(Argv, TmpPath);
+  setDeferredExternalLink(Argv, joinTemps(TmpPath, result.generatedObjects));
   return true;
 }
 

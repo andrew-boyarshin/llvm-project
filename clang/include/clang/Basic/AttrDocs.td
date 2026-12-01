@@ -4712,6 +4712,17 @@ request new builtin functions.
   }];
 }
 
+def CBCModeDocs : Documentation {
+  let Category = DocCatFunction;
+  let Content = [{
+Selects how a function is compiled under ``-fcbc``: ``native`` compiles it to
+host machine code, ``bytecode`` to CBC bytecode (an error if the function
+contains something CBC cannot represent), ``auto`` leaves the decision to the
+compiler. Without ``-fcbc`` the attribute is accepted and ignored. A mode list
+file (``-fcbc-mode-list=``) overrides the attribute.
+  }];
+}
+
 def EnumExtensibilityDocs : Documentation {
   let Category = DocCatDecl;
   let Content = [{
