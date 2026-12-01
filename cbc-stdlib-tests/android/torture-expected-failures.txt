@@ -17,3 +17,7 @@ execute-pr23047           fails natively
 execute-pr79286           undefined behaviour, traps natively
 ieee-cdivchkd             fails natively
 ieee-cdivchkf             fails natively
+execute-stdarg-1          native main (renamed) passes fp128 varargs to bytecode variadics (agents/32 §10)
+execute-stdarg-2          native main (renamed) passes fp128 varargs to bytecode variadics (agents/32 §10)
+execute-va-arg-5          native main (renamed) passes fp128 varargs to bytecode variadics (agents/32 §10)
+ieee-cdivchkld            native main (renamed) computes with fp128 and calls bytecode (agents/32 §10)

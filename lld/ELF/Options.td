@@ -103,6 +103,8 @@ def cbc_print_partition: FF<"cbc-print-partition">,
   HelpText<"With --cbc: print which functions are native and why">;
 defm cbc_fallback: EEq<"cbc-fallback", "With --cbc: native (default) compiles functions CBC cannot represent to host code, error rejects them">;
 defm cbc_host_builtins: EEq<"cbc-host-builtins", "With --cbc: host compiler-rt builtins archive linked with natively compiled code">;
+def no_cbc_warn_native_hot: FF<"no-cbc-warn-native-hot">,
+  HelpText<"With --cbc: do not warn about native loops that call bytecode">;
 def cbc_print_exports: FF<"cbc-print-exports">,
   HelpText<"With --cbc: print the CBC functions that get a native-to-CBC stub">;
 defm cbc_emit: EEq<"cbc-emit", "With --cbc: also write the CBC image to <file>">;

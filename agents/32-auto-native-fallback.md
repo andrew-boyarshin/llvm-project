@@ -1,6 +1,6 @@
 # 32 — Level 2: automatic fallback to native code
 
-Status: **S3 and most of S4 implemented** (see §14); S5 and the items listed there are design. Builds on `31-native-functions.md` (partition, data, calls,
+Status: **S3, most of S4 and the call-cost model of S5 implemented** (see §14, §15); outline-asm is design. Builds on `31-native-functions.md` (partition, data, calls,
 mode list) and `30-native-inputs-and-asm.md`. Level 2 only adds *who decides*: a classifier marks
 functions CBC cannot represent as `native`, then Level 1's machinery does the rest. Paths relative
 to `llvm-project-upstream`; `agents/NN` = `agents/NN-*.md`.
@@ -101,8 +101,8 @@ in `Linux.cpp`. With fallback in place the two flavours should follow one policy
 `portable` | undefine SIMD feature macros (the AArch64 list in `InitPreprocessor.cpp`, extended with the x86 `__MMX__ __SSE*__ __AVX*__ __FXSR__`-class macros where that is possible) so portable code takes scalar paths and nothing becomes native |
 
 Defaults: x86-64 `native` (it cannot be anything else for the ABI: SysV needs SSE2 —
-`agents/26` §4.3), AArch64 keeps today's behaviour, `portable`, until the call-cost measurement
-(§10) justifies switching. `-fcbc-simd=portable` on x86-64 only undefines macros; it never changes
+`agents/26` §4.3), and AArch64 `native` as well since the call-cost measurement (§15) justified switching
+(it was `portable` until then). `-fcbc-simd=portable` on x86-64 only undefines macros; it never changes
 `target-features`.
 
 ### 2.3 Sema warnings become remarks
@@ -356,3 +356,37 @@ outlining, §10 item 1), or because Clang lacks the `_FloatN` builtins.
 Not done: `-fcbc-fallback-target-attr`, `-Rcbc-native`, `err_cbc_always_inline_native`, the unit test over
 every IR function and the corpus/Headers tests of §9, per-statement outlining and the call-cost model (S5),
 `__builtin_setjmp`.
+
+## 15. Call-cost model (measured)
+
+`cbc-stdlib-tests/native/bench_calls.c` (build with `-fcbc -O1`; on Android as a library, `-Dmain=cbc_test_main`)
+prints the cost of each kind of call and the break-even of a small kernel. Results, 2026-12-02:
+
+| | arm64 device (Android) | x86-64 (this machine's engine) |
+|---|---|---|
+| bytecode -> bytecode call | 41 ns | 270 ns |
+| bytecode -> native call | 24 ns | 230 ns |
+| native -> bytecode call (stub) | 41 ns | 130 ns |
+| native -> native call | 2 ns | 0.2 ns |
+| bytecode loop iteration (hash-like kernel) | ~21 ns | ~330 ns |
+| the same loop native | ~1 ns | ~0.7 ns |
+| kernel, one call over m elements: native wins from | m = 1 | m = 1 |
+
+(The x86-64 engine here is about 8x slower than the device for bytecode; treat its absolute numbers as an upper
+bound. The ratios matter.)
+
+What follows:
+
+* Crossing the boundary costs about **one bytecode call in both directions**, so a native function pays for its
+  entry as soon as it does more than a few operations; there is no minimum size below which "stay bytecode" is
+  the better answer.
+* A native loop that calls bytecode on every iteration costs 41 ns (device) per iteration, i.e. about two
+  interpreted loop iterations: that is what `-Wcbc-native-hot` reports. It is implemented in the partition
+  (`lld/CBC/CBCPartition.cpp`): a native function or clone whose loop calls a bytecode function that needs a
+  stub gets `warning: CBC: native function 'f' calls bytecode function 'g' inside a loop ...
+  [-Wcbc-native-hot]`; `-Wno-cbc-native-hot` (driver) / `--no-cbc-warn-native-hot` (lld) silence it.
+* **The AArch64 default of `-fcbc-simd` is now `native`**: with the NEON header real, SIMD helpers become native
+  functions, which is 20x faster than the interpreted scalar fallback and costs one cheap transition per call.
+  Verified on the device: `auto_neon.c` and the GCC torture corpus (the four new failures — fp128 varargs passed
+  by a *native* renamed `main` to bytecode variadics — are in `android/torture-expected-failures.txt`).
+  `-fcbc-simd=portable` remains for code that should take its scalar paths.

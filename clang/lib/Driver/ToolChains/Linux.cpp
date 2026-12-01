@@ -605,9 +605,9 @@ void Linux::addClangTargetOptions(const llvm::opt::ArgList &DriverArgs,
     // -fcbc-simd: portable hides the SIMD feature macros (and on AArch64
     // disables NEON) so portable code takes its scalar paths; native keeps
     // them and SIMD functions fall back to host code (agents/32 §2.2).
-    // Default: portable on AArch64, native on x86-64.
+    // Default: native on both (measured call costs, agents/32 §10).
     {
-      bool Portable = getTriple().isAArch64();
+      bool Portable = false;
       if (const llvm::opt::Arg *A =
               DriverArgs.getLastArg(options::OPT_fcbc_simd_EQ)) {
         A->claim();

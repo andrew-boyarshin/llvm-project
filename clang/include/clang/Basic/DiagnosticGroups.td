@@ -221,6 +221,9 @@ def CastAlign : DiagGroup<"cast-align">;
 def CastQual : DiagGroup<"cast-qual">;
 def : DiagGroup<"char-align">;
 def CBCUnsupported : DiagGroup<"cbc-unsupported">;
+// Reported by ld.lld --cbc (a native loop calls bytecode); the driver maps
+// -Wno-cbc-native-hot to --no-cbc-warn-native-hot.
+def CBCNativeHot : DiagGroup<"cbc-native-hot">;
 def Comment : DiagGroup<"comment">;
 def GNUComplexInteger : DiagGroup<"gnu-complex-integer">;
 def GNUConditionalOmittedOperand : DiagGroup<"gnu-conditional-omitted-operand">;

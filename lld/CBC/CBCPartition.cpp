@@ -12,7 +12,9 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
@@ -523,6 +525,40 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
             " whose signature cannot cross the boundary; mark it native");
       return false;
     }
+
+  // A native loop that calls bytecode on every iteration pays a native ->
+  // bytecode transition each time (agents/32 §10, measured costs).
+  if (Opts.warnHot) {
+    SmallPtrSet<const Function *, 16> StubSet(Stubs.begin(), Stubs.end());
+    auto check = [&](Function *F) {
+      if (F->isDeclaration())
+        return;
+      DominatorTree DT(*F);
+      LoopInfo LI(DT);
+      if (LI.empty())
+        return;
+      for (BasicBlock &BB : *F) {
+        if (!LI.getLoopFor(&BB))
+          continue;
+        for (Instruction &I : BB)
+          if (auto *CB = dyn_cast<CallBase>(&I))
+            if (const Function *Callee = CB->getCalledFunction())
+              if (StubSet.contains(Callee)) {
+                warn("CBC: native function " + describeFn(*F) +
+                     " calls bytecode function " + describeFn(*Callee) +
+                     " inside a loop; every call crosses from native to "
+                     "bytecode code (see agents/32 §10); move the callee "
+                     "into native code or batch the work "
+                     "[-Wcbc-native-hot]");
+                return;
+              }
+      }
+    };
+    for (Function *F : P.Native)
+      check(F);
+    for (Function *F : P.Clones)
+      check(F);
+  }
 
   // Names the bytecode side uses for native functions.
   for (Function *F : P.Native) {

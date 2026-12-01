@@ -22,8 +22,8 @@
 // CXX: "-internal-isystem" "{{[^"]*}}/include/cbc.aarch64-unknown-linux-android/c++/v1"
 // CXX: "-internal-isystem" "{{[^"]*}}/include/c++/v1"
 
-// No vector registers: NEON is disabled for the AArch64 flavour only.
-// RUN: %clang --target=aarch64-linux-android23 -fcbc -c -### %s 2>&1 \
+// -fcbc-simd=portable disables NEON for the AArch64 flavour only (native is the default).
+// RUN: %clang --target=aarch64-linux-android23 -fcbc -fcbc-simd=portable -c -### %s 2>&1 \
 // RUN:   | FileCheck --check-prefix=NEON %s
 // NEON: "-cc1"
 // NEON-SAME: "-target-feature" "-neon"
