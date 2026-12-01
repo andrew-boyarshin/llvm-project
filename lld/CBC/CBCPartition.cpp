@@ -491,9 +491,54 @@ struct Partitioner {
 
 } // namespace
 
+/// agents/31 §4.3: a declaration annotated in one file must agree with the
+/// definition (or with the absence of a bytecode definition) in the link.
+static bool checkModeDecls(Module &C) {
+  NamedMDNode *Decls = C.getNamedMetadata("cbc.mode.decls");
+  if (!Decls)
+    return true;
+  bool Ok = true;
+  DenseSet<std::pair<StringRef, StringRef>> Seen;
+  for (const MDNode *N : Decls->operands()) {
+    if (N->getNumOperands() < 2)
+      continue;
+    StringRef Name = cast<MDString>(N->getOperand(0))->getString();
+    StringRef Declared = cast<MDString>(N->getOperand(1))->getString();
+    StringRef File = N->getNumOperands() > 2
+                         ? cast<MDString>(N->getOperand(2))->getString()
+                         : StringRef("a module");
+    if (!Seen.insert({Name, File}).second)
+      continue;
+    Function *F = C.getFunction(Name);
+    if (!F || F->isDeclaration()) {
+      // Defined elsewhere (a native input or library) or not at all: that is
+      // native code by definition.
+      if (Declared == "bytecode") {
+        error("CBC: '" + demangle(Name) + "' is declared 'cbc(bytecode)' in " +
+              File + " but has no bytecode definition in this link");
+        Ok = false;
+      }
+      continue;
+    }
+    bool DefNative = F->getFnAttribute("cbc-mode").getValueAsString() == "native";
+    StringRef DefMode = DefNative ? "native"
+                        : F->getFnAttribute("cbc-mode").getValueAsString() == "bytecode"
+                            ? "bytecode"
+                            : "bytecode (not marked native)";
+    if ((Declared == "native") != DefNative) {
+      error("CBC: '" + demangle(Name) + "' is declared " + Declared + " in " +
+            File + " but defined as " + DefMode);
+      Ok = false;
+    }
+  }
+  return Ok;
+}
+
 bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
                              const PartitionOptions &Opts) {
   N.reset();
+  if (!checkModeDecls(C))
+    return false;
   Partitioner P(C, Opts);
   if (!P.seed())
     return false;

@@ -31,6 +31,7 @@
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Basic/XRayLists.h"
 #include "clang/Lex/PreprocessorOptions.h"
+#include "clang/AST/CBCModeResolver.h"
 #include "llvm/Support/CBCModeList.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
@@ -459,8 +460,8 @@ private:
   llvm::MapVector<StringRef, llvm::TrackingVH<llvm::Constant>> Replacements;
 
   /// -fcbc-mode-list state; loaded on first use.
-  std::unique_ptr<llvm::CBCModeList> CBCModes;
-  bool CBCModesLoaded = false;
+  std::unique_ptr<CBCModeResolver> CBCModes;
+  bool CBCModesErrorReported = false;
   /// (name, mode) of annotated declarations without a body in this TU.
   SmallVector<std::pair<std::string, std::string>, 0> CBCModeDecls;
 

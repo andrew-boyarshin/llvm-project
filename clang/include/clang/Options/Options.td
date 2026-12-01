@@ -4225,11 +4225,11 @@ def fcbc : Flag<["-"], "fcbc">, Group<f_Group>,
 def fcbc_mode_list_EQ : Joined<["-"], "fcbc-mode-list=">, Group<f_Group>,
   Visibility<[ClangOption, CC1Option]>,
   HelpText<"With -fcbc: file assigning native/bytecode/auto mode to functions (see agents/31)">,
-  MarshallingInfoStringVector<CodeGenOpts<"CBCModeListFiles">>;
+  MarshallingInfoStringVector<LangOpts<"CBCModeListFiles">>;
 def fcbc_default_mode_EQ : Joined<["-"], "fcbc-default-mode=">, Group<f_Group>,
   Visibility<[ClangOption, CC1Option]>,
   HelpText<"With -fcbc: mode of functions without attribute or list entry (bytecode, native, auto)">,
-  MarshallingInfoString<CodeGenOpts<"CBCDefaultMode">>;
+  MarshallingInfoString<LangOpts<"CBCDefaultMode">>;
 def fcbc_simd_EQ : Joined<["-"], "fcbc-simd=">, Group<f_Group>,
   Visibility<[ClangOption]>, Values<"native,portable">,
   HelpText<"With -fcbc: native keeps the host SIMD macros (SIMD functions fall back to native code), portable hides them">;

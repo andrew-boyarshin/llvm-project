@@ -51,7 +51,8 @@ alike; the inline cost model decides `always_inline` before target attribute com
 
 Learned while implementing:
 
-* Stack-argument native→CBC calls: **work on x86-64, crash on arm64** (>8 integer arguments, bus error).
+* Stack-argument native→CBC calls work on x86-64 **and** arm64 (10 integer arguments, `asm_add.S`). A first arm64
+  "crash" was a bug of the test assembly (it overwrote its own saved `x29`/`x30`), not of the engine or the stub.
 * The x86 intrinsic headers lower many intrinsics to generic vector IR (scalarized by ISel); only
   `llvm.x86.*`/`llvm.aarch64.*` ones need native code. The always_inline wrappers must propagate (32 §3).
 * An ifunc, module asm, `long double` data, fp128 arithmetic, `_Float16` conversions and x87 asm all work once
@@ -75,7 +76,7 @@ nothing runs them), and anything on a second device, another NDK or another Linu
 | x86-64: C/C++ examples + GCC torture (6594) | `cbc-stdlib-tests/run.sh` |
 | native inputs, Level 1, Level 2 end to end (about 30 cases, x86-64) | `cbc-stdlib-tests/native/run.sh` |
 | arm64 device: examples, native cases `nat_asm nat_obj nat_l1..nat_l5`, optional torture | `ENGINE_LIB_DIR=<dir> ANDROID_SERIAL=<id> [TORTURE=1] cbc-stdlib-tests/run-android.sh` |
-| lit | `build-release/bin/llvm-lit clang/test/{Driver/cbc-*.c,Driver/cbc-android.cpp,Sema/cbc-attr*.c,CodeGen/cbc-*.c} lld/test/ELF/cbc-*` |
+| lit | `build-release/bin/llvm-lit clang/test/{Driver/cbc-*.c,Driver/cbc-android.cpp,Sema/cbc-attr*.c,CodeGen/cbc-*.c} lld/test/ELF/cbc-*` (includes `cbc-mode-decls.ll`, `cbc-attr-list.c`) |
 | call-cost benchmark | `cbc-stdlib-tests/native/bench_calls.c` (see 32 §15) |
 
 Sources of the native cases: `cbc-stdlib-tests/native/` (`asm_add.S`, `l1_*.c`, `auto_*.c`, `bench_calls.c`).
@@ -88,11 +89,11 @@ IDs are stable names for this list. "Effort" is a rough size: S ≈ a day or les
 |---|---|---|---|---|
 | R1 | `-fcbc-outline-asm` / region outlining so `main` and entry code can use unsupported constructs | 32 §10.1, §3.1 | L | high |
 | R2 | Native symbol table in the engine (no `dlsym`) | 30 §9 | M (engine change) | medium |
-| R3 | arm64 native→bytecode calls with stack arguments | 30 §11, `remaining-issues.md` | M | medium |
+| R3 | arm64 native→bytecode calls with stack arguments | 30 §11 | — | **closed: was a test bug, works** |
 | R4 | Hidden-symbol thunks | 30 §9 | S | excluded by decision |
-| R5 | Mode consistency check across files | 31 §4.3 | S | medium |
-| R6 | `"cbc-src"` so link-time `src:` sees header functions | 31 §13.2 | S | low |
-| R7 | Sema reads the mode list | 31 §14 | S | low |
+| R5 | Mode consistency check across files | 31 §4.3 | — | **done** |
+| R6 | `"cbc-src"` so a link-time list can match header-defined functions | 31 §13.2 | S | low–medium |
+| R7 | Sema reads the mode list | 31 §14 | — | **done** |
 | R8 | `-fcbc-fallback-target-attr` | 32 §2.4 | S | low |
 | R9 | Unit test, corpus test and header test for the predicate | 32 §9 | M | medium |
 | R10 | `__attribute__((destructor))` never runs under `-fcbc` (pre-existing); TLS inside clones | 31 §14 | S | low |
@@ -136,62 +137,90 @@ for `stdarg-1/2`, `va-arg-5`, `cdivchkld` go away; add `auto_main_asm.c` (today 
 
 ### R2 — native symbol table instead of `dlsym`
 
-*Problem.* The engine resolves a CBC call to a native function by `dlsym` on the wrap library handle
-(`engine_preset_in_host_library_resolver`, `cbc-engine/src/runtimesupport/impl/presets.cpp`), so every native symbol
-CBC calls must be a default-visibility `.dynsym` entry: hidden native assembly symbols are an error (30 R1),
-`__cbc_nat.*` and `__cbc_shared.*` names are exported, and the product's `.dynsym` grows.
+*Direction.* This is about **CBC calling native functions**. It is the opposite direction from the "exported
+functions with addresses to C2I thunks" list, which already exists: `__cbc_exported_handles` and the trampoline table in
+the wrap (`lld/CBC/CBCWrap.cpp`, `buildTableAsm`) cover **native calling CBC** (N2C): every CBC function that native code may
+call gets a 16-byte entry in `.cbc.tramp` whose ELF symbol may be hidden, which is why a hidden *CBC* function called
+from assembly is fine (30 R2, test `asm_add.S`).
 
-*Approach.* The wrap emits a table `{name, address}` for the native symbols the link already knows
-(`CBCLinkResult::nativeSymbols`, the `__cbc_nat.*` names, the shared-variable slots); the engine consults it before
-`dlsym`. Needs a new numbered change in `agents/13-engine-changes.md` (E9) and a wrap entry (`__cbc_native_table`,
-hidden). Removes the hidden-symbol limit, so R4 becomes unnecessary, and shrinks `.dynsym`.
+For the other direction there is no table. The CBC image refers to a native callee by name, and the engine resolves the name
+when the call is first executed: `engine_preset_in_host_library_resolver` (`cbc-engine/src/runtimesupport/impl/presets.cpp`) calls
+`dlsym` on the wrap library handle. A native function can therefore be called from CBC only if it is in `.dynsym`, i.e. has
+default visibility, and every such function adds a dynamic symbol. Consequences today:
 
-*Risks.* Engine change (the engine is otherwise fixed); table must be relocatable in a DSO (use R_*_RELATIVE
-pointers); interaction with `RTLD_LOCAL` opens.
+* a hand-written assembly or C function marked `.hidden` / `visibility("hidden")` that CBC calls is an error (30 R1);
+* the natively compiled functions of Level 1/2 are exported as `__cbc_nat.<name>` and `__cbc_shared.<name>` (31 §5), growing `.dynsym`
+  with names that no one outside the product needs.
 
-*Tests.* Hidden `.hidden` asm symbol called from CBC; `-fvisibility=hidden` assembly; check `.dynsym` no longer
-contains `__cbc_nat.*`.
+*Approach.* The wrap emits a second table `{name, address}` for the native symbols the link knows
+(`CBCLinkResult::nativeSymbols`, the `__cbc_nat.*` functions, the shared-variable slots), the mirror image of the exports table; the
+engine consults it before `dlsym`. Needs a new numbered change in `agents/13-engine-changes.md` (E9). The entries can be hidden
+symbols (the table holds their addresses), so hidden natives work and `.dynsym` shrinks.
 
-### R3 — arm64 native→bytecode calls with stack arguments
+*Risks.* Engine change (the engine is otherwise fixed); the table must be relocatable in a DSO (`R_*_RELATIVE` pointers);
+interaction with `RTLD_LOCAL` opens.
 
-*Problem.* On the device, a native caller of a bytecode function with more than 8 integer arguments crashes with a
-bus error; 8 register arguments work (`m4_10` experiment in 30 §12). x86-64 works. It is the existing item in
-`cbc-stdlib-tests/remaining-issues.md` ("Stack-arg N2C (`cpStackSize != 0`)"). It limits Level 1/2 on Android to
-callbacks with ≤ 8 integer and ≤ 8 FP arguments.
+*Tests.* Hidden `.hidden` asm symbol called from CBC; `-fvisibility=hidden` assembly; `.dynsym` no longer contains `__cbc_nat.*`.
 
-*Approach.* Check the AArch64 side of `__cbc_universal_c2i` (the asm in `lld/CBC/CBCWrap.cpp`: it loads the
-handle via `x9`/`x10` and branches to the adapter) and the engine's C2I adapter: the adapter must copy the caller's
-stack arguments (they start at the caller's `sp` on entry) before it pushes its own frame; the stub's `adr x9`/`b`
-sequence must not disturb `sp`. Find where `x8` (IR9 in the CBC mapping, `agents/04`) interacts.
+### R3 — arm64 native→bytecode calls with stack arguments (closed)
 
-*Tests.* Add the >8-argument case back to `asm_add.S` for aarch64 and to `run-android.sh`.
+Investigated 2026-12-02. The reported crash (`SIGBUS`, `pc = 0xa`, `x29 = 9`) came from the test assembly: its frame stored the
+saved `x29`/`x30` at `[sp]` and the outgoing stack arguments at `[sp]`/`[sp+8]` too, so the test function's own
+epilogue restored `x29`/`x30` from the argument values 9 and 10 and returned to address 10. With the frame record above the outgoing area the
+stub and the engine's C2I path (`engine_cxx_c2i`: `x27 = caller sp`, stored at `TAIL_REG_OFFS`) pass the stack arguments
+correctly: 10 integer arguments return the right sum on the device. `asm_add.S` now uses 10 arguments on both targets, and
+`remaining-issues.md` and docs 30–32 are corrected.
 
 ### R4 — hidden-symbol thunks
 
-Excluded by decision. Design in 30 §9: synthesize a default-visibility `__cbc_native.<sym>` function in the wrap
-module that tail-jumps to `<sym>`, and rename the CBC declaration. Data symbols cannot use it. Superseded by R2.
+Excluded by decision. Same direction as R2 (CBC calling a native function whose symbol is hidden), not the N2C exports
+list. Design in 30 §9: synthesize a default-visibility `__cbc_native.<sym>` function in the wrap module that tail-jumps to `<sym>`, and
+rename the CBC declaration, so no engine change is needed. Data symbols cannot use it. It is the cheap, engine-free alternative to R2 and
+becomes unnecessary if R2 is done.
 
-### R5 — mode consistency check across files (31 §4.3)
+### R5 — mode consistency check across files (done)
 
-*Problem.* `[[clang::cbc(native)]] void f();` in one file and a bytecode definition in another is accepted; the call
-sites then assume the wrong ABI-free mode (it works, but contradicts the promise the annotation makes).
-*State.* `!cbc.mode.decls` is emitted per module (`CodeGenModule::Release`) and merged by the IR linker, but nothing
-reads it. *Approach.* In `CBCPartition.cpp`, before seeding, walk the merged `cbc.mode.decls` and compare each
-`(name, mode)` with the definition's `"cbc-mode"`: error `'f' is declared native in a.c but defined as bytecode`;
-an undefined name declared bytecode is an error too. *Test.* A two-file case in `native/run.sh` and an lld lit test.
+Implemented in `CBCPartition.cpp` (`checkModeDecls`): each annotated declaration is recorded in `!cbc.mode.decls` as
+`(name, mode, source file)` (`CodeGenModule::Release`) and compared with the linked definition.
 
-### R6 — `"cbc-src"` (31 §13.2)
+* declared native, defined without a mode or as bytecode: `error: CBC: 'f' is declared native in a.c but defined as bytecode (not marked native)`;
+* declared bytecode, defined native (attribute, list or automatic): `... declared bytecode in b.c but defined as native`;
+* declared `cbc(bytecode)` and not defined in the link (it would be an AOT call to native code): `... has no bytecode definition in this link`.
 
-At link time `src:` entries only match the module's source file, not the header a function came from.
-Emit `"cbc-src"="<path of the definition>"` per function when `-fcbc-mode-list` is given at compile time, and use it in
-`applyModeList`. Cost: one string attribute per function. Test: a `src:*.h` entry that natives a header function.
+Tests: `lld/test/ELF/cbc-mode-decls.ll` (four cases), `native/l1_mode_decl_{a,b,b_native}.c`.
 
-### R7 — Sema reads the mode list
+### R6 — `"cbc-src"` so a link-time list can match header-defined functions
 
-The list is loaded in `CodeGenModule`; Sema does not see it, so a function made native only by the list still gets
-`-Wcbc-unsupported` under `-fcbc-fallback=error` (and the "native" suppression of Sema warnings does not apply).
-*Approach.* Load the list once per `CompilerInstance` (a shared holder in `ASTContext` or `CodeGenOptions`) and ask it
-in `Sema::shouldDiagnoseCBCUnsupported`. Low value; only matters for `error` mode.
+*What happens now* (checked 2026-12-02 with `k.h` containing `static inline long hdr_add(...)` and a list entry `src:*/k.h` under `[native]`):
+
+| Where the list is given | Result |
+|---|---|
+| to the compiler (`clang -fcbc-mode-list=l.txt -c m.c`) | works: clang knows the file of the definition, so `'hdr_add'` is native (`remark: ... mode list l.txt:2`) |
+| only to the link (`clang -fcbc b.o -fcbc-mode-list=l.txt`) | **no match**: at link time the only file name known is the module's source file (`m.c`), so `src:*/k.h` finds nothing and `hdr_add` stays bytecode, silently |
+| link-time `fun:hdr_add` or `name:` | works (IR and demangled names are known) |
+
+Link-time `src:`/`mainfile:` entries only match the file the module was compiled from, and note that the glob has to match that name as it
+was written on the compile command line (`m.c`, not `*/m.c`).
+
+*What R6 would change.* The compiler would store the definition's file in a function attribute `"cbc-src"="/path/k.h"` and
+`applyModeList` would pass it as the `src:` identity, so the link-only row above works too. The use case is **re-moding code that
+was compiled earlier without a list**: prebuilt bitcode libraries or archives, third-party code you cannot rebuild, where the wanted
+rule is "everything from this header".
+
+*Design caveat.* The original proposal (31 §13.2) emits the attribute only when `-fcbc-mode-list` is given at compile time. In that case the
+compile-time list has already applied the rule, so the attribute would add nothing; it only pays off for bitcode compiled **without** a list. Therefore the
+useful variants are: (a) emit it always for functions defined in a file other than the main file (header functions; the main-file case is
+already covered by the module name), costing one string attribute per header-defined function; or (b) do nothing and tell users to use
+`fun:`/`name:` at link time. Without `-g` there is no other source of the definition's file in the IR (with `-g` the `DISubprogram` has it and
+the link could read it with no new attribute).
+
+### R7 — Sema reads the mode list (done)
+
+The attribute/list/default decision moved into `CBCModeResolver` (`clang/include/clang/AST/CBCModeResolver.h`), shared by `CodeGenModule` and
+`Sema`; `-fcbc-mode-list`/`-fcbc-default-mode` are now `LangOptions`. `Sema::shouldDiagnoseCBCUnsupported` asks it, so with
+`-fcbc-fallback=error` there is no `-Wcbc-unsupported` in a function that is native only because of the list or the default mode. Test:
+`clang/test/Sema/cbc-attr-list.c`. Side fix found on the way: `CBCModeList::describe` printed `<mode list>` instead of the file name (the
+file index is 0-based); `clang/test/CodeGen/cbc-remark.c` now checks the real path.
 
 ### R8 — `-fcbc-fallback-target-attr` (32 §2.4)
 

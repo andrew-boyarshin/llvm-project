@@ -487,6 +487,10 @@ public:
   /// (files, functions, variables) should not be instrumented.
   std::vector<std::string> NoSanitizeFiles;
 
+  /// -fcbc-mode-list= files and -fcbc-default-mode= (agents/31 §2.2).
+  std::vector<std::string> CBCModeListFiles;
+  std::string CBCDefaultMode;
+
   /// Paths to the XRay "always instrument" files specifying which
   /// objects (files, functions, variables) should be imbued with the XRay
   /// "always instrument" attribute.

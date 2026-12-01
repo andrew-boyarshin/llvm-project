@@ -304,9 +304,6 @@ public:
   /// Enable additional debugging information.
   std::string DebugPass;
 
-  /// -fcbc-mode-list= files and -fcbc-default-mode= (agents/31).
-  std::vector<std::string> CBCModeListFiles;
-  std::string CBCDefaultMode;
 
   /// The string to embed in debug information as the current working directory.
   std::string DebugCompilationDir;

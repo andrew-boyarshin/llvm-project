@@ -113,4 +113,9 @@ if [[ "$(uname -m)" == x86_64 ]]; then
 fi
 $CLANG -fcbc -O1 "$HERE/auto_ifunc.c" -o auto_ifunc
 check l2-ifunc 0 ./auto_ifunc
+# 9. Mode consistency across files (agents/31 §4.3)
+$CLANG -fcbc "$HERE/l1_mode_decl_a.c" "$HERE/l1_mode_decl_b.c" -o x > err 2>&1
+if grep -q "'f' is declared native in .*l1_mode_decl_a.c but defined as bytecode" err; then echo "PASS l1-mode-mismatch-error"; else echo "FAIL l1-mode-mismatch-error"; cat err; fail=1; fi
+$CLANG -fcbc "$HERE/l1_mode_decl_a.c" "$HERE/l1_mode_decl_b_native.c" -o l1md
+check l1-mode-decl-agrees 0 ./l1md
 exit $fail

@@ -263,9 +263,9 @@ error, archive order, script-dropped `libc_nonshared`. End-to-end in `cbc-stdlib
    thunk costs a few bytes per native function and removes the failure mode; recommended if the
    hidden-symbol error shows up in real asm.
 2. ~~Does the C2I universal stub accept an R2 call with stack arguments?~~ **Answered (2026-12-02):**
-   yes on x86-64 (`cbc-stdlib-tests/native/asm_add.S`, 8 integer arguments, two on the stack), **no on
-   arm64** (an N2C call with more than 8 integer arguments crashes with a bus error on the device; see
-   §12 and `33` §5, item 3).
+   yes on x86-64 and on arm64 (`cbc-stdlib-tests/native/asm_add.S` calls a hidden CBC function with 10
+   integer arguments; 4 resp. 2 of them are on the stack). An earlier "bus error on arm64" was a bug of the
+   test assembly (outgoing arguments written over the saved frame record), not of the stub.
 
 ## 12. Implementation status
 
@@ -282,8 +282,8 @@ Implemented (x86-64 verified; `cbc-stdlib-tests/native/run.sh`, `clang/test/Driv
 * Deferred link argv: `nativeForward` right after the wrap object, original order, with
   `--whole-archive` markers; each R1 symbol adds `-u sym` (CBC reaches natives by `dlsym`, so no ELF
   relocation would pull an archive member) and, for the DSO, `--export-dynamic-symbol`.
-* Verified by run: `asm_call_cb` calls a hidden CBC function with 8 integer arguments (two on the
-  stack), so **open question 2 is answered for x86-64: stack-argument N2C works**.
+* Verified by run: `asm_call_cb` calls a hidden CBC function with 10 integer arguments (stack arguments on
+  both targets), so **open question 2 is answered: stack-argument N2C works** on x86-64 and arm64.
 
 Also implemented in the second pass:
 
@@ -299,9 +299,9 @@ Also implemented in the second pass:
   (PIC hint, `__int128` libcall in native C, shared builtins), and a native-inputs section in
   `run-android.sh` (arm64 device: assembly with an N2C callback, native object).
 
-Android finding: an N2C callback with **stack arguments** (more than 8 integer arguments) crashes
-on arm64 (bus error), while 8 register arguments work. This is the existing gap listed in
-`cbc-stdlib-tests/remaining-issues.md`, independent of native inputs; the AArch64 asm test therefore
-uses 8 register arguments. On x86-64 stack arguments work (§12 above).
+Android note: a first version of the AArch64 test assembly passed stack arguments at `[sp]` of a frame
+whose saved `x29`/`x30` were stored at `[sp]` too; the callback then returned into garbage (`pc = 0xa`,
+`x29 = 9`) and looked like an engine bug. With the frame record at the top of the frame and the outgoing
+arguments below it, 10-argument callbacks work (`asm_add.S`, `run-android.sh`).
 
 Not done: hidden-symbol thunks (§9), by decision.

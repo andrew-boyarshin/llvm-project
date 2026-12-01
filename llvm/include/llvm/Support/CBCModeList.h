@@ -34,7 +34,7 @@ public:
 
   struct Match {
     Mode M = Mode::None;
-    /// Index into paths() and 1-based line of the winning entry.
+    /// Index into paths() (0-based) and 1-based line of the winning entry.
     unsigned FileIdx = 0;
     unsigned Line = 0;
   };

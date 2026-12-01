@@ -317,8 +317,7 @@ S3 must not land before S2 (see §6).
 
 1. **(Resolved: `native` on both.)** Should `-fcbc-fallback` default to `native` for AArch64 Android on day
    one? The device path was exercised with `nat_l1`..`nat_l5` and the GCC torture corpus on the device
-   (doc 31 §14, doc 32 §14–§15); the known gap is native→bytecode calls with stack arguments on arm64
-   (`33` §5 item 3).
+   (doc 31 §14, doc 32 §14–§15); native→bytecode calls with stack arguments work on arm64 as well (30 §11 item 2).
 2. Remarks at `-c` fire for header functions in every TU (e.g. every includer of `<cpuid.h>`).
    Default remarks off; add `-Rcbc-native-fallback` filtering by `-fcbc-remark-user-code-only`
    (system headers excluded) if the volume is a problem.

@@ -17,7 +17,7 @@ void use(void) { decl_only(); }
 // CHECK-DAG: attributes #[[NAT]] = {{.*}}"cbc-mode"="native"
 // CHECK-DAG: attributes #[[BC]] = {{.*}}"cbc-mode"="bytecode"
 // CHECK-DAG: !cbc.mode.decls = !{![[D:[0-9]+]]}
-// CHECK-DAG: ![[D]] = !{!"decl_only", !"native"}
+// CHECK-DAG: ![[D]] = !{!"decl_only", !"native", !"{{.*}}cbc-mode.c"}
 
 // LIST: define {{.*}}void @listed(){{.*}} #[[L:[0-9]+]]
 // LIST: define {{.*}}void @forced_bc(){{.*}} #[[F:[0-9]+]]

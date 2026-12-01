@@ -14,6 +14,9 @@
 
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
+#include "clang/AST/CBCModeResolver.h"
+#include "clang/AST/Mangle.h"
+#include "clang/AST/GlobalDecl.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/Type.h"
 #include "clang/Basic/SourceManager.h"
@@ -42,10 +45,23 @@ bool Sema::shouldDiagnoseCBCUnsupported(SourceLocation Loc) const {
       !Loc.isValid() || SourceMgr.isInSystemHeader(Loc))
     return false;
   // A function marked native is compiled to host code: nothing to warn about.
-  if (const FunctionDecl *FD = getCurFunctionDecl(/*AllowLambda=*/true))
-    if (const auto *A = FD->getAttr<CBCModeAttr>())
-      if (A->getMode() == CBCModeAttr::Native)
-        return false;
+  if (const FunctionDecl *FD = getCurFunctionDecl(/*AllowLambda=*/true)) {
+    // The attribute, the mode list and -fcbc-default-mode all count.
+    std::string IRName = FD->getNameAsString();
+    {
+      std::unique_ptr<MangleContext> MC(Context.createMangleContext());
+      if (MC->shouldMangleDeclName(FD)) {
+        llvm::raw_string_ostream OS(IRName);
+        IRName.clear();
+        MC->mangleName(GlobalDecl(FD), OS);
+      }
+    }
+    if (!CBCModes)
+      CBCModes = std::make_shared<CBCModeResolver>(Context);
+    if (CBCModes->resolve(FD, IRName, /*AssumeDefinition=*/true).Mode ==
+        llvm::CBCModeList::Mode::Native)
+      return false;
+  }
   return true;
 }
 

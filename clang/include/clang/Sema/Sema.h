@@ -2823,6 +2823,8 @@ public:
   bool isCBCCompilation() const;
   bool cbcForbidsLongDouble() const;
   bool shouldDiagnoseCBCUnsupported(SourceLocation Loc) const;
+  /// Mode attribute / list lookup shared with CodeGen (loaded on first use).
+  mutable std::shared_ptr<class CBCModeResolver> CBCModes;
   bool isCBCForbiddenLongDouble(QualType T) const;
   bool typeInvolvesCBCForbiddenLongDouble(QualType T) const;
   bool functionTypeInvolvesCBCForbiddenLongDouble(QualType T) const;

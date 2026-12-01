@@ -29,6 +29,7 @@
 #include "QualTypeMapper.h"
 #include "TargetInfo.h"
 #include "clang/AST/ASTContext.h"
+#include "clang/AST/CBCModeResolver.h"
 #include "clang/AST/ASTLambda.h"
 #include "clang/AST/CharUnits.h"
 #include "clang/AST/Decl.h"
@@ -1201,8 +1202,10 @@ void CodeGenModule::Release() {
     llvm::NamedMDNode *NMD = TheModule.getOrInsertNamedMetadata("cbc.mode.decls");
     for (const auto &[Name, Mode] : CBCModeDecls)
       NMD->addOperand(llvm::MDNode::get(
-          getLLVMContext(), {llvm::MDString::get(getLLVMContext(), Name),
-                             llvm::MDString::get(getLLVMContext(), Mode)}));
+          getLLVMContext(),
+          {llvm::MDString::get(getLLVMContext(), Name),
+           llvm::MDString::get(getLLVMContext(), Mode),
+           llvm::MDString::get(getLLVMContext(), TheModule.getSourceFileName())}));
   }
   emitMultiVersionFunctions();
   emitPFPFieldsWithEvaluatedOffset();
@@ -2964,64 +2967,26 @@ void CodeGenModule::setCBCModeAttr(GlobalDecl GD, llvm::Function *F) {
   if (!FD)
     return;
   using Mode = llvm::CBCModeList::Mode;
-  Mode M = Mode::None;
-  std::string Origin;
-  const FunctionDecl *Def = nullptr;
-  bool HasBody = FD->hasBody(Def);
-  if (const auto *A = FD->getMostRecentDecl()->getAttr<CBCModeAttr>()) {
-    M = A->getMode() == CBCModeAttr::Native     ? Mode::Native
-        : A->getMode() == CBCModeAttr::Bytecode ? Mode::Bytecode
-                                                : Mode::Auto;
-    Origin = "attribute";
+  if (!CBCModes)
+    CBCModes = std::make_unique<CBCModeResolver>(getContext());
+  CBCModeResolver::Result R = CBCModes->resolve(FD, F->getName());
+  if (!CBCModes->loadError().empty() && !CBCModesErrorReported) {
+    CBCModesErrorReported = true;
+    getDiags().Report(diag::err_fe_error_reading)
+        << getLangOpts().CBCModeListFiles.front() << CBCModes->loadError();
   }
-  if (HasBody && !getCodeGenOpts().CBCModeListFiles.empty()) {
-    if (!CBCModesLoaded) {
-      CBCModesLoaded = true;
-      std::string Err;
-      CBCModes = llvm::CBCModeList::create(getCodeGenOpts().CBCModeListFiles,
-                                           *getFileSystem(), Err);
-      if (!CBCModes)
-        getDiags().Report(diag::err_fe_error_reading)
-            << getCodeGenOpts().CBCModeListFiles.front() << Err;
-    }
-    if (CBCModes) {
-      const SourceManager &SM = getContext().getSourceManager();
-      SourceLocation Loc = SM.getFileLoc(Def->getLocation());
-      StringRef Src = SM.getFilename(Loc);
-      StringRef Main;
-      if (OptionalFileEntryRef E = SM.getFileEntryRefForID(SM.getMainFileID()))
-        Main = E->getName();
-      std::string Qual = FD->getQualifiedNameAsString();
-      llvm::CBCModeList::Match Hit =
-          CBCModes->query(Src, Main, F->getName(), Qual);
-      if (Hit.M != Mode::None) {
-        if (M != Mode::None && M != Hit.M)
-          Origin = "mode list " + CBCModes->describe(Hit) +
-                   " (overrides the attribute)";
-        else
-          Origin = "mode list " + CBCModes->describe(Hit);
-        M = Hit.M;
-      }
-    }
-  }
-  if (M == Mode::None && HasBody) {
-    StringRef D = getCodeGenOpts().CBCDefaultMode;
-    if (D == "native")
-      M = Mode::Native;
-    else if (D == "bytecode")
-      M = Mode::Bytecode;
-    if (M != Mode::None)
-      Origin = "-fcbc-default-mode";
-  }
+  const FunctionDecl *Def = R.Def;
+  bool HasBody = Def != nullptr;
+  Mode M = R.Mode;
   if (M == Mode::None || M == Mode::Auto)
     return;
   if (M == Mode::Native && FD->isMain())
     return; // main is the CBC entry; the attribute diagnoses, lists are ignored
   if (M == Mode::Native && HasBody)
     getDiags().Report(Def->getLocation(), diag::remark_cbc_native)
-        << ("'" + FD->getQualifiedNameAsString() + "'") << Origin;
+        << ("'" + FD->getQualifiedNameAsString() + "'") << R.Origin;
   F->addFnAttr("cbc-mode", llvm::CBCModeList::modeName(M));
-  F->addFnAttr("cbc-mode-origin", Origin);
+  F->addFnAttr("cbc-mode-origin", R.Origin);
   if (!HasBody)
     CBCModeDecls.emplace_back(F->getName().str(),
                               llvm::CBCModeList::modeName(M));

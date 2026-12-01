@@ -25,8 +25,9 @@ Source logs: `cbc-stdlib-tests/run.log`, `cbc-stdlib-tests/gcc-c-torture.log`.
   (`CBCFileWriter` keeps only `lib_start` / DefaultVis / AddressTaken;
   `CBCLink` soft-omits ABI-illegal non-address-taken candidates) drop
   libc++ `__stage2_float_loop` instead of failing the link. Stack-arg
-  N2C (`cpStackSize != 0`) is still future work for true exports that
-  need more than 8 int/float args.
+  N2C (`cpStackSize != 0`) works: verified 2026-12-02 with a native
+  caller passing 10 integer arguments (four / two on the stack) on x86-64
+  and on the arm64 device (`cbc-stdlib-tests/native/asm_add.S`).
 - **`cannot select` crash.** `CBCISelDAGToDAG` used default
   `report_fatal_error` (`GenCrashDiag=true` → `abort()`), and `ld.lld`
   then SIGSEGV'd (`exit code -2`). It now passes `GenCrashDiag=false`

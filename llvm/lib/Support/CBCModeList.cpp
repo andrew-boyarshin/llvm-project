@@ -60,10 +60,9 @@ CBCModeList::Match CBCModeList::query(StringRef SourceFile, StringRef MainFile,
 std::string CBCModeList::describe(const Match &M) const {
   if (M.M == Mode::None)
     return "";
-  // SpecialCaseList numbers files from 1.
-  StringRef File = M.FileIdx >= 1 && M.FileIdx <= Paths.size()
-                       ? StringRef(Paths[M.FileIdx - 1])
-                       : StringRef("<mode list>");
+  // SpecialCaseList numbers the files from 0, in command-line order.
+  StringRef File = M.FileIdx < Paths.size() ? StringRef(Paths[M.FileIdx])
+                                            : StringRef("<mode list>");
   return (File + ":" + Twine(M.Line)).str();
 }
 
