@@ -360,8 +360,16 @@ SDValue CBCTargetLowering::LowerCall(CallLoweringInfo &CLI,
   SDValue Glue;
   SmallVector<unsigned, 12> ArgRegs; // physical registers that carry arguments
   MachineRegisterInfo &MRI = DAG.getMachineFunction().getRegInfo();
+  // Stack arguments first, then the register arguments: the register copies
+  // must be adjacent to the call. The stack words are computed and stored in
+  // between otherwise, and a custom inserter (SELECT_*) expanding into
+  // several blocks would then leave the argument physical registers live
+  // across blocks (machine verifier: "Using an undefined physical register").
+  for (unsigned Pass = 0; Pass != 2; ++Pass)
   for (unsigned I = 0; I != ArgLocs.size(); ++I) {
     CCValAssign &VA = ArgLocs[I];
+    if (VA.isMemLoc() != (Pass == 0))
+      continue;
     SDValue Val = CLI.OutVals[I];
     if (VA.isMemLoc() && CLI.Outs[I].Flags.isByVal()) {
       // The aggregate is copied word by word into the outgoing slots; Val is the address of the source.

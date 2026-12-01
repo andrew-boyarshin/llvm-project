@@ -8,7 +8,7 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-PREFIX="${PREFIX:-$ROOT/build-install}"
+PREFIX="${PREFIX:-$ROOT/build-install-release}"   # what ./build.sh release installs
 TARGET="${TARGET:-x86_64-unknown-linux-gnu}"
 CBC_FLAGS="${CBC_FLAGS:--fcbc}"
 JOBS="${JOBS:-4}"
@@ -266,6 +266,13 @@ run_one() {
     done
     kept+=("-$opt")
     flags=("${kept[@]}")
+  fi
+  if ((torture == 0)); then
+    # Own examples may request flags with a first-line-style comment: `// FLAGS: -O2`.
+    local extra
+    extra="$(sed -n 's|^// FLAGS: ||p' "$src" | head -n1)"
+    # shellcheck disable=SC2206
+    [[ -z "$extra" ]] || flags+=($extra)
   fi
   log="$work/$name.log"
   out="$work/$name.out"
