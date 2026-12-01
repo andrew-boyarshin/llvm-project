@@ -1567,6 +1567,17 @@ static void InitializePredefinedMacros(const TargetInfo &TI,
     Builder.defineMacro("__cbc__");
     Builder.defineMacro("__CBC_ENGINE_ABI__");
     Builder.defineMacro("__CBC_SHADOW_STACK__");
+    // CBC has no vector registers and its <arm_neon.h> is empty: do not advertise the AArch64 vector features, so
+    // that portable code (Skia, libjpeg-turbo, ...) selects its scalar paths instead of failing on NEON types.
+    if (TI.getTriple().isAArch64()) {
+      for (const char *M :
+           {"__ARM_NEON", "__ARM_NEON_FP", "__ARM_NEON_SVE_BRIDGE",
+            "__ARM_FEATURE_FP16_VECTOR_ARITHMETIC", "__ARM_FEATURE_BF16_VECTOR_ARITHMETIC",
+            "__ARM_FEATURE_DOTPROD", "__ARM_FEATURE_MATMUL_INT8", "__ARM_FEATURE_COMPLEX",
+            "__ARM_FEATURE_AES", "__ARM_FEATURE_SHA2", "__ARM_FEATURE_SHA3", "__ARM_FEATURE_SM3",
+            "__ARM_FEATURE_SM4", "__ARM_FEATURE_CRYPTO", "__ARM_FEATURE_SVE", "__ARM_FEATURE_SVE2"})
+        Builder.undefineMacro(M);
+    }
   }
 }
 

@@ -51,8 +51,9 @@ else()
 endif()
 
 if (LIBCXXABI_ENABLE_THREADS AND (UNIX OR FUCHSIA) AND NOT (APPLE OR CYGWIN)
-    AND NOT ("${CMAKE_SYSTEM_NAME}" MATCHES "AIX")
-    AND NOT _LIBCXXABI_IS_CBC)
+    AND NOT ("${CMAKE_SYSTEM_NAME}" MATCHES "AIX"))
+  # Also for CBC: thread_local destructors need __cxa_thread_atexit, and the file's portable fallback (selected
+  # for __CBC__ in the source) is the only implementation that works with a CBC image's __dso_handle.
   list(APPEND LIBCXXABI_SOURCES
     cxa_thread_atexit.cpp
   )

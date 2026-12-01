@@ -39,4 +39,14 @@ step "no Cangjie runtime in a CBC executable"
 step "unresolved C symbol is named"
 "$CLANG" -fcbc "$HERE/unresolved.c" -o "$work/unres" 2>"$work/err" && ! "$work/unres" >"$work/out" 2>&1 && grep -q "unresolved C symbol 'no_such_fn'" "$work/out" && ok || { bad; cat "$work/err" "$work/out"; }
 
+step "CBC in a process that hosts the Cangjie runtime (OS thread and cjthread)"
+RT="$CANGJIE_HOME/runtime/lib/linux_x86_64_cjnative"
+if [[ -f "$RT/libcangjie-runtime.so" ]]; then
+  gcc -O1 -I"$HERE/../../llvm/tools/cbc-ld/crt" "$HERE/main_mixed.c" -o "$work/mixed" -L"$RT" -lcangjie-runtime -ldl \
+      -Wl,-rpath,"$RT" -L"$CANGJIE_HOME/tools/lib" -lcbcengine -Wl,-rpath,"$CANGJIE_HOME/tools/lib" 2>"$work/err" \
+    && "$work/mixed" "$work/liba.so" >"$work/out" 2>&1 && grep -q '^OK$' "$work/out" && ok || { bad; cat "$work/err" "$work/out"; }
+else
+  echo "skipped (no libcangjie-runtime.so)"
+fi
+
 exit $fail

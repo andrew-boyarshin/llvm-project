@@ -6,6 +6,14 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Module.h"
+#include "llvm/IR/ReplaceConstant.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Transforms/IPO/ExpandVariadics.h"
@@ -70,6 +78,56 @@ CBCTargetMachine::getTargetTransformInfo(const Function &F) const {
 }
 
 namespace {
+/// Emulated TLS (the generic LowerEmuTLS pass has created `__emutls_v.<name>` for every thread_local variable):
+/// every access to the variable becomes `__emutls_get_address(&__emutls_v.<name>)`, a function of compiler-rt that is
+/// part of the CBC image. A CBC image has no native TLS segment, and CBCLowerGlobals would otherwise turn the
+/// variable into one shared slot of the image.
+class CBCStripThreadLocalAddress : public ModulePass {
+public:
+  static char ID;
+  CBCStripThreadLocalAddress() : ModulePass(ID) {}
+  bool runOnModule(Module &M) override {
+    SmallVector<GlobalVariable *, 8> Tls;
+    for (GlobalVariable &G : M.globals())
+      if (G.isThreadLocal() && M.getNamedGlobal(("__emutls_v." + G.getName()).str()))
+        Tls.push_back(&G);
+    if (Tls.empty())
+      return false;
+    LLVMContext &Ctx = M.getContext();
+    Type *Ptr = PointerType::getUnqual(Ctx);
+    FunctionCallee GetAddress =
+        M.getOrInsertFunction("__emutls_get_address", FunctionType::get(Ptr, {Ptr}, false));
+    SmallVector<Constant *, 8> Vars(Tls.begin(), Tls.end());
+    convertUsersOfConstantsToInstructions(Vars);
+    for (GlobalVariable *G : Tls) {
+      GlobalVariable *Control = M.getNamedGlobal(("__emutls_v." + G->getName()).str());
+      for (Use &U : make_early_inc_range(G->uses())) {
+        auto *I = cast<Instruction>(U.getUser());
+        if (auto *II = dyn_cast<IntrinsicInst>(I);
+            II && II->getIntrinsicID() == Intrinsic::threadlocal_address) {
+          IRBuilder<> B(II);
+          CallInst *Call = B.CreateCall(GetAddress, {Control});
+          II->replaceAllUsesWith(Call);
+          II->eraseFromParent();
+          continue;
+        }
+        Instruction *At = I;
+        if (auto *Phi = dyn_cast<PHINode>(I))
+          At = Phi->getIncomingBlock(U)->getTerminator();
+        IRBuilder<> B(At);
+        U.set(B.CreateCall(GetAddress, {Control}));
+      }
+    }
+    for (GlobalVariable *G : Tls)
+      if (G->use_empty())
+        G->eraseFromParent();
+    return true;
+  }
+};
+char CBCStripThreadLocalAddress::ID = 0;
+} // namespace
+
+namespace {
 class CBCPassConfig : public TargetPassConfig {
 public:
   CBCPassConfig(CBCTargetMachine &TM, PassManagerBase &PM)
@@ -80,6 +138,9 @@ public:
     addPass(createExpandVariadicsPass(ExpandVariadicsMode::Lowering));
     addPass(createIndirectBrExpandPass());
     addPass(createCBCLowerEHPass());
+    // thread_local -> __emutls_v.* control objects and __emutls_get_address calls, before the globals get an image slot.
+    if (TM->useEmulatedTLS())
+      addPass(new CBCStripThreadLocalAddress());
     addPass(createCBCLowerGlobalsPass());
     // After LowerGlobals so fence→atomicrmw rewriting is visible; expands
     // nand/min/max/FP RMW to cmpxchg and >64-bit atomics to libcalls.

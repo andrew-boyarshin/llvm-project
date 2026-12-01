@@ -1,0 +1,19 @@
+# GCC torture tests that fail on the Android arm64 device for reasons that are not CBC defects (checked against the
+# same sources compiled natively with the NDK clang, or GCC-only features). `run-android.sh TORTURE=1` expects exactly these.
+execute-20001011-1        harness renames main, so __FUNCTION__ differs
+execute-20040409-1w       needs -fwrapv (also fails natively without it)
+execute-20040409-2w       needs -fwrapv
+execute-20040409-3w       needs -fwrapv
+execute-20230630-2        fails natively
+execute-20230630-4        fails natively
+execute-920612-1          fails natively
+execute-930529-1          fails natively (timeout)
+execute-pr105777          GCC-only __builtin_mul_overflow_p
+execute-pr105984          GCC-only __builtin_mul_overflow_p
+execute-pr123864          GCC-only __builtin_mul_overflow_p
+execute-pr30314           GCC-only __builtin_mul_overflow_p
+execute-pr22493-1         fails natively
+execute-pr23047           fails natively
+execute-pr79286           undefined behaviour, traps natively
+ieee-cdivchkd             fails natively
+ieee-cdivchkf             fails natively

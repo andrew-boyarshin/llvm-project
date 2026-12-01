@@ -12,7 +12,9 @@
 
 #include "int_lib.h"
 
-#ifdef __BIONIC__
+#if defined(__BIONIC__) || defined(__CBC__)
+// (CBC: libc++abi's __cxa_thread_atexit fallback runs thread_local destructors from a pthread key destructor on every
+// OS, so emutls must outlive them there too.)
 // There are 4 pthread key cleanup rounds on Bionic. Delay emutls deallocation
 // to round 2. We need to delay deallocation because:
 //  - Android versions older than M lack __cxa_thread_atexit_impl, so apps

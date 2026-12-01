@@ -390,12 +390,12 @@ if (NOT FUCHSIA)
   )
 endif()
 
-# CBC is a bytecode target: generic C only. emutls is the fiber control
-# block, the personality lives in crt-cbc, and enable_execute_stack would
-# mprotect a page executable.
+# CBC is a bytecode target: generic C only. The personality lives in crt-cbc, and enable_execute_stack would mprotect
+# a page executable. emutls.c stays: thread_local variables are lowered to __emutls_get_address calls (a CBC image has
+# no native TLS segment), and the image must own the implementation so that the lifetime of the per-thread arrays is
+# ordered with libc++abi's thread_local destructor fallback (see emutls.c).
 set(cbc_SOURCES ${GENERIC_SOURCES} ${GENERIC_TF_SOURCES})
 list(REMOVE_ITEM cbc_SOURCES
-  emutls.c
   gcc_personality_v0.c
   enable_execute_stack.c
 )

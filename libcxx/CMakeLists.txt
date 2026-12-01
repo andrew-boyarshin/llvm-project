@@ -321,11 +321,8 @@ if (CMAKE_CXX_COMPILER_TARGET MATCHES "^cbc" OR
   set(_LIBCXX_IS_CBC ON)
 endif()
 if (_LIBCXX_IS_CBC)
-  if (LIBCXX_HAS_PTHREAD_API)
-    message(FATAL_ERROR
-      "LIBCXX_HAS_PTHREAD_API is not supported on CBC "
-      "(agents/15-threads.md). pthread_key_create would register a CBC destructor.")
-  endif()
+  # Threads are supported: a CBC function pointer is a real trampoline (cbc-engine agents/c2_calls.md section 6), so
+  # pthread_create, pthread_key_create destructors and pthread_once callbacks can call CBC code from any thread.
   set(LIBCXX_ENABLE_ABI_LINKER_SCRIPT OFF CACHE BOOL
       "ld.lld --cbc is not a GNU linker." FORCE)
   set(LIBCXX_USE_COMPILER_RT ON CACHE BOOL

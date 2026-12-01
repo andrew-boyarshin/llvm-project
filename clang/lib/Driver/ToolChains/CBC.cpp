@@ -99,6 +99,9 @@ void cbc::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   CmdArgs.push_back("--crt");
   CmdArgs.push_back(Args.MakeArgString(Crt));
   CmdArgs.push_back("--no-native-validation");
+  // Emulated TLS: the calls to __emutls_get_address appear in code generation, after archive members were chosen.
+  CmdArgs.push_back("-u");
+  CmdArgs.push_back("__emutls_get_address");
 
   SmallString<256> CbcLib(getToolChain().getDriver().Dir);
   llvm::sys::path::append(CbcLib, "..", "lib", TargetDir);

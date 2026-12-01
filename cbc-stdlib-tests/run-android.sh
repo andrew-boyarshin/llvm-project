@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Run the CBC examples, the standalone scenarios and (TORTURE=1) the GCC torture corpus on an Android arm64 device.
+# Every program is built as a CBC shared library for aarch64-linux-android and called by a native driver (the test's
+# `main` is renamed), because Android has no CBC executables (shared libraries only).
+# Usage: PREFIX=<clang install> ENGINE_LIB_DIR=<dir with the Android libcbcengine.so> [ANDROID_SERIAL=<id>] [TORTURE=1] [CJ_ANDROID_RUNTIME=<dir with libcangjie-runtime.so>] ./run-android.sh
+set -uo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+PREFIX="${PREFIX:-$HERE/../build-install}"
+NDK="${ANDROID_NDK_HOME:-$(ls -d "$HOME"/Android/Sdk/ndk/* | sort -V | tail -1)}"
+TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+: "${ENGINE_LIB_DIR:?directory with the Android libcbcengine.so}"
+ADB=(adb ${ANDROID_SERIAL:+-s "$ANDROID_SERIAL"})
+REMOTE=/data/local/tmp/cbc-tests
+work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
+export CANGJIE_HOME="$work/cjhome"
+mkdir -p "$CANGJIE_HOME/tools/lib" "$CANGJIE_HOME/runtime/lib/linux_android_aarch64_cjnative" "$work/out"
+cp "$ENGINE_LIB_DIR/libcbcengine.so" "$CANGJIE_HOME/runtime/lib/linux_android_aarch64_cjnative/"
+LIBDIR="$CANGJIE_HOME/runtime/lib/linux_android_aarch64_cjnative"
+CC_ANDROID="$TC/bin/aarch64-linux-android23-clang"
+cbcc() { local drv=$1; shift; "$PREFIX/bin/$drv" --target=aarch64-linux-android23 --sysroot="$TC/sysroot" -fcbc "$@"; }
+fail=0
+
+"${ADB[@]}" shell "rm -rf $REMOTE; mkdir -p $REMOTE/t" >/dev/null
+"$CC_ANDROID" "$HERE/android/driver.c" -o "$work/driver" -ldl -fPIE -pie
+"$CC_ANDROID" "$HERE/standalone/main_native.c" -o "$work/native" -ldl -L"$LIBDIR" -lcbcengine -fPIE -pie
+"$CC_ANDROID" "$HERE/standalone/main_remote.c" -o "$work/remote" -ldl -L"$LIBDIR" -lcbcengine -fPIE -pie
+"${ADB[@]}" push "$work/driver" "$work/native" "$work/remote" "$ENGINE_LIB_DIR/libcbcengine.so" "$REMOTE/" >/dev/null 2>&1
+run() { "${ADB[@]}" shell "cd $REMOTE && export LD_LIBRARY_PATH=. && $*"; }
+
+echo "== standalone scenarios"
+cbcc clang -fvisibility=default -shared -fPIC "$HERE/standalone/lib_a.c" -o "$work/liba.so" \
+ && cbcc clang -fvisibility=default -shared -fPIC "$HERE/standalone/lib_a.c" -Wl,--cbc-host-only -Wl,--cbc-emit="$work/a.cbc" -o "$work/libhost.so" \
+ && "${ADB[@]}" push "$work/liba.so" "$work/libhost.so" "$work/a.cbc" "$REMOTE/" >/dev/null 2>&1
+printf 'embedded library: '; run ./native ./liba.so | tail -1 | grep -q '^OK$' && echo ok || { echo FAIL; fail=1; }
+printf 'remote CBC: ';       run ./remote ./libhost.so ./a.cbc | tail -1 | grep -q '^OK$' && echo ok || { echo FAIL; fail=1; }
+
+if [[ -n "${CJ_ANDROID_RUNTIME:-}" && -f "$CJ_ANDROID_RUNTIME/libcangjie-runtime.so" ]]; then
+  # a process that hosts the Cangjie runtime and runs CBC from an OS thread and from a cjthread
+  "$CC_ANDROID" -O1 -I"$HERE/../llvm/tools/cbc-ld/crt" "$HERE/standalone/main_mixed.c" -o "$work/mixed" -L"$CJ_ANDROID_RUNTIME" -lcangjie-runtime \
+      -L"$LIBDIR" -lcbcengine -ldl -fPIE -pie \
+    && "${ADB[@]}" push "$work/mixed" "$CJ_ANDROID_RUNTIME/libcangjie-runtime.so" "$CJ_ANDROID_RUNTIME/libboundscheck.so" \
+         "$TC/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$REMOTE/" >/dev/null 2>&1
+  printf 'CBC with the Cangjie runtime in the process: '; run ./mixed ./liba.so 2>&1 | tail -1 | grep -q '^OK$' && echo ok || { echo FAIL; fail=1; }
+fi
+
+echo "== examples (puts, stdio-file, iostream write to /tmp, which Android lacks: expected rc=1)"
+for f in "$HERE"/c/*.c "$HERE"/cxx/*.cpp; do
+  n=$(basename "$f"); b=${n%.*}; drv=clang; std=; [[ $f == *.cpp ]] && { drv=clang++; std=-std=c++20; }
+  if ! cbcc $drv $std -fvisibility=default -shared -fPIC -Dmain=cbc_test_main "$f" -o "$work/out/$b.so" 2>"$work/out/$b.err"; then echo "$n: COMPILE FAIL"; fail=1; continue; fi
+  "${ADB[@]}" push "$work/out/$b.so" "$REMOTE/t/" >/dev/null 2>&1
+  rc=$(run "timeout 60 ./driver t/$b.so >/dev/null 2>&1; echo \$?" | tail -1 | tr -d '\r')
+  case "$n:$rc" in puts.c:1|stdio-file.c:1|iostream.cpp:1) ;; *:0) ;; *) echo "$n: rc=$rc"; fail=1;; esac
+done
+
+if [[ "${TORTURE:-0}" == 1 ]]; then
+  echo "== GCC torture corpus (-O1), compared with android/torture-expected-failures.txt"
+  mkdir -p "$work/tort"
+  export -f cbcc 2>/dev/null; export PREFIX TC WORK="$work/tort"
+  find "$HERE/gcc-c-torture" -name '*.c' | xargs -P "$(nproc)" -I{} bash -c '
+    f={}; b=$(basename ${f%.c}); d=$(basename $(dirname $f))
+    "$PREFIX/bin/clang" --target=aarch64-linux-android23 --sysroot="$TC/sysroot" -fcbc -fvisibility=default -shared -fPIC -O1 -w \
+      -Wno-implicit-int -Wno-int-conversion -Wno-implicit-function-declaration -Wno-error=incompatible-pointer-types \
+      -Dmain=cbc_test_main $f -o "$WORK/$d-$b.so" >/dev/null 2>&1 || true' 2>/dev/null
+  "${ADB[@]}" shell "rm -rf $REMOTE/tt; mkdir -p $REMOTE/tt" >/dev/null
+  "${ADB[@]}" push --sync "$work/tort/." "$REMOTE/tt/" >/dev/null 2>&1
+  run 'for f in tt/*.so; do timeout 20 ./driver $f >/dev/null 2>&1; echo "$f $?"; done' | tr -d '\r' \
+    | awk '$2!=0{sub("tt/","",$1); sub(".so","",$1); print $1}' | sort > "$work/actual.txt"
+  grep -v '^#' "$HERE/android/torture-expected-failures.txt" | awk '{print $1}' | sort > "$work/expected.txt"
+  if diff -u "$work/expected.txt" "$work/actual.txt"; then echo "torture: only the expected failures"; else echo "torture: DIFFERENT from the expected failures"; fail=1; fi
+fi
+exit $fail

@@ -62,8 +62,10 @@ bool isReplaceableNewDelete(StringRef Name) {
 
 bool isItaniumExceptionAbi(StringRef Name) {
   // Keep the exit-handler family visible: CBC crt owns atexit/__cxa_atexit.
+  // __cxa_thread_atexit (libc++abi's, defined in the CBC image for its thread_local destructors) is NOT in this list:
+  // exported by default it would interpose the host's and be called by host code with host dso handles.
   if (Name == "__cxa_atexit" || Name == "__cxa_finalize" ||
-      Name == "__cxa_thread_atexit" || Name == "__cxa_thread_atexit_impl")
+      Name == "__cxa_thread_atexit_impl")
     return false;
   return Name.starts_with("__cxa_") || Name == "__gxx_personality_v0" ||
          Name == "__gcc_personality_v0" || Name == "__dynamic_cast";
@@ -92,8 +94,9 @@ bool isStdExceptionRuntime(StringRef Name) {
 bool isHostAbiInterposer(StringRef Name) {
   // Default-vis N2C stubs are exported with -rdynamic and interpose the
   // same names in libcangjie-runtime / libstdc++ during ELF ctor/dtor.
+  // __emutls_get_address: the image's own copy (compiler-rt) must not interpose the host's libgcc one.
   return isReplaceableNewDelete(Name) || isItaniumExceptionAbi(Name) ||
-         isStdExceptionRuntime(Name);
+         isStdExceptionRuntime(Name) || Name == "__emutls_get_address";
 }
 
 bool isAlwaysHiddenExport(StringRef Name) {
@@ -199,6 +202,11 @@ std::unique_ptr<Module> buildWrapModule(LLVMContext &Ctx,
   auto M = std::make_unique<Module>("cbc-wrap", Ctx);
   Triple Host = hostTripleFromCBC(Result.triple);
   M->setTargetTriple(Host);
+  if (Host.isAArch64()) {
+    // The trampoline entries and the loader start with `bti c`: mark the ELF so that a BTI-enforcing kernel / app
+    // treats its pages as guarded (GNU property note) instead of silently running it unguarded.
+    M->addModuleFlag(Module::Min, "branch-target-enforcement", 1);
+  }
 
   if (Result.exports.empty()) {
     error("CBC wrap: no method exports (missing __cbc_lib_start?)");
@@ -295,6 +303,8 @@ std::unique_ptr<Module> buildWrapModule(LLVMContext &Ctx,
                                          GlobalValue::ExternalLinkage,
                                          "__cbc_embed_load", *M);
   EmbedLoad->setVisibility(GlobalValue::HiddenVisibility);
+  if (Host.isAArch64())
+    EmbedLoad->addFnAttr("branch-target-enforcement"); // `bti c`: ld.so calls it through .init_array
   BasicBlock *BB = BasicBlock::Create(Ctx, "entry", EmbedLoad);
   IRBuilder<> B(BB);
 

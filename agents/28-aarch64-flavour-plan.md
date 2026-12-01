@@ -281,3 +281,52 @@ Gaps found by investigation:
 | A8 API floor | engine builds at API 26, CBC at 23 |
 | BTI | the wrap emits `bti c` entries but no BTI property note (not enforced) |
 | Limits | a `float` HFA that must go on the stack is a compile error; native callees with more than 4095 stack bytes cannot be called |
+
+
+## 9. Status 2026-12-01 (gap investigation, second pass)
+
+Closed since §8 (device: Android 12 arm64, BTI-capable; host: x86-64):
+
+| Gap | Result |
+|---|---|
+| BTI | the wrap carries the GNU BTI property note (module flag `branch-target-enforcement`); the loader function `__cbc_embed_load` also carries the function attribute so that `bti c` is emitted for the constructor ld.so calls indirectly. Verified: BTI-enforced host ELF runs on the device. |
+| W3.2 bionic symbols / A3 | `cbc-stdlib-tests/check-bionic-symbols.sh` lists the native symbols that libc++, libc++abi and the builtins reference but bionic (API 23 stubs) does not export; the only output is CBC-internal `__cbc_fcb`. Not a link-time check (D14 stays declined). |
+| W5 scripted device tests | `cbc-stdlib-tests/run-android.sh` (standalone scenarios, mixed process, examples, `TORTURE=1` torture with `android/torture-expected-failures.txt`): all pass, torture 1611/1628 with the 17 known non-CBC failures. |
+| R1 (C++ CBC on a cjthread stack) | fixed: the engine asks the Cangjie runtime (`CJ_CJThreadStackAddrGet`/`CJ_CJThreadStackBaseAddrGet`) for the cjthread stack when `sp` is not on the OS thread stack, per entry. Test `standalone/main_mixed.c` (OS thread and cjthread) passes on x86 and on the device with the SDK's Android runtime. |
+| Threads in CBC libc++ | enabled (`LIBCXX_ENABLE_THREADS`, pthread API; CBC function pointers are real trampolines, so `pthread_create`/`pthread_key_create` callbacks work). `std::thread`, `mutex`, `condition_variable`, `call_once`, `async`, thread-safe statics: `cxx/threads.cpp`. |
+| `thread_local` | emulated TLS: `Options.EmulatedTLS`, the IR pass `CBCStripThreadLocalAddress` rewrites every access into `__emutls_get_address(&__emutls_v.x)` (the generic `LowerEmuTLS` runs too early and only creates the control objects), `-u __emutls_get_address`. compiler-rt's `emutls.c` is now part of the CBC builtins (hidden export) and, for CBC, keeps the per-thread array alive for one extra pthread-key round; libc++abi's `cxa_thread_atexit.cpp` is now built for CBC and always uses its portable fallback (`__CBC__`): bionic's `__cxa_thread_atexit_impl` aborts on a `__dso_handle` that is not inside a loaded ELF ("Couldn't find soinfo by dso_handle"). `__cxa_thread_atexit` is a hidden export of the wrap so that host code does not bind to the CBC copy. Tests `cxx/threads.cpp`, `cxx/thread_local.cpp`; x86 6528 passed, device only expected failures. |
+| W3.1 crt headers | `arm_neon.h` is installed for the AArch64 flavour; the other crt headers are x86-specific and not used by AArch64 builds. |
+| W6 SDK engine copy | the SDK's `libcbcengine.so` (cjmp-tools/third_party/cangjie-android/runtime/lib/linux_android_aarch64_cjnative) was replaced by the current build (the old file is kept as `.bak-20261130`); `cjmp-hotfix-toolchain/build.md` has the Android copy step. |
+
+Still open: D5 `long double` (rejected on AArch64); A8 API floor (engine API 26, CBC 23: on API 23–25 the engine does not load, a decision); engine built with BTI would need `bti` in its hand-written asm (the engine is currently not BTI-marked, so its pages are not guarded: fine); P4 (CI, benchmarks); unit tests of the engine (no gtest here); building the CJMP engine with CBC — see below.
+
+### 9.1 CJMP-Engine (keels, Android arm64) with the CBC toolchain — experiment 2026-12-01
+
+Method: every Android translation unit of the engine's GN build (5289 of the 6802 compile commands; the rest are host
+tools) was compiled with `clang(++) -fcbc --target=aarch64-linux-android23` against the NDK 28.2 sysroot and our libc++
+(the NDK `c++/v1` flags, `-flto`, `-mllvm`, profile and dependency flags dropped), then the objects of
+`libkeels_android.so` (4955 of 5004 inputs, after resolving the 19 static libraries) were linked with
+`clang++ -fcbc -shared`.
+
+Results:
+- 5240 of 5289 compile (99%). What it took: threads in the CBC libc++ (done above); no AArch64 vector features in CBC
+  mode (the driver-independent change in `InitPreprocessor.cpp`: `__ARM_NEON*`, dotprod, crypto, ... are undefined for
+  `-fcbc` on AArch64; lit test `Preprocessor/cbc-aarch64-no-neon.c`); engine-side source changes: `-DSKNX_NO_SIMD`,
+  drop `-DSKVM_JIT_WHEN_POSSIBLE` (Skia's SkVM JIT emits native code), SkVx.h guards `__aarch64__` without
+  `__ARM_NEON` (2 lines), `std::optional::__get()` (libc++-private, 2 sites in `recording/cmd_list.h`,
+  `draw_cmd_list.h`, now `.value()`; applied in the working tree of CJMP-Engine, uncommitted), missing transitive
+  includes (`<algorithm>`, `<vector>`, `<mutex>`, `<atomic>`, ...: the engine relies on NDK libc++ behaviour).
+- 49 objects are not producible by the same recipe: 30 NEON/asm C sources (libjpeg-turbo, libwebp, zlib SIMD), 13
+  OpenSSL perlasm `.S`, `icudt72l_dat.o` (assembler data blob) — the GN targets must select the portable variants
+  (no NEON/asm) and ICU data as a C array under a CBC toolchain flag —, and 6 real sources (`memory_monitor`,
+  `skcms`, `font_parser`, `exif_info`, `task_executor_impl`, `ioapi`/`quant_enc`) with unported code.
+- The CBC link resolves all but 20 native C++ symbols (`lld` now lists every one: "native C++ symbol ... is not
+  supported on CBC"): they come from the 6 sources above plus `ImageAnalyzerMgr`, `FocusNode`, `ImageObject`,
+  `PasteButtonModelNG`, `Region::OrSelf`, whose definitions live in objects that this experiment did not
+  reproduce faithfully (different per-target defines). Link time up to that point: 90 s.
+
+Not attempted (needs a decision): the actual `libkeels_android.so` as a CBC image. Open questions: (1) the engine
+would run interpreted (Skia rasterisation, layout, ICU, ...), so frame time and start-up are the real question, not
+buildability; (2) GN needs a CBC toolchain definition (wrapper `clang_base_path` with `-fcbc`, shared link through
+`ld.lld --cbc`, libc++ from the CBC install, portable-variants flags, JNI exports as default-visibility); (3) native
+prebuilts (`libvpx_assembly_arm.a`, `libc++_static`) cannot be linked into a CBC image.

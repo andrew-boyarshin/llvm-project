@@ -198,15 +198,19 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
     }
   }
 
+  // Report every native C++ symbol, not just the first: a port has to see the whole list.
+  bool HasNativeCxx = false;
   for (GlobalValue &GV : Composite->global_values()) {
     if (!GV.isDeclaration() || GV.use_empty())
       continue;
     if (GV.getName().starts_with("_Z")) {
       error("native C++ symbol '" + GV.getName() +
             "' is not supported on CBC");
-      return false;
+      HasNativeCxx = true;
     }
   }
+  if (HasNativeCxx)
+    return false;
 
   Composite->setTargetTriple(ExpectedTriple);
   if (SawCBC && !Composite->getModuleFlag(CBCModuleFlagKey))
@@ -247,6 +251,9 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
     return false;
   }
   TargetOptions Options;
+  // thread_local variables are lowered to __emutls_get_address calls (compiler-rt, linked as CBC): a CBC image has no
+  // native TLS segment.
+  Options.EmulatedTLS = true;
   auto TM = std::unique_ptr<TargetMachine>(T->createTargetMachine(
       ExpectedTriple, "", "", Options, Reloc::Static, CodeModel::Small,
       CodeGenOptLevel::Default));

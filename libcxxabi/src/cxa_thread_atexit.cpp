@@ -17,10 +17,19 @@
 
 #include <stdlib.h>
 
+// CBC: the image's __dso_handle is a slot of the CBC data segment, not an address inside a loaded ELF. Bionic's
+// __cxa_thread_atexit_impl looks the handle up in the loader's soinfo list and aborts on an unknown one, so a CBC image
+// always uses the portable fallback below (pthread key destructors; no dependence on the C library).
+#if defined(__CBC__)
+#  undef HAVE___CXA_THREAD_ATEXIT_IMPL
+#  define _LIBCXXABI_CBC_NO_THREAD_ATEXIT_IMPL
+#endif
+
 namespace __cxxabiv1 {
 
   using Dtor = void(*)(void*);
 
+#ifndef _LIBCXXABI_CBC_NO_THREAD_ATEXIT_IMPL
   extern "C"
 #ifndef HAVE___CXA_THREAD_ATEXIT_IMPL
   // A weak symbol is used to detect this function's presence in the C library
@@ -28,6 +37,7 @@ namespace __cxxabiv1 {
   _LIBCXXABI_WEAK
 #endif
   int __cxa_thread_atexit_impl(Dtor, void*, void*);
+#endif
 
 #ifndef HAVE___CXA_THREAD_ATEXIT_IMPL
 
@@ -113,9 +123,12 @@ extern "C" {
 #ifdef HAVE___CXA_THREAD_ATEXIT_IMPL
     return __cxa_thread_atexit_impl(dtor, obj, dso_symbol);
 #else
+#ifndef _LIBCXXABI_CBC_NO_THREAD_ATEXIT_IMPL
     if (__cxa_thread_atexit_impl) {
       return __cxa_thread_atexit_impl(dtor, obj, dso_symbol);
-    } else {
+    }
+#endif
+    {
       // Initialize the dtors std::__libcpp_tls_key (uses __cxa_guard_*() for
       // one-time initialization and __cxa_atexit() for destruction)
       static DtorsManager manager;
