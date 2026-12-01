@@ -36,7 +36,10 @@ bool Sema::cbcForbidsLongDouble() const {
 }
 
 bool Sema::shouldDiagnoseCBCUnsupported(SourceLocation Loc) const {
-  if (!isCBCCompilation() || !Loc.isValid() || SourceMgr.isInSystemHeader(Loc))
+  // With native fallback (the default) these constructs are not a problem:
+  // the function is compiled to host code (agents/32 §2.3).
+  if (!isCBCCompilation() || !getLangOpts().CBCFallbackError ||
+      !Loc.isValid() || SourceMgr.isInSystemHeader(Loc))
     return false;
   // A function marked native is compiled to host code: nothing to warn about.
   if (const FunctionDecl *FD = getCurFunctionDecl(/*AllowLambda=*/true))

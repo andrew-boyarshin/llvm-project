@@ -1,6 +1,6 @@
 # 32 — Level 2: automatic fallback to native code
 
-Status: **design, not implemented.** Builds on `31-native-functions.md` (partition, data, calls,
+Status: **S3 and most of S4 implemented** (see §14); S5 and the items listed there are design. Builds on `31-native-functions.md` (partition, data, calls,
 mode list) and `30-native-inputs-and-asm.md`. Level 2 only adds *who decides*: a classifier marks
 functions CBC cannot represent as `native`, then Level 1's machinery does the rest. Paths relative
 to `llvm-project-upstream`; `agents/NN` = `agents/NN-*.md`.
@@ -314,3 +314,45 @@ S3 must not land before S2 (see §6).
 3. The classifier runs under the CBC TM's pass pipeline, so a user who passes `-fno-cbc` for a TU
    gets none of it (correct: that TU is native). Mixed TU flag sets (`-fcbc` with `-fno-lto -c`)
    remain an error as today.
+
+## 14. Implementation status
+
+Implemented (x86-64 verified in `cbc-stdlib-tests/native/auto_*.c`, `clang/test/CodeGen/cbc-classify.c`,
+`lld/test/ELF/cbc-fallback.ll`; arm64 device: `auto_cpuid.c`, `auto_fp.c` incl. `long double` = fp128):
+
+* `llvm/lib/Target/CBC/CBCUnsupported.{h,cpp}`: `cbcFunctionNeedsNative`, `cbcSignatureLowerable`,
+  `cbcClassifyModule`, `CBCNativeClassifyPass` registered at the pipeline start of the CBC target machine
+  (`registerPassBuilderCallbacks`), so it runs in clang's prelink pipeline at every `-O` level and is called
+  directly at the start of the link (`CBCLink.cpp`). `CBCRejectUnsupportedIR` consumes the same predicate; its
+  messages now name function and construct and cover `half`/`bfloat`.
+* Marks `"cbc-mode"="native"` + `"cbc-auto"="<reason>"`; propagates through `always_inline` callers. No
+  `noinline` is added (the TTI hook of doc 31 already stops the prelink inliner and `noinline` would also
+  block native-into-native inlining later). Remarks: `-Rpass=cbc-native-fallback` (not a `-Rcbc-...` group).
+* Compat stubs removed (`arm_neon.h`, `immintrin.h`, `cpuid.h`, … under `llvm/tools/cbc-ld/crt/include`);
+  real resource headers are used. `-fcbc-simd=native|portable` (default portable on AArch64, native on x86-64;
+  portable also hides x86 SSE3+/AVX macros), `-fcbc-fallback=native|error` (`--cbc-fallback=`); under `error`
+  the classifier is off, the Sema warnings return, and the reject pass reports.
+* Sema `-Wcbc-unsupported` warnings fire only with `-fcbc-fallback=error`.
+* Module asm and ifunc: module asm moves to the native module; an ifunc and its resolver move to the
+  native module and the bytecode side sees a native function (`dlsym` returns the resolved address; error on
+  Android). Globals of `long double`/fp128 type may live in the image (the layout writes raw bytes).
+* `--cbc-host-builtins=` (driver finds the NDK compiler-rt on Android) so native fp128/atomic libcalls link.
+
+Corrections to the design above, found by running it:
+
+* **Vector parameters are fine between bytecode functions** (several torture tests pass vectors across
+  non-inlined calls). U8 therefore applies only to calls to *declarations* (host ABI); a native function with a
+  vector/fp80/fp128 signature still forces its callers native (doc 31 §4.1.1).
+* **`main` is never marked.** The pre-optimization predicate flags constant `long double` arithmetic that
+  optimization folds away; `main` stays bytecode and whatever survives is rejected after O2 by
+  `CBCRejectUnsupportedIR` (also what `--cbc-fallback=error` and explicit `cbc(bytecode)` get, so the wording
+  is `unsupported IR in 'f': inline assembly`, not the longer text of §8).
+
+Torture: `990413-2` (x87 asm) and 15 `long double` files (`20040709-1/2/3`, `memcpy-2`, `memset-1/2/3`, `strcmp-1`, `strcpy-1`, `strlen-1`, `strncmp-1`, `complex-6`, `conversion`, `copysign1/2`) now pass at
+`-O0..-O3` and were removed from `torture_excluded`; the rest stay excluded because `main` computes with
+`long double`, calls a function with a `long double`/`_Float16` signature, or has inline asm (needs
+outlining, §10 item 1), or because Clang lacks the `_FloatN` builtins.
+
+Not done: `-fcbc-fallback-target-attr`, `-Rcbc-native`, `err_cbc_always_inline_native`, the unit test over
+every IR function and the corpus/Headers tests of §9, per-statement outlining and the call-cost model (S5),
+`__builtin_setjmp`.

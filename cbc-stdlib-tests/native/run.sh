@@ -73,8 +73,9 @@ $CLANG -fcbc -O2 "$HERE/l1_native.c" -o l1o2
 check l1-native-functions-O2 0 ./l1o2
 $CLANG -fcbc -O1 -fcbc-mode-list="$HERE/l1_modelist.txt" "$HERE/l1_modelist.c" -o l1m
 check l1-mode-list 0 ./l1m
-$CLANG -fcbc -O1 "$HERE/l1_modelist.c" -o l1m_none -Wno-cbc-unsupported > err 2>&1
-if [[ $? -ne 0 ]]; then echo "PASS l1-asm-without-list-fails"; else echo "FAIL l1-asm-without-list-fails"; fail=1; fi
+# Without an annotation the asm function now falls back to native (Level 2).
+$CLANG -fcbc -O1 "$HERE/l1_modelist.c" -o l1m_auto > /dev/null 2>&1
+check l1-asm-without-list-falls-back 0 ./l1m_auto
 $CLANG -fcbc "$HERE/l1_main_native.c" -o l1x > err 2>&1
 if grep -q "cannot be 'cbc(native)'" err; then echo "PASS l1-native-main-error"; else echo "FAIL l1-native-main-error"; cat err; fail=1; fi
 $CLANG -fcbc -O1 "$HERE/l1_shared.c" -o l1s
@@ -87,4 +88,29 @@ $CLANG -fcbc "$HERE/l1_shared_init.c" -o l1i > err 2>&1
 if grep -q "takes the address of" err; then echo "PASS l1-shared-init-error"; else echo "FAIL l1-shared-init-error"; cat err; fail=1; fi
 $PREFIX/bin/clang++ -fcbc "$HERE/l1_eh.cpp" -o l1z > err 2>&1
 if grep -q "cannot contain C++ exception handling" err; then echo "PASS l1-eh-error"; else echo "FAIL l1-eh-error"; cat err; fail=1; fi
+# 8. Level 2: automatic fallback (agents/32)
+for t in auto_cpuid auto_fp; do
+  $CLANG -fcbc -O1 "$HERE/$t.c" -o $t
+  check "l2-$t" 0 ./$t
+  $CLANG -fcbc -O0 "$HERE/$t.c" -o ${t}0
+  check "l2-$t-O0" 0 ./${t}0
+done
+if [[ "$(uname -m)" == x86_64 ]]; then
+  $CLANG -fcbc -O1 "$HERE/auto_sse.c" -o auto_sse
+  check l2-auto_sse 0 ./auto_sse
+  $CLANG -fcbc -O0 "$HERE/auto_sse.c" -o auto_sse0
+  check l2-auto_sse-O0 0 ./auto_sse0
+fi
+$CLANG -fcbc "$HERE/auto_bytecode_asm.c" -o x > err 2>&1
+if grep -q "unsupported IR in .*inline assembly" err; then echo "PASS l2-bytecode-asm-error"; else echo "FAIL l2-bytecode-asm-error"; cat err; fail=1; fi
+$CLANG -fcbc -fcbc-fallback=error "$HERE/auto_cpuid.c" -o x > err 2>&1
+if grep -q "unsupported IR in .*inline assembly" err; then echo "PASS l2-fallback-error"; else echo "FAIL l2-fallback-error"; cat err; fail=1; fi
+$CLANG -fcbc "$HERE/auto_main_asm.c" -o x > err 2>&1
+if grep -q "unsupported IR in 'main': inline assembly" err; then echo "PASS l2-main-asm-error"; else echo "FAIL l2-main-asm-error"; cat err; fail=1; fi
+if [[ "$(uname -m)" == x86_64 ]]; then
+  $CLANG -fcbc -O1 "$HERE/auto_modasm.c" -o auto_modasm
+  check l2-module-asm 0 ./auto_modasm
+fi
+$CLANG -fcbc -O1 "$HERE/auto_ifunc.c" -o auto_ifunc
+check l2-ifunc 0 ./auto_ifunc
 exit $fail

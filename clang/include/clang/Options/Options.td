@@ -4230,6 +4230,16 @@ def fcbc_default_mode_EQ : Joined<["-"], "fcbc-default-mode=">, Group<f_Group>,
   Visibility<[ClangOption, CC1Option]>,
   HelpText<"With -fcbc: mode of functions without attribute or list entry (bytecode, native, auto)">,
   MarshallingInfoString<CodeGenOpts<"CBCDefaultMode">>;
+def fcbc_simd_EQ : Joined<["-"], "fcbc-simd=">, Group<f_Group>,
+  Visibility<[ClangOption]>, Values<"native,portable">,
+  HelpText<"With -fcbc: native keeps the host SIMD macros (SIMD functions fall back to native code), portable hides them">;
+def fcbc_simd_portable : Flag<["-"], "fcbc-simd-portable">,
+  Visibility<[CC1Option]>, MarshallingInfoFlag<LangOpts<"CBCSimdPortable">>;
+def fcbc_fallback_EQ : Joined<["-"], "fcbc-fallback=">, Group<f_Group>,
+  Visibility<[ClangOption]>, Values<"native,error">,
+  HelpText<"With -fcbc: native (default) compiles functions CBC cannot represent to host code, error rejects them">;
+def fcbc_fallback_error : Flag<["-"], "fcbc-fallback-error">,
+  Visibility<[CC1Option]>, MarshallingInfoFlag<LangOpts<"CBCFallbackError">>;
 def fno_cbc : Flag<["-"], "fno-cbc">, Group<f_Group>,
   Visibility<[ClangOption, CC1Option]>;
 

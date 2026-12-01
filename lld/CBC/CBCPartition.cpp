@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "CBCPartition.h"
+#include "CBCUnsupported.h"
 #include "lld/Common/ErrorHandler.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -52,29 +53,8 @@ void cbc::applyModeList(Module &M, const CBCModeList &List) {
 
 namespace {
 
-bool isForbiddenSigType(Type *Ty) {
-  if (Ty->isVectorTy() || Ty->isX86_FP80Ty() || Ty->isFP128Ty() ||
-      Ty->isHalfTy() || Ty->isBFloatTy())
-    return true;
-  if (auto *ST = dyn_cast<StructType>(Ty)) {
-    for (Type *E : ST->elements())
-      if (isForbiddenSigType(E))
-        return true;
-  }
-  if (auto *AT = dyn_cast<ArrayType>(Ty))
-    return isForbiddenSigType(AT->getElementType());
-  return false;
-}
-
 /// Can a call with this signature cross the bytecode/native boundary?
-bool sigLegal(FunctionType *FT) {
-  if (isForbiddenSigType(FT->getReturnType()))
-    return false;
-  for (Type *P : FT->params())
-    if (isForbiddenSigType(P))
-      return false;
-  return true;
-}
+bool sigLegal(FunctionType *FT) { return cbcSignatureLowerable(FT); }
 
 bool isNativeMode(const Function &F) {
   return F.getFnAttribute("cbc-mode").getValueAsString() == "native";
@@ -186,9 +166,12 @@ struct Partitioner {
       if (F.isDeclaration() || !isNativeMode(F))
         continue;
       if (isForbiddenName(F.getName())) {
+        Attribute Auto = F.getFnAttribute("cbc-auto");
         err("'" + F.getName() +
             "' is part of the CBC runtime or entry and cannot be native" +
-            (origin(F).empty() ? "" : " (" + origin(F) + ")"));
+            (Auto.isValid() ? " (it contains " + Auto.getValueAsString().str() +
+                                  "); move that code into a separate function"
+                            : origin(F).empty() ? "" : " (" + origin(F) + ")"));
         continue;
       }
       if (hasEH(F)) {
@@ -199,7 +182,19 @@ struct Partitioner {
         continue;
       }
       Native.insert(&F);
-      Reason[&F] = origin(F).empty() ? "attribute" : origin(F);
+      Attribute Auto = F.getFnAttribute("cbc-auto");
+      Reason[&F] = Auto.isValid() ? "automatic: " + Auto.getValueAsString().str()
+                   : origin(F).empty() ? "attribute"
+                                       : origin(F);
+    }
+    // ifunc resolvers run at load time and are host code (agents/32 §4).
+    for (GlobalIFunc &GI : C.ifuncs()) {
+      auto *R = dyn_cast_or_null<Function>(
+          GI.getResolver() ? GI.getResolver()->stripPointerCasts() : nullptr);
+      if (!R || R->isDeclaration())
+        continue;
+      Native.insert(R);
+      Reason[R] = "resolver of ifunc " + demangle(GI.getName());
     }
     return !Failed;
   }
@@ -500,8 +495,14 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
   Partitioner P(C, Opts);
   if (!P.seed())
     return false;
-  if (P.Native.empty())
+  if (P.Native.empty() && C.getModuleInlineAsm().empty())
     return true;
+  for (GlobalIFunc &GI : C.ifuncs())
+    if (Triple(C.getTargetTriple()).isAndroid()) {
+      error("CBC: ifunc '" + demangle(GI.getName()) +
+            "' is not supported on Android CBC");
+      return false;
+    }
   P.forceUpward();
   if (P.Failed)
     return false;
@@ -562,7 +563,19 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
 
   // Clone, then strip C.
   ValueToValueMapTy VMap;
+  // ifuncs and the names bytecode uses for them.
+  for (GlobalIFunc &GI : C.ifuncs()) {
+    if (GI.getLinkage() != GlobalValue::ExternalLinkage ||
+        GI.getVisibility() != GlobalValue::DefaultVisibility ||
+        GI.getName().starts_with("_Z")) {
+      GI.setName("__cbc_nat." + GI.getName());
+      GI.setLinkage(GlobalValue::ExternalLinkage);
+      GI.setVisibility(GlobalValue::DefaultVisibility);
+    }
+  }
   auto Keep = [&](const GlobalValue *GV) {
+    if (isa<GlobalIFunc>(GV))
+      return true;
     if (const auto *F = dyn_cast<Function>(GV))
       return P.inN(F);
     if (const auto *V = dyn_cast<GlobalVariable>(GV))
@@ -667,6 +680,18 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
     new GlobalVariable(C, ArrTy, false, GlobalValue::AppendingLinkage,
                        ConstantArray::get(ArrTy, Entries), "llvm.global_ctors");
   }
+
+  // The bytecode side sees an ifunc as an ordinary native function; glibc's
+  // dlsym returns the address the resolver picked. Module-level asm moves to N.
+  for (GlobalIFunc &GI : llvm::make_early_inc_range(C.ifuncs())) {
+    auto *Decl = Function::Create(cast<FunctionType>(GI.getValueType()),
+                                  GlobalValue::ExternalLinkage,
+                                  GI.getAddressSpace(), "", &C);
+    Decl->takeName(&GI);
+    GI.replaceAllUsesWith(Decl);
+    GI.eraseFromParent();
+  }
+  C.removeModuleInlineAsm();
 
   // Strip bodies of the native functions from C; native-owned data and cloned
   // constants without remaining users disappear.

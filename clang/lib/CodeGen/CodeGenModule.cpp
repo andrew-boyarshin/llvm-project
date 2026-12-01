@@ -1452,6 +1452,9 @@ void CodeGenModule::Release() {
   if (getTriple().isCBC() || getLangOpts().CBC) {
     getModule().addModuleFlag(llvm::Module::Error, llvm::CBCModuleFlagKey,
                               uint32_t(1));
+    if (getLangOpts().CBCFallbackError)
+      getModule().addModuleFlag(llvm::Module::Max, "cbc-fallback-error",
+                                uint32_t(1));
   }
 
   // We need to record the widths of enums and wchar_t, so that we can generate

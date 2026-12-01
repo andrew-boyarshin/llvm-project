@@ -602,11 +602,30 @@ void Linux::addClangTargetOptions(const llvm::opt::ArgList &DriverArgs,
     // Dynsym APIs are opt-in (visibility("default")) for both DSO and PIE wrap.
     if (!DriverArgs.hasArg(options::OPT_fvisibility_EQ))
       CC1Args.push_back("-fvisibility=hidden");
-    // The CBC backend has no vector registers: keep __ARM_NEON undefined so
-    // code and headers take their scalar paths (agents/28 W2.1).
-    if (getTriple().isAArch64()) {
-      CC1Args.push_back("-target-feature");
-      CC1Args.push_back("-neon");
+    // -fcbc-simd: portable hides the SIMD feature macros (and on AArch64
+    // disables NEON) so portable code takes its scalar paths; native keeps
+    // them and SIMD functions fall back to host code (agents/32 §2.2).
+    // Default: portable on AArch64, native on x86-64.
+    {
+      bool Portable = getTriple().isAArch64();
+      if (const llvm::opt::Arg *A =
+              DriverArgs.getLastArg(options::OPT_fcbc_simd_EQ)) {
+        A->claim();
+        Portable = StringRef(A->getValue()) == "portable";
+      }
+      if (Portable) {
+        CC1Args.push_back("-fcbc-simd-portable");
+        if (getTriple().isAArch64()) {
+          CC1Args.push_back("-target-feature");
+          CC1Args.push_back("-neon");
+        }
+      }
+    }
+    if (const llvm::opt::Arg *A =
+            DriverArgs.getLastArg(options::OPT_fcbc_fallback_EQ)) {
+      A->claim();
+      if (StringRef(A->getValue()) == "error")
+        CC1Args.push_back("-fcbc-fallback-error");
     }
   }
   llvm::Triple Triple(ComputeEffectiveClangTriple(DriverArgs));
@@ -819,7 +838,7 @@ void Linux::AddClangSystemIncludeArgs(const ArgList &DriverArgs,
   if (DriverArgs.hasArg(options::OPT_nostdinc))
     return;
 
-  // CBC empty-guard *intrin.h wrappers and floatn.h must win over system ones.
+  // CBC floatn.h and unwind.h must win over system ones.
   if (CBCMode && !DriverArgs.hasArg(options::OPT_nobuiltininc)) {
     SmallString<256> Inc(D.Dir);
     llvm::sys::path::append(Inc, "..", "include",

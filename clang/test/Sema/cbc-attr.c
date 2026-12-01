@@ -1,4 +1,5 @@
 // RUN: %clang_cc1 -triple x86_64-unknown-linux-gnu -fcbc -fsyntax-only -verify %s
+// RUN: %clang_cc1 -triple x86_64-unknown-linux-gnu -fcbc -fcbc-fallback-error -fsyntax-only -verify=expected,err %s
 
 [[clang::cbc(native)]] void a(void);
 __attribute__((cbc(bytecode))) void b(void);
@@ -13,4 +14,5 @@ __attribute__((cbc(bytecode))) void b(void);
 
 // Inline asm in a native function is not diagnosed.
 [[clang::cbc(native)]] void asm_native(void) { __asm__ volatile("nop"); }
-void asm_plain(void) { __asm__ volatile("nop"); } // expected-warning {{inline assembly is not available in CBC code}}
+// With native fallback (default) no warning; with -fcbc-fallback-error there is one.
+void asm_plain(void) { __asm__ volatile("nop"); } // err-warning {{inline assembly is not available in CBC code}}

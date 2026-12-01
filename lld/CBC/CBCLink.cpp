@@ -28,6 +28,7 @@
 #include "llvm/Object/Archive.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/CBCModeList.h"
+#include "llvm/Demangle/Demangle.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
@@ -38,6 +39,7 @@
 #include "CBCFileWriter.h"
 #include "CBCNative.h"
 #include "CBCPartition.h"
+#include "CBCUnsupported.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/VirtualFileSystem.h"
 #include <set>
@@ -70,6 +72,7 @@ bool checkCBCModuleFlag(Module &M, StringRef Ident) {
 bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
   out = CBCLinkResult();
   out.wrap = request.wrap;
+  out.hostBuiltins = request.hostBuiltins.str();
   for (StringRef D : request.aotDeps)
     out.aotDeps.push_back(D.str());
 
@@ -234,6 +237,15 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
   }
   if (HasNativeCxx)
     return false;
+
+  // Level 2 (agents/32): decide which functions CBC cannot represent and make
+  // them native. What stays bytecode and still contains such a construct after
+  // optimization (explicit 'bytecode', 'main', or --cbc-fallback=error) is
+  // rejected by CBCRejectUnsupportedIR with the construct named.
+  {
+    if (!request.fallbackError)
+      cbcClassifyModule(*Composite);
+  }
 
   // Level 1 (agents/31): split off the natively compiled functions before any
   // optimization, so nothing is inlined across the boundary.

@@ -92,6 +92,34 @@ void cbc::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     CmdArgs.push_back("-shared");
   CmdArgs.push_back("-o");
   CmdArgs.push_back(Output.getFilename());
+  // Host compiler runtime for natively compiled code (agents/30 §3.3): the
+  // NDK ships it next to the sysroot; on glibc the link finds libgcc itself.
+  if (getToolChain().getTriple().isAndroid()) {
+    std::string SR = getToolChain().getDriver().SysRoot;
+    if (SR.empty())
+      SR = cbc::findAndroidNdkSysRoot();
+    if (!SR.empty()) {
+      SmallString<256> Clang(SR);
+      llvm::sys::path::append(Clang, "..", "lib", "clang");
+      std::error_code EC;
+      std::string Found;
+      for (llvm::sys::fs::directory_iterator I(Clang, EC), E; !EC && I != E;
+           I.increment(EC)) {
+        SmallString<256> Lib(I->path());
+        llvm::sys::path::append(Lib, "lib", "linux",
+                                "libclang_rt.builtins-aarch64-android.a");
+        if (llvm::sys::fs::exists(Lib) && Lib.str().str() > Found)
+          Found = std::string(Lib);
+      }
+      if (!Found.empty())
+        CmdArgs.push_back(Args.MakeArgString("--cbc-host-builtins=" + Found));
+    }
+  }
+  if (const Arg *A = Args.getLastArg(options::OPT_fcbc_fallback_EQ)) {
+    A->claim();
+    CmdArgs.push_back(
+        Args.MakeArgString(Twine("--cbc-fallback=") + A->getValue()));
+  }
   for (const Arg *A : Args.filtered(options::OPT_fcbc_mode_list_EQ)) {
     A->claim();
     CmdArgs.push_back(

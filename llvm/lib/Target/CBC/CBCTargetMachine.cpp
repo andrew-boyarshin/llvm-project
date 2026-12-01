@@ -2,6 +2,8 @@
 #include "CBC.h"
 #include "CBCTargetObjectFile.h"
 #include "CBCTargetTransformInfo.h"
+#include "CBCUnsupported.h"
+#include "llvm/Passes/PassBuilder.h"
 #include "TargetInfo/CBCTargetInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/Passes.h"
@@ -70,6 +72,15 @@ MachineFunctionInfo *CBCTargetMachine::createMachineFunctionInfo(
     BumpPtrAllocator &Allocator, const Function &F,
     const TargetSubtargetInfo *STI) const {
   return MachineFunctionInfo::create<CBCMachineFunctionInfo>(Allocator, F, STI);
+}
+
+void CBCTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
+  // Level 2 (agents/32): decide before any inliner runs, in clang's prelink
+  // pipeline and in lld's.
+  PB.registerPipelineStartEPCallback(
+      [](ModulePassManager &MPM, OptimizationLevel) {
+        MPM.addPass(CBCNativeClassifyPass());
+      });
 }
 
 TargetTransformInfo

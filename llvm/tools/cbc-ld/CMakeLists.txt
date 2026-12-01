@@ -59,24 +59,8 @@ function(cbc_add_flavor HOST_TRIPLE COMPILE_TARGET TARGET_DIR WITH_MAIN WITH_X86
     install(FILES ${MAIN_A} DESTINATION lib/${TARGET_DIR}/native)
   endif()
   install(FILES ${CRT}/unwind.h DESTINATION include/${TARGET_DIR})
-  if(TARGET_DIR MATCHES "aarch64")
-    # CBC has no vector registers: an empty <arm_neon.h> lets portable code take its scalar path (the generated
-    # resource header errors out because NEON is disabled for this flavour).
-    install(FILES ${CRT}/include/arm_neon.h DESTINATION include/${TARGET_DIR})
-  endif()
   if(WITH_X86_HEADERS)
     install(FILES ${CRT}/include/bits/floatn.h DESTINATION include/${TARGET_DIR}/bits)
-    install(FILES
-              ${CRT}/include/immintrin.h
-              ${CRT}/include/x86intrin.h
-              ${CRT}/include/x86gprintrin.h
-              ${CRT}/include/mmintrin.h
-              ${CRT}/include/xmmintrin.h
-              ${CRT}/include/emmintrin.h
-              ${CRT}/include/pmmintrin.h
-              ${CRT}/include/cpuid.h
-              ${CRT}/include/arm_neon.h
-            DESTINATION include/${TARGET_DIR})
   endif()
 endfunction()
 

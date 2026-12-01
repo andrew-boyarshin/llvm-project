@@ -21,6 +21,7 @@ add_llvm_target(CBCCodeGen
   CBCLowerSjLj.cpp
   CBCRegisterInfo.cpp
   CBCRejectUnsupportedIR.cpp
+  CBCUnsupported.cpp
   CBCSubtarget.cpp
   CBCSynthesizeEntry.cpp
   CBCTargetMachine.cpp

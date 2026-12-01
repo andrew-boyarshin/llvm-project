@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "CBC.h"
+#include "CBCUnsupported.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalIFunc.h"
 #include "llvm/IR/InlineAsm.h"
@@ -81,59 +82,18 @@ bool isTargetSIMDIntrinsic(const Function *Callee) {
 void checkFunction(Function &F) {
   if (F.isDeclaration())
     return;
-
-  if (isForbiddenFPType(F.getFunctionType()))
-    fail(F.getName(), "function signature uses long double / fp80 / fp128");
-
-  for (BasicBlock &BB : F) {
-    for (Instruction &I : BB) {
-      if (auto *CB = dyn_cast<CallBase>(&I)) {
-        if (CB->isInlineAsm()) {
-          auto *IA = cast<InlineAsm>(CB->getCalledOperand());
-          // Empty asm is a compiler barrier / tied copy; CBCLowerGlobals
-          // expands it. Reject only real assembly text.
-          if (!IA->getAsmString().trim().empty())
-            fail(F.getName(), "inline assembly");
-        }
-        if (isTargetSIMDIntrinsic(CB->getCalledFunction()))
-          fail(F.getName(), "target SIMD intrinsic");
-      }
-      if (auto *VA = dyn_cast<VAArgInst>(&I)) {
-        if (isForbiddenFPType(VA->getType()))
-          fail(F.getName(), "va_arg of long double / fp80 / fp128");
-      }
-      if (typeOrOperandsForbidden(I))
-        fail(F.getName(), "x86_fp80 / fp128 operation");
-    }
-  }
+  // One predicate for fallback and rejection (agents/32 §1.1): what reaches
+  // this pass is a function that stayed bytecode and still contains
+  // something CBC cannot represent.
+  CBCUnsupportedReason Why;
+  if (cbcFunctionNeedsNative(F, &Why,
+                             F.hasFnAttribute(Attribute::AlwaysInline)))
+    fail(F.getName(), Why.str());
 }
 
-bool constantContainsForbiddenFP(const Constant *C) {
-  if (!C)
-    return false;
-  if (isForbiddenFPType(C->getType()))
-    return true;
-  if (auto *CA = dyn_cast<ConstantAggregate>(C)) {
-    for (const Use &U : CA->operands())
-      if (constantContainsForbiddenFP(cast<Constant>(U.get())))
-        return true;
-  }
-  if (auto *CE = dyn_cast<ConstantExpr>(C)) {
-    for (const Use &U : CE->operands())
-      if (constantContainsForbiddenFP(cast<Constant>(U.get())))
-        return true;
-  }
-  return false;
-}
-
-void checkGlobal(GlobalVariable &GV) {
-  if (GV.isDeclaration())
-    return;
-  if (isForbiddenFPType(GV.getValueType()))
-    fail(GV.getName(), "global of long double / fp80 / fp128 type");
-  if (GV.hasInitializer() && constantContainsForbiddenFP(GV.getInitializer()))
-    fail(GV.getName(), "global initializer uses long double / fp80 / fp128");
-}
+// Globals of long double / fp80 / fp128 type are plain bytes in the data
+// image (CBCLowerGlobals writes the constant); only code that computes with
+// them is unsupported, and that code is native (agents/32).
 
 class CBCRejectUnsupportedIRLegacy : public ModulePass {
 public:
@@ -154,9 +114,6 @@ bool CBCRejectUnsupportedIRLegacy::runOnModule(Module &M) {
 
   for (GlobalIFunc &GI : M.ifuncs())
     fail(GI.getName(), "ifunc");
-
-  for (GlobalVariable &GV : M.globals())
-    checkGlobal(GV);
 
   for (Function &F : M)
     checkFunction(F);

@@ -1596,6 +1596,8 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
   ctx.arg.cbcEmit = args.getLastArgValue(OPT_cbc_emit);
   ctx.arg.cbcPrintExports = args.hasArg(OPT_cbc_print_exports);
   ctx.arg.cbcPrintPartition = args.hasArg(OPT_cbc_print_partition);
+  ctx.arg.cbcFallback = args.getLastArgValue(OPT_cbc_fallback);
+  ctx.arg.cbcHostBuiltins = args.getLastArgValue(OPT_cbc_host_builtins);
   ctx.arg.cbcNativeClone = args.getLastArgValue(OPT_cbc_native_clone);
   for (auto *arg : args.filtered(OPT_cbc_mode_list))
     ctx.arg.cbcModeLists.push_back(arg->getValue());
@@ -3539,6 +3541,13 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
     req.nativeInputs = nativeInputs;
     req.modeLists = ctx.arg.cbcModeLists;
     req.printPartition = ctx.arg.cbcPrintPartition;
+    req.hostBuiltins = ctx.arg.cbcHostBuiltins;
+    if (!ctx.arg.cbcFallback.empty() && ctx.arg.cbcFallback != "native" &&
+        ctx.arg.cbcFallback != "error") {
+      Err(ctx) << "--cbc-fallback must be native or error";
+      return;
+    }
+    req.fallbackError = ctx.arg.cbcFallback == "error";
     if (!ctx.arg.cbcNativeClone.empty()) {
       if (ctx.arg.cbcNativeClone != "none" && ctx.arg.cbcNativeClone != "internal") {
         Err(ctx) << "--cbc-native-clone must be none or internal";

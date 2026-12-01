@@ -502,10 +502,12 @@ bool emitSharedWrap(StringRef outputPath, const CBCLinkResult &result,
   push("-lm");
   push("-ldl");
   appendAotDeps(Storage, result.aotDeps);
-  if (!result.nativeForward.empty()) {
+  if (!result.nativeForward.empty() || !result.generatedObjects.empty()) {
     if (!Host.isAndroid())
       push("-lc");
-    std::string Builtins = findHostBuiltins(Host);
+    std::string Builtins = !result.hostBuiltins.empty()
+                               ? result.hostBuiltins
+                               : findHostBuiltins(Host);
     if (!Builtins.empty())
       push(Builtins);
   }
