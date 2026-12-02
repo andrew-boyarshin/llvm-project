@@ -1,0 +1,28 @@
+diff --git a/build/build_plugins/config/aosp/BUILD.gn b/build/build_plugins/config/aosp/BUILD.gn
+index b884962cbe..f2ca4a0ad9 100644
+--- a/build/build_plugins/config/aosp/BUILD.gn
++++ b/build/build_plugins/config/aosp/BUILD.gn
+@@ -132,15 +132,21 @@ config("runtime_library") {
+     libs += [ "c++abi" ]
+   }
+ 
++  # NDK bundled clang major version: r27 -> 18, r28 -> 19, ... (was hardcoded 18).
++  _ndk_clang_version = 18
++  if (aosp_ndk_major_version >= 27) {
++    _ndk_clang_version = aosp_ndk_major_version - 9
++  }
++
+   # arm builds of libc++ starting in NDK r12 depend on unwind.
+   if (current_cpu == "arm" || current_cpu == "arm64" || current_cpu == "x86_64") {
+-    libs += [ rebase_path("$aosp_toolchain_root/lib/clang/18/lib/linux/$aosp_prebuilt_arch/libunwind.a") ]
++    libs += [ rebase_path("$aosp_toolchain_root/lib/clang/$_ndk_clang_version/lib/linux/$aosp_prebuilt_arch/libunwind.a") ]
+   }
+ 
+   # Manually link the libgcc.a that the cross compiler uses. This is
+   # absolute because the linker will look inside the sysroot if it's not.
+   libs += [
+-    rebase_path("$aosp_toolchain_root/lib/clang/18/lib/linux/libclang_rt.builtins-${aosp_prebuilt_arch}-android.a"),
++    rebase_path("$aosp_toolchain_root/lib/clang/$_ndk_clang_version/lib/linux/libclang_rt.builtins-${aosp_prebuilt_arch}-android.a"),
+     "c",
+   ]
+ 

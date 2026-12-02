@@ -1,0 +1,26 @@
+diff --git a/foundation/graphic/graphic_2d/rosen/modules/2d_graphics/include/recording/cmd_list.h b/foundation/graphic/graphic_2d/rosen/modules/2d_graphics/include/recording/cmd_list.h
+index c4e80ce771..4d96d254a8 100644
+--- a/foundation/graphic/graphic_2d/rosen/modules/2d_graphics/include/recording/cmd_list.h
++++ b/foundation/graphic/graphic_2d/rosen/modules/2d_graphics/include/recording/cmd_list.h
+@@ -92,7 +92,7 @@ public:
+         uint32_t offset = opAllocator_.AddrToOffset(op);
+         if (lastOpItemOffset_.has_value()) {
+ #ifdef CROSS_PLATFORM
+-            auto* lastOpItem = static_cast<OpItem*>(opAllocator_.OffsetToAddr(lastOpItemOffset_.__get()));
++            auto* lastOpItem = static_cast<OpItem*>(opAllocator_.OffsetToAddr(lastOpItemOffset_.value()));
+ #else
+             auto* lastOpItem = static_cast<OpItem*>(opAllocator_.OffsetToAddr(lastOpItemOffset_.value()));
+ #endif
+diff --git a/foundation/graphic/graphic_2d/rosen/modules/2d_graphics/include/recording/draw_cmd_list.h b/foundation/graphic/graphic_2d/rosen/modules/2d_graphics/include/recording/draw_cmd_list.h
+index 178bc85e5f..65971c056d 100644
+--- a/foundation/graphic/graphic_2d/rosen/modules/2d_graphics/include/recording/draw_cmd_list.h
++++ b/foundation/graphic/graphic_2d/rosen/modules/2d_graphics/include/recording/draw_cmd_list.h
+@@ -86,7 +86,7 @@ public:
+         uint32_t offset = opAllocator_.AddrToOffset(op);
+         if (lastOpItemOffset_.has_value()) {
+ #ifdef CROSS_PLATFORM
+-            auto* lastOpItem = static_cast<OpItem*>(opAllocator_.OffsetToAddr(lastOpItemOffset_.__get()));
++            auto* lastOpItem = static_cast<OpItem*>(opAllocator_.OffsetToAddr(lastOpItemOffset_.value()));
+ #else
+             auto* lastOpItem = static_cast<OpItem*>(opAllocator_.OffsetToAddr(lastOpItemOffset_.value()));
+ #endif

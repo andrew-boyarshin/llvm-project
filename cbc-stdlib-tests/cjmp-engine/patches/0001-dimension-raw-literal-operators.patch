@@ -1,0 +1,86 @@
+diff --git a/foundation/arkui/ace_engine/frameworks/base/geometry/dimension.h b/foundation/arkui/ace_engine/frameworks/base/geometry/dimension.h
+index ff5312d35f..6c41da3029 100644
+--- a/foundation/arkui/ace_engine/frameworks/base/geometry/dimension.h
++++ b/foundation/arkui/ace_engine/frameworks/base/geometry/dimension.h
+@@ -274,25 +274,72 @@ private:
+     DimensionUnit unit_ = DimensionUnit::PX;
+ };
+ 
+-// literal operators for dimension
+-inline constexpr Dimension operator""_vp(long double value)
++// Literal operators for dimension. They are raw literal operator templates and parse the decimal literal at compile
++// time instead of taking a `long double`: that keeps long double out of every dynamic initializer that uses
++// `10.0_vp` (CBC has no long double), and makes the literals usable in constant expressions on every compiler.
++namespace DimensionLiteral {
++constexpr double Pow10(int n)
+ {
+-    return Dimension(static_cast<double>(value), DimensionUnit::VP);
++    double r = 1.0;
++    for (int i = 0; i < n; ++i) {
++        r *= 10.0;
++    }
++    return r;
++}
++
++// Mantissa digits as one integer (exact below 2^53), then one correctly rounded division or multiplication.
++template<char... Cs>
++constexpr double Parse()
++{
++    constexpr char text[] = { Cs..., '\0' };
++    double mantissa = 0.0;
++    int fractionDigits = 0;
++    int exponent = 0;
++    bool afterPoint = false;
++    for (int i = 0; text[i] != '\0'; ++i) {
++        char c = text[i];
++        if (c >= '0' && c <= '9') {
++            mantissa = mantissa * 10.0 + (c - '0');
++            fractionDigits += afterPoint ? 1 : 0;
++        } else if (c == '.') {
++            afterPoint = true;
++        } else if (c == 'e' || c == 'E') {
++            bool negative = text[i + 1] == '-';
++            int j = (text[i + 1] == '-' || text[i + 1] == '+') ? i + 2 : i + 1;
++            for (; text[j] != '\0'; ++j) {
++                exponent = exponent * 10 + (text[j] - '0');
++            }
++            exponent = negative ? -exponent : exponent;
++            break;
++        }
++    }
++    int scale = exponent - fractionDigits;
++    return scale < 0 ? mantissa / Pow10(-scale) : mantissa * Pow10(scale);
++}
++} // namespace DimensionLiteral
++
++template<char... Cs>
++inline constexpr Dimension operator""_vp()
++{
++    return Dimension(DimensionLiteral::Parse<Cs...>(), DimensionUnit::VP);
+ }
+ 
+-inline constexpr Dimension operator""_px(long double value)
++template<char... Cs>
++inline constexpr Dimension operator""_px()
+ {
+-    return Dimension(static_cast<double>(value), DimensionUnit::PX);
++    return Dimension(DimensionLiteral::Parse<Cs...>(), DimensionUnit::PX);
+ }
+ 
+-inline constexpr Dimension operator""_fp(long double value)
++template<char... Cs>
++inline constexpr Dimension operator""_fp()
+ {
+-    return Dimension(static_cast<double>(value), DimensionUnit::FP);
++    return Dimension(DimensionLiteral::Parse<Cs...>(), DimensionUnit::FP);
+ }
+ 
+-inline constexpr Dimension operator""_pct(long double value)
++template<char... Cs>
++inline constexpr Dimension operator""_pct()
+ {
+-    return Dimension(static_cast<double>(value), DimensionUnit::PERCENT);
++    return Dimension(DimensionLiteral::Parse<Cs...>(), DimensionUnit::PERCENT);
+ }
+ 
+ } // namespace Keels::Ace

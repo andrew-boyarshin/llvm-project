@@ -234,6 +234,7 @@ suite did not show it, the table now says Expand for both, and for the f16 pairs
 
 Fix: `setTruncStoreAction(f64/f32 → f32/f16, Expand)` and `setLoadExtAction(EXTLOAD, ..., Expand)`; the legalizer then emits `cvt.ff` + `st.raw.mem.f32` (checked with `llc -march=cbc`).
 Test: `cbc-stdlib-tests/c/fptrunc-store.c` (pointer store, five stores to an array, struct of floats built from doubles, widening back).
+Verified on x86-64 with the fixed toolchain: `run.sh` 6 600 passed, 0 failed (6 532 torture runs, 1 633 unique programs, `fptrunc-store.c` included). aarch64 (`run-android.sh`) and `native/run.sh` were not re-run; the engine image itself runs on the phone.
 
 How it was found: nothing was drawn because **every layout size was 0**. `Dimension::NormalizeToPx` builds `CalcDimensionParam param = { value_, vpScale, ... }` (a struct of five `float`s from `double`s) and calls a `std::function` with it:
 the callee read `param.value == 0`, returned `true` with `result = 0`, so the 1316 px × 2560 px root constraint became 0 × 0, `needSyncRsNode` stayed false for every child (the frame size "did not change"), `BeginRecording(0, 0)` produced a
@@ -275,7 +276,7 @@ Ordered by importance for the engine port. "Workaround" is what the port does to
 
 ## 4. CJMP-Engine changes
 
-Working tree `/home/user/dev/CJMP-Engine` (branch `main`), uncommitted. Items E1–E3 are source changes in the engine tree; E4–E13 are
+Working tree `/home/user/dev/CJMP-Engine` (branch `main`, base 61f4b1389c, 47 commits behind `origin/main`), uncommitted there. The three source changes E1–E3 are the **only** edits to tracked engine files; they are stored as patches in `cbc-stdlib-tests/cjmp-engine/patches/` (with a README) so that they are versioned with the port, and nothing was pushed to the engine's own remote. Items E1–E3 are source changes in the engine tree; E4–E13 are
 build or packaging decisions of this port (in `compile.py`/`link.sh`, not in the engine repository). The E-numbers are this document's own; the engine change "E9" of doc 34 (`13-engine-changes.md`) is unrelated to E9 here.
 
 ### E1 — `dimension.h`: raw literal operators instead of `long double` ones
@@ -290,16 +291,22 @@ Why: `static const OffsetT<Dimension> X = OffsetT<Dimension>(17.0_vp, 15.0_vp);`
 Behaviour changes: integer literals (`10_vp`) are accepted now; digit separators and hex floats are not supported by the parser. The generated
 values are identical for all literals in the tree that were checked, **not for all of them** (the tree was not scanned exhaustively).
 Benefit for the native build as well: the literals are usable in constant expressions without relying on `long double` folding.
+Status 2026-12-03: **still needed.** Re-tested with the current toolchain on a 9-line program (`ld.cpp`: the original `long double` operator and `static const Off k = Off(17.0_vp, 15.0_vp);`):
+`-Rpass=cbc-native-fallback` reports `__cxx_global_var_init`, the user function and the operator itself as native ("long double / fp80 / fp128 operation", "unsupported floating-point type in a function signature"). It would stop being
+needed if the toolchain lowered `long double` (fp128 on aarch64) in bytecode (X-list). Not re-tested on the whole engine (that needs all 5 303 units recompiled). Risks: the parser's rounding is exact only for mantissas below 2^53 and
+exponents within ±22; integer literals now compile; `'` separators are untested. No engine unit test exercises the literals.
 
 ### E2 — `recording/cmd_list.h`, `recording/draw_cmd_list.h`: `std::optional::__get()` → `.value()`
 
 Two lines in `foundation/graphic/graphic_2d/rosen/modules/2d_graphics/include/recording/`. `__get()` is private to the NDK's libc++ and does not exist in the
 libc++ of this repository. This edit predates the second attempt (first attempt, 2026-12-01).
+Status: needed by every libc++ that lacks `__get()` (NDK r28, the CBC runtime); behaviour-neutral (`.value()` is the public equivalent; the surrounding `#ifdef CROSS_PLATFORM` branch and its `#else` branch now do the same). Upstreamable as is.
 
 ### E3 — `build/build_plugins/config/aosp/BUILD.gn`
 
 Native-build fix only (not needed by the CBC port): the NDK's clang resource directory version was hard-coded to 18 and is now derived from the NDK
 major version (r27 → 18, r28 → 19). Needed to build the native engine with NDK 28.
+Status: `aosp_ndk_major_version` is defined in `sdk.gni` (default 27; the build script passes the real value); for NDK < 27 the old constant 18 is kept. Upstreamable as is; unrelated to CBC.
 
 ### E4 — compile flags (`compile.py`)
 
@@ -383,12 +390,10 @@ Use: build the engine with `-DCBC_PROFILER=ON` (`cmake -DCBC_PROFILER=ON .` in `
 self and inclusive top lists. A thread "inside interpreted code" is one that is in a function of the image (also while that function is blocked in a native call). Do **not** set `cbc.debug.method.names=true`: it resolves the name of every
 function handle when it is created and the app does not get past start-up (names are built on demand now). Entry/exit hooks cost one call per interpreted function even when the profiler is off in a `CBC_PROFILER` build.
 
-**Call trace (added 2026-12-03, same build option).** `adb shell setprop debug.cbc.trace '<substring>[|<substring>...]'` (property values are limited to 91 characters) makes the first interpreted function whose
-mangled name contains one of the substrings write, to `/data/data/<package>/cache/cbc-trace.txt` (read it with `adb shell run-as <package> cat cache/cbc-trace.txt`), every interpreted function entered on that thread until it returns
-(indented by depth, libc++ left out; at most 12 activations and 400 000 lines). `debug.cbc.trace.calls=1` instead writes one line per call of a matching function and nothing else, in call order, tagged with the thread id. With
-`debug.cbc.trace.args=1` each such line has the first eight integer argument registers, the first six FP registers (as `float/double`), and for the first three integer arguments that are addresses a 16-float dump of what they point to;
-the exit line (`<- ret ...`) has `x0`, `x1`, the return `d0..d3` as float pairs (a returned `SizeF`) and the dump again if the memory changed (an out-parameter: `double& result`). That is enough to follow a value through the layout code without
-rebuilding the image; it is what located T16. Not reentrant-safe for exceptions (an exception through a traced call leaves its exit line out).
+**Call trace (dropped).** On 2026-12-03 a call trace was added on top of the profiler to find T16 and then removed again; it is not in the engine repository. What it did, in case it is wanted again: a system property named
+a substring of a mangled method name; every interpreted call matching it was written to the app's cache directory with the first integer and FP argument registers (read from the `Ectype`: integer registers at offset 0, `x0..x7` in
+`iregs[1..8]`; FP registers at offset 120), the 64 bytes behind the first pointer arguments (via `process_vm_readv`) and, at the exit hook, the return registers and the changed pointees (out-parameters, `double& result`). The hooks
+(`engine_log_int_start/_end`) already receive the `Ectype`, so it is about 150 lines on top of `profiler.cpp`. It found a wrong value in a few steps without rebuilding the image; a `gdb`/`lldb` breakpoint with `process_vm_readv` of the same registers would do the same job on a device with a debugger.
 
 
 ---
@@ -471,9 +476,9 @@ The stall below was not a stall: **every layout size was zero** (toolchain bug T
 
 1. With the new toolchain of docs 34/36/37 (`--gc-sections`, native table, version script forwarded) the image relinks from the same 5 305 objects (66.4 MB, link 5 min) and runs; the new `libcbcengine.so` (v4, `ld.native`) is required. Still the same grey screen.
 2. Full `logcat` (not `--pid` filtered: the early lines are missing there) compared with the native run showed the *same* sequence of messages up to the first frames; the earlier "18 vs 1 691 `CJApp` lines" was an artefact of the filtered log. What differed: `ProcessCommands size: 3` never happened.
-3. The call trace (E16) showed that the Cangjie side built the page correctly (`FfiOHOSAceFrameworkRowCreate...`, `ColumnCreate...`, `ButtonCreateWithLabel`, `ViewAbstractSetHeight`), that layout ran (`CreateLayoutTask`, `TextLayoutAlgorithm::MeasureContent`, Skia shaping), that
+3. The temporary call trace (E16, dropped) showed that the Cangjie side built the page correctly (`FfiOHOSAceFrameworkRowCreate...`, `ColumnCreate...`, `ButtonCreateWithLabel`, `ViewAbstractSetHeight`), that layout ran (`CreateLayoutTask`, `TextLayoutAlgorithm::MeasureContent`, Skia shaping), that
    `FrameNode::SyncGeometryNode` got `needSyncRsNode == false` for every child, that `RSCanvasNode::BeginRecording(0, 0)` was called, and that `DrawCmdList::Playback` has no children (`if (width_ <= 0 || height_ <= 0) return;`).
-4. Argument/return dumps: `LayoutProperty::CreateChildConstraint` returned a zero `maxSize` for a root with `maxSize` 1316 × 2560; `CalcLength::NormalizeToPx` returned `true` with `result == 0`; `CalcDimensionPx(const CalcDimensionParam&, double&)` was called with a parameter struct of all zeros
+4. Its argument/return dumps: `LayoutProperty::CreateChildConstraint` returned a zero `maxSize` for a root with `maxSize` 1316 × 2560; `CalcLength::NormalizeToPx` returned `true` with `result == 0`; `CalcDimensionPx(const CalcDimensionParam&, double&)` was called with a parameter struct of all zeros
    although the caller had just built it from `value_ = 1316.0` and `vpScale = 3.5`. The caller is `CalcDimensionParam param = { value_, vpScale, fpScale, lpxScale, parentLength };` (floats from doubles).
 5. A 20-line reproduction on the phone and `llc -march=cbc` on three lines of IR gave the answer (T16).
 
