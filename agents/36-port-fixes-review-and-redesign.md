@@ -29,7 +29,7 @@ shipped test. "Test gap" means the shipped test does not reach the changed code,
 | T8 `STV_PROTECTED` accepted | Sound as a stop-gap | Appendix A.6: protected data+function in a native object are reachable from CBC; the hidden variant still gives the diagnostic (now naming `.protected`). | No test. The `.hidden`→`.protected` rewrite of E7 is a port-side hack; real fix is doc 34 |
 | T9 vtable clones stub their slots | Sound | Code read: `stubTargets` and `addressTakenFromN` now cover `CloneConst`; the closure that pulls referenced variables into N already existed. Native suite passes (all PASS). | Only direct `Function` operands are seen; aliases rely on T10 |
 | **T10 ctor/dtor aliases** | **Incomplete; fixed by D2 on 2026-12-02** | A `[[clang::cbc(native)]]` constructor crashes `ld.lld` (assertion in SROA, `__cbc_nat._ZN1SC2Ev`). Root cause below. | **D2** |
-| **T11 version script** | **Incomplete, silently wrong** | Differential test against a native lld link: 4 of 5 scripts export a different set. | **D1** |
+| **T11 version script** | **Incomplete, silently wrong; fixed by D1 on 2026-12-02** | Differential test against a native lld link: 4 of 5 scripts export a different set. | **D1** |
 | T12 stubs exported by name only if default visibility | Sound | Appendix A.7: a hidden address-taken comparator is absent from `.dynsym` and works through `qsort`. Consistent with doc 25 §6 (address-taken ⇒ stub, default-visibility ⇒ name). | Test gap; it is a behaviour change for every image |
 | T13 real hash buckets | Sound | Writer hash (`h = 31*h + byte`, 32 bit, `% (bucketTableSize-1)`) and layout (`u32 buckets+1, u32 N, starts, entries`) match `cbc-engine/src/engine/decode/decoder.cpp` `Hash<string_view>`, `FindBucketRange`, `Reader::ReadIndex`. | No test reads the layout back; other tables single-bucket (X16, tiny today) |
 | T14 | not a change of this port | | |
@@ -119,6 +119,16 @@ One table in `Driver.cpp` (`cbcIgnoredOptions`) so that implementing one later r
 deferred `ld.lld` (`CBCWrap.cpp:475`). That link already has `--export-dynamic-symbol` for native symbols that CBC code `dlsym`s; those would have to be
 added to the first `global:` node of a generated copy of the script. Do not do this before Steps 1–3: the CBC link needs the answer earlier
 (hiding decides stub visibility, and will decide GC roots, D3).
+
+### 2.3a Status: implemented (2026-12-02)
+
+Steps 1–3 are done; step 4 (pass the script to the deferred link) is not.
+
+* **Step 1:** `lld/ELF/VersionScriptMatcher.{h,cpp}` holds `buildVersionWildcards`, `findFirstMatch`, `demangleForVersion` and `VersionScriptMatcher::classify` (exact names, `extern "C++"` exact names, then the ordered wildcards). `SymbolTable::scanVersionScript` uses the same wildcard builder and matcher.
+* **Step 2:** `CBCLinkRequest::restrictExports`/`exportPatterns` are replaced by `isLocalByVersionScript`; `Driver.cpp` builds the matcher and `CBCLink.cpp` hides a default-visibility definition when `classify(name) == VER_NDX_LOCAL`. No demangling unless an `extern "C++"` exact pattern exists.
+* **Step 3:** `-soname`, `--dynamic-list`, `-Bsymbolic*` and `--exclude-libs` give a warning with `--cbc` ("is ignored"). The table `cbcIgnoredOptions` of the design is a short list of `if`s in `Driver.cpp`. `--export-dynamic-symbol` and `--no-dependent-libraries` are not covered.
+* **Tests:** `native/vs_diff.sh` links `vs_diff.cpp` natively and as CBC under ten scripts (the four rows of §2.1, a named-node `local: *` in the last node, `extern "C++"` exact, wildcard and `local:`, an empty script) and compares the exported symbols; all ten agree. `native/run.sh` runs it and tests the warnings. The `extern "C++"` rows needed the syntax `extern "C++" { "ns::f(int)"; }`.
+* **Not done:** lit test for the predicate path (X18), and the demangled-name-without-parameters fallback is gone with the old matcher, so an `extern "C++"` pattern without parameters now names one signature, as in lld.
 
 ### 2.4 Tests
 

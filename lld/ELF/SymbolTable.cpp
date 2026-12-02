@@ -17,6 +17,7 @@
 #include "Config.h"
 #include "InputFiles.h"
 #include "Symbols.h"
+#include "VersionScriptMatcher.h"
 #include "lld/Common/Memory.h"
 #include "lld/Common/Strings.h"
 #include "llvm/ADT/STLExtras.h"
@@ -120,14 +121,6 @@ static bool canBeVersioned(const Symbol &sym) {
   return sym.isDefined() || sym.isCommon() || sym.isLazy();
 }
 
-static std::string demangleForVersion(StringRef name) {
-  auto [base, ver] = name.split('@');
-  std::string s = demangle(base);
-  if (!ver.empty() && !ver.starts_with('@'))
-    s += ("@" + ver).str();
-  return s;
-}
-
 // Map from demangled name to symbols, for exact lookups in extern "C++" blocks.
 StringMap<SmallVector<Symbol *, 0>> &SymbolTable::getDemangledSyms() {
   if (!demangledSyms) {
@@ -184,16 +177,6 @@ bool SymbolTable::assignExactVersion(SymbolVersion ver, uint16_t versionId) {
   return !syms.empty();
 }
 
-namespace {
-struct WildcardPattern {
-  SingleStringMatcher matcher;
-  bool isExternCpp;
-  uint16_t versionId;
-  WildcardPattern(const SymbolVersion &ver, uint16_t versionId)
-      : matcher(ver.name), isExternCpp(ver.isExternCpp), versionId(versionId) {}
-};
-} // namespace
-
 // This function processes version scripts by updating the versionId
 // member of symbols.
 // If there's only one anonymous version definition in a version
@@ -225,57 +208,9 @@ void SymbolTable::scanVersionScript() {
         assignExact(pat, VER_NDX_LOCAL, "local");
   }
 
-  // Next, collect wildcards in precedence order, where "*" patterns have the
-  // lowest precedence in GNU ld. Because the last match takes precedence over
-  // previous matches, we iterate over the definitions in the reverse order.
-  SmallVector<WildcardPattern, 0> pats, asterisks;
-  bool globalAsteriskFound = false;
-  bool localAsteriskFound = false;
-  bool asteriskReported = false;
-  for (VersionDefinition &v : llvm::reverse(ctx.arg.versionDefinitions)) {
-    for (bool isLocal : {false, true}) {
-      uint16_t id = isLocal ? VER_NDX_LOCAL : v.id;
-      for (SymbolVersion &pat :
-           isLocal ? v.localPatterns : v.nonLocalPatterns) {
-        if (!pat.hasWildcard)
-          continue;
-        if (pat.name != "*") {
-          pats.emplace_back(pat, id);
-          continue;
-        }
-        if (!asteriskReported) {
-          if ((isLocal && globalAsteriskFound) ||
-              (!isLocal && localAsteriskFound)) {
-            Warn(ctx)
-                << "wildcard pattern '*' is used for both 'local' and 'global' "
-                   "scopes in version script";
-            asteriskReported = true;
-          } else if (!isLocal && globalAsteriskFound) {
-            Warn(ctx) << "wildcard pattern '*' is used for multiple version "
-                         "definitions in version script";
-            asteriskReported = true;
-          } else {
-            localAsteriskFound = isLocal;
-            globalAsteriskFound = !isLocal;
-          }
-        }
-        asterisks.emplace_back(pat, id);
-      }
-    }
-  }
-  pats.append(asterisks);
-
-  auto findFirstMatch = [&](ArrayRef<WildcardPattern> pats,
-                            StringRef name) -> const WildcardPattern * {
-    std::optional<std::string> demangled;
-    for (auto &pat : pats) {
-      if (pat.isExternCpp && !demangled)
-        demangled = demangleForVersion(name);
-      if (pat.matcher.match(pat.isExternCpp ? StringRef(*demangled) : name))
-        return &pat;
-    }
-    return nullptr;
-  };
+  // Next, the wildcards in precedence order (shared with the CBC link).
+  SmallVector<WildcardPattern, 0> pats =
+      buildVersionWildcards(ctx, ctx.arg.versionDefinitions);
 
   // Exact matching takes precedence over wildcard matching, so a wildcard
   // assigns a version only if none has been assigned.

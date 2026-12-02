@@ -15,6 +15,7 @@
 #ifndef LLD_CBC_CBCLINK_H
 #define LLD_CBC_CBCLINK_H
 
+#include <functional>
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -44,12 +45,10 @@ struct CBCLinkRequest {
   llvm::ArrayRef<CBCNativeInput> nativeInputs;
   /// --cbc-mode-list files (agents/31 §2.2).
   llvm::ArrayRef<llvm::StringRef> modeLists;
-  /// --version-script: when set, a definition with default visibility that matches none of
-  /// \p exportPatterns becomes hidden (what `local: *;` does in a native link).
-  bool restrictExports = false;
-  /// Global patterns of the version script: glob, or (isDemangled) a glob over the demangled name.
-  struct ExportPattern { std::string pattern; bool demangled; bool wildcard; };
-  llvm::ArrayRef<ExportPattern> exportPatterns;
+  /// --version-script: true when the script makes the symbol local (what lld's version-script matching says for
+  /// that name). Empty when there is no script. Such a definition with default visibility becomes hidden, so the
+  /// wrap neither exports it nor lets a system library bind to it.
+  std::function<bool(llvm::StringRef)> isLocalByVersionScript;
   bool printPartition = false;
   /// --cbc-save-native: prefix for <prefix>.ll / <prefix>.o of the native part (debugging).
   llvm::StringRef saveNative;

@@ -33,6 +33,7 @@
 #include "OutputSections.h"
 #include "ScriptParser.h"
 #include "SymbolTable.h"
+#include "VersionScriptMatcher.h"
 #include "Symbols.h"
 #include "SyntheticSections.h"
 #include "Target.h"
@@ -3528,6 +3529,19 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
     SmallVector<StringRef, 0> aotDeps;
     Triple triple;
     makeCBCRequest(ctx, wholeMods, lazyArchives, aotDeps, triple);
+    // The CBC link builds the output itself (the deferred native link sees only a few options), so these are
+    // accepted and have no effect. Say so instead of silently producing a different product (agents/36 D1).
+    auto ignored = [&](const char *opt) {
+      Warn(ctx) << "--cbc: " << opt << " is ignored";
+    };
+    if (!ctx.arg.soName.empty())
+      ignored("-soname");
+    if (!ctx.arg.dynamicList.empty())
+      ignored("--dynamic-list");
+    if (ctx.arg.bsymbolic != BsymbolicKind::None)
+      ignored("-Bsymbolic");
+    if (args.hasArg(OPT_exclude_libs))
+      ignored("--exclude-libs");
     cbc::CBCLinkRequest req;
     req.wholeModules = wholeMods;
     req.lazyArchives = lazyArchives;
@@ -3543,16 +3557,15 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
            it.path.str(), it.mb});
     req.nativeInputs = nativeInputs;
     req.modeLists = ctx.arg.cbcModeLists;
-    // A version script with `local: *;` limits the exports; the CBC image honours it by hiding the other definitions.
-    SmallVector<cbc::CBCLinkRequest::ExportPattern, 0> exportPatterns;
-    for (const VersionDefinition &vd : ctx.arg.versionDefinitions) {
-      for (const SymbolVersion &sv : vd.localPatterns)
-        if (sv.name == "*" && vd.id == VER_NDX_LOCAL)
-          req.restrictExports = true;
-      for (const SymbolVersion &sv : vd.nonLocalPatterns)
-        exportPatterns.push_back({sv.name.str(), sv.isExternCpp, sv.hasWildcard});
-    }
-    req.exportPatterns = exportPatterns;
+    // The CBC image honours the version script by hiding the definitions it makes local; the matching is lld's own.
+    std::optional<VersionScriptMatcher> versionMatcher;
+    for (const VersionDefinition &vd : ctx.arg.versionDefinitions)
+      if (!vd.localPatterns.empty() || !vd.nonLocalPatterns.empty())
+        versionMatcher.emplace(ctx, ctx.arg.versionDefinitions);
+    if (versionMatcher)
+      req.isLocalByVersionScript = [&](StringRef name) {
+        return versionMatcher->classify(name) == VER_NDX_LOCAL;
+      };
     req.printPartition = ctx.arg.cbcPrintPartition;
     req.saveNative = ctx.arg.cbcSaveNative;
     req.warnNativeHot = !ctx.arg.cbcNoWarnNativeHot;

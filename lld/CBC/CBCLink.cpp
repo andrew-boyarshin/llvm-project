@@ -226,37 +226,18 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
     }
   }
 
-  // --version-script `local: *;`: only the listed definitions stay exported (everything else is hidden, so the wrap
-  // neither exports it nor lets a system library bind to it).
-  if (request.restrictExports) {
-    SmallVector<std::pair<GlobPattern, bool>, 16> Globs;
-    StringSet<> Exact, ExactDemangled;
-    for (const auto &EP : request.exportPatterns) {
-      if (EP.wildcard) {
-        if (Expected<GlobPattern> G = GlobPattern::create(EP.pattern))
-          Globs.push_back({std::move(*G), EP.demangled});
-        else
-          consumeError(G.takeError());
-      } else
-        (EP.demangled ? ExactDemangled : Exact).insert(EP.pattern);
-    }
-    auto Kept = [&](const GlobalValue &GV) {
+  // --version-script: a definition the script makes local is hidden, so the wrap neither exports it nor lets a
+  // system library bind to it. The answer is lld's own (agents/36 D1).
+  if (request.isLocalByVersionScript)
+    for (GlobalValue &GV : Composite->global_values()) {
+      if (GV.isDeclaration() || GV.getVisibility() != GlobalValue::DefaultVisibility || GV.hasLocalLinkage())
+        continue;
       StringRef N = GV.getName();
-      if (N.starts_with("__cbc") || N.starts_with("llvm.") || Exact.contains(N))
-        return true;
-      std::string D = demangle(N.str());
-      if (ExactDemangled.contains(D) || ExactDemangled.contains(D.substr(0, D.find('('))))
-        return true;
-      for (auto &[G, Dem] : Globs)
-        if (G.match(Dem ? StringRef(D) : N))
-          return true;
-      return false;
-    };
-    for (GlobalValue &GV : Composite->global_values())
-      if (!GV.isDeclaration() && GV.getVisibility() == GlobalValue::DefaultVisibility &&
-          !GV.hasLocalLinkage() && !Kept(GV))
+      if (N.starts_with("__cbc") || N.starts_with("llvm."))
+        continue;
+      if (request.isLocalByVersionScript(N))
         GV.setVisibility(GlobalValue::HiddenVisibility);
-  }
+    }
 
   // Report every native C++ symbol, not just the first: a port has to see the whole list.
   bool HasNativeCxx = false;
