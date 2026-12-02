@@ -152,7 +152,9 @@ default visibility, and every such function adds a dynamic symbol. Consequences 
 * the natively compiled functions of Level 1/2 are exported as `__cbc_nat.<name>` and `__cbc_shared.<name>` (31 §5), growing `.dynsym`
   with names that no one outside the product needs.
 
-*Approach.* The wrap emits a second table `{name, address}` for the native symbols the link knows
+*Design:* [34-native-symbol-table.md](34-native-symbol-table.md) (array of addresses indexed by number, new `ld.native`, product-defined symbols only; supersedes the `{name, address}` proposal below).
+
+*Original approach (superseded).* The wrap emits a second table `{name, address}` for the native symbols the link knows
 (`CBCLinkResult::nativeSymbols`, the `__cbc_nat.*` functions, the shared-variable slots), the mirror image of the exports table; the
 engine consults it before `dlsym`. Needs a new numbered change in `agents/13-engine-changes.md` (E9). The entries can be hidden
 symbols (the table holds their addresses), so hidden natives work and `.dynsym` shrinks.

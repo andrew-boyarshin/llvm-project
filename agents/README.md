@@ -80,6 +80,8 @@ scope**, and CBC function pointers are deliberately not executable (`13-engine-c
 | 31  | `[31-native-functions.md](31-native-functions.md)` | **Level 1.** `[[clang::cbc(native\|bytecode\|auto)]]`, the mode list file (`-fcbc-mode-list`), module partition at link time, calls/addresses/data/ctors across the boundary, host code generation of the native part. **Implemented** (see the doc's status section). |
 | 32  | `[32-auto-native-fallback.md](32-auto-native-fallback.md)` | **Level 2.** Catalogue of unsupported constructs, one shared predicate, classifier pass at `-c` and at link, removing the intrinsic stubs, policy knobs, tests, delivery order. **Implemented** (see the doc's status section). |
 | 33  | `[33-native-escape-hatches-overview.md](33-native-escape-hatches-overview.md)` | One-page decisions and verified/unverified facts for docs 30–32. |
+| 34  | `[34-native-symbol-table.md](34-native-symbol-table.md)` | **Design.** Product-defined native symbols (native inputs, assembly, generated natives; hidden allowed) are reached by index into an address table in the host ELF: `ld.native`, longer CBC header, descriptor with the ABI in its magic, engine change E9. Replaces R2/R4 of doc 33. |
+| 35  | `[35-cjmp-engine-port.md](35-cjmp-engine-port.md)` | The CJMP-Engine (keels) built as one CBC image: every toolchain fix it needed (T1–T15), the toolchain issues that remain (X1–X18), every change to the engine and the SDK (E1–E13, S1–S4), numbers, what is and is not verified. Drivers in `cbc-stdlib-tests/cjmp-engine/`. |
 
 
 

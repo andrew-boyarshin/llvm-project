@@ -300,33 +300,51 @@ Closed since §8 (device: Android 12 arm64, BTI-capable; host: x86-64):
 
 Still open: D5 `long double` (rejected on AArch64); A8 API floor (engine API 26, CBC 23: on API 23–25 the engine does not load, a decision); engine built with BTI would need `bti` in its hand-written asm (the engine is currently not BTI-marked, so its pages are not guarded: fine); P4 (CI, benchmarks); unit tests of the engine (no gtest here); building the CJMP engine with CBC — see below.
 
-### 9.1 CJMP-Engine (keels, Android arm64) with the CBC toolchain — experiment 2026-12-01
+### 9.1 CJMP-Engine (keels, Android arm64) as one CBC image — 2026-12-02 (second attempt, with docs 30–33)
 
-Method: every Android translation unit of the engine's GN build (5289 of the 6802 compile commands; the rest are host
-tools) was compiled with `clang(++) -fcbc --target=aarch64-linux-android23` against the NDK 28.2 sysroot and our libc++
-(the NDK `c++/v1` flags, `-flto`, `-mllvm`, profile and dependency flags dropped), then the objects of
-`libkeels_android.so` (4955 of 5004 inputs, after resolving the 19 static libraries) were linked with
-`clang++ -fcbc -shared`.
+First attempt (2026-12-01, before the native escape hatches): 5240 of 5289 translation units compiled, 49 could not (NEON, perlasm
+`.S`, the ICU data blob, 6 sources with unported code), the link stopped at 20 undefined C++ symbols, `-DSKNX_NO_SIMD` and a
+NEON-free preprocessor were needed.
 
-Results:
-- 5240 of 5289 compile (99%). What it took: threads in the CBC libc++ (done above); no AArch64 vector features in CBC
-  mode (the driver-independent change in `InitPreprocessor.cpp`: `__ARM_NEON*`, dotprod, crypto, ... are undefined for
-  `-fcbc` on AArch64; lit test `Preprocessor/cbc-aarch64-no-neon.c`); engine-side source changes: `-DSKNX_NO_SIMD`,
-  drop `-DSKVM_JIT_WHEN_POSSIBLE` (Skia's SkVM JIT emits native code), SkVx.h guards `__aarch64__` without
-  `__ARM_NEON` (2 lines), `std::optional::__get()` (libc++-private, 2 sites in `recording/cmd_list.h`,
-  `draw_cmd_list.h`, now `.value()`; applied in the working tree of CJMP-Engine, uncommitted), missing transitive
-  includes (`<algorithm>`, `<vector>`, `<mutex>`, `<atomic>`, ...: the engine relies on NDK libc++ behaviour).
-- 49 objects are not producible by the same recipe: 30 NEON/asm C sources (libjpeg-turbo, libwebp, zlib SIMD), 13
-  OpenSSL perlasm `.S`, `icudt72l_dat.o` (assembler data blob) — the GN targets must select the portable variants
-  (no NEON/asm) and ICU data as a C array under a CBC toolchain flag —, and 6 real sources (`memory_monitor`,
-  `skcms`, `font_parser`, `exif_info`, `task_executor_impl`, `ioapi`/`quant_enc`) with unported code.
-- The CBC link resolves all but 20 native C++ symbols (`lld` now lists every one: "native C++ symbol ... is not
-  supported on CBC"): they come from the 6 sources above plus `ImageAnalyzerMgr`, `FocusNode`, `ImageObject`,
-  `PasteButtonModelNG`, `Region::OrSelf`, whose definitions live in objects that this experiment did not
-  reproduce faithfully (different per-target defines). Link time up to that point: 90 s.
+Second attempt, same inputs (the 5303 Android compile commands of the GN build, `-fcbc --target=aarch64-linux-android26`, the NDK 28.2
+sysroot, our libc++, no SIMD workarounds): **everything compiles, assembles and links into one CBC image**, `libkeels_cbc.so`, 89.6 MB, which
+loads on the PLR-L29 phone: `dlopen` returns in 560 ms, the 615 static initializers have run in the interpreter and `JNI_OnLoad`
+is exported. Link time about 2 minutes.
 
-Not attempted (needs a decision): the actual `libkeels_android.so` as a CBC image. Open questions: (1) the engine
-would run interpreted (Skia rasterisation, layout, ICU, ...), so frame time and start-up are the real question, not
-buildability; (2) GN needs a CBC toolchain definition (wrapper `clang_base_path` with `-fcbc`, shared link through
-`ld.lld --cbc`, libc++ from the CBC install, portable-variants flags, JNI exports as default-visibility); (3) native
-prebuilts (`libvpx_assembly_arm.a`, `libc++_static`) cannot be linked into a CBC image.
+What the native escape hatches did for the port:
+- NEON sources (libjpeg-turbo, libwebp, zlib SIMD, Skia) compile unchanged; 485 distinct functions fall back to native code
+  (`-Rpass=cbc-native-fallback`): 255 `long double`/fp128 operations (mostly libc++ headers), the `llvm.aarch64.neon.*` intrinsics, 13 inline
+  asm, 8 half/bfloat.
+- The 14 `.S` files (OpenSSL perlasm, the ICU data blob) are native inputs of the link.
+- API 26 is the engine's real floor (`mallopt`, `pthread_getname_np`, `getifaddrs`, ...); the first run at API 23 failed on 9 files, which
+  is the A8 decision of this plan seen from the other side.
+
+What had to change in the engine (CJMP-Engine working tree, uncommitted): `dimension.h` literal operators become raw templates (no `long
+double` in dynamic initializers: a native initializer with exception handling is rejected, R1); `-DSKVM_JIT_WHEN_POSSIBLE` stays off; the
+OpenSSL `.S` files get `.protected` instead of `.hidden` and the three data symbols they read (`OPENSSL_armcap_P`, ...) live in a plain native
+object (`armcap.c` declares them `extern`); 17 C++ symbols that the native link drops with `--gc-sections` are stubbed; an empty `libpthread.a`
+satisfies the `.deplibs` entry of the native part (Android has no libpthread); the link uses `libkeels_android.map` as `--version-script`.
+
+What had to change in the toolchain (found by this port, each has a regression test in `cbc-stdlib-tests`):
+
+| Bug / gap | Where | Test |
+|---|---|---|
+| `__attribute__((used))` variables: "CBC global is used outside a function" | `CBCLowerGlobals` (`llvm.used` lists) | `c/used-global.c` |
+| template static data member: ctor list entry with associated data | `CBCLowerGlobals` | `cxx/ctor-assoc-data.cpp` |
+| `setjmp` after a call: landing pad uses a value that no longer dominates; values defined before the setjmp | `CBCLowerSjLj` (buffer slot, demotion to stack) | `c/setjmp-after-call.c` |
+| string/native address as PHI operand: helper call placed before the PHI | `CBCLowerGlobals` | `c/setjmp-after-call.c` |
+| `sin`, `pow`, `exp`, `log`, ... nodes without a libcall rule ("cannot select fsin") | `CBCISelLowering` | `c/fp-libcalls.c` |
+| incoming stack-argument pointer read from a physical register after the entry block was split | `CBCISelLowering` (`LowerFormalArguments`) | `c/call-stack-select.c` |
+| native symbol with `STV_PROTECTED` visibility rejected as "hidden" | `lld/CBC/CBCNative.cpp` | the OpenSSL data case |
+| vtables cloned into native code name bytecode functions without stubs | `CBCPartition` (`stubTargets`) | `native/l1_vtable.cpp` |
+| constructor/destructor aliases (C1 -> C2) referenced from native code: undefined symbol at `dlopen` | `CBCPartition` | `native/l1_alias.cpp` |
+| `--version-script` ignored: 96 000 exports, system libraries (`libhidlbase`) bound to our libc++ stubs and crashed | `CBCLink` (`local: *` hides the rest), `CBCWrap` (address-taken stubs are no longer exported by name) | `native/vs_lib.c` |
+| the image writer put all methods in one hash bucket: every lookup scanned the whole method table, `dlopen` did not return in hours | `CBCFileWriter` (real buckets, the engine's name hash) | every image with 16 or more methods |
+| debugging aid: `--cbc-save-native=<prefix>` writes the native part as `.ll` and `.o` | lld | |
+
+Numbers: image 89.6 MB against 24.8 MB for the stripped native `libkeels_android.so` (no `--gc-sections` in the CBC link: every function of
+every input is in the image; `.rodata` carries about 75 MB of bytecode and data); 2 681 exported symbols with the engine's version script.
+
+Not done: running the engine (a CJMP app that loads this image and draws), frame time and start-up under the interpreter, native
+prebuilts that this link did not include (`libvpx_assembly_arm.a`, ...), `--gc-sections` for the CBC link (smaller image, fewer functions to translate), the
+`libcurl`/`libssl`/... shared libraries (still separate native libraries; the image reaches them by `dlsym`, they must be `DT_NEEDED`).
