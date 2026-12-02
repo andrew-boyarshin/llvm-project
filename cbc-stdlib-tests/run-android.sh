@@ -49,7 +49,9 @@ cbcc clang -c "$NAT/asm_add.S" -o "$work/asm_add.o" \
  && "$TC/bin/aarch64-linux-android23-clang" -fPIC -O1 -c "$NAT/vendor.c" -o "$work/vendor.o" \
  && cbcc clang -fvisibility=default -shared -fPIC -Dmain=cbc_test_main "$NAT/main.c" "$work/asm_add.o" -o "$work/out/nat_asm.so" \
  && cbcc clang -fvisibility=default -shared -fPIC -Dmain=cbc_test_main "$NAT/main2.c" "$work/vendor.o" -o "$work/out/nat_obj.so" \
- && "${ADB[@]}" push "$work/out/nat_asm.so" "$work/out/nat_obj.so" "$REMOTE/t/" >/dev/null 2>&1 \
+ && cbcc clang -c "$NAT/hidden_table.S" -o "$work/hidden_table.o" \
+ && cbcc clang -fvisibility=default -shared -fPIC -Dmain=cbc_test_main "$NAT/hidden_table.c" "$work/hidden_table.o" -o "$work/out/nat_hidden.so" \
+ && "${ADB[@]}" push "$work/out/nat_asm.so" "$work/out/nat_obj.so" "$work/out/nat_hidden.so" "$REMOTE/t/" >/dev/null 2>&1 \
  || { echo "native inputs: BUILD FAIL"; fail=1; }
 cbcc clang -fvisibility=default -shared -fPIC -Dmain=cbc_test_main "$NAT/l1_native.c" -o "$work/out/nat_l1.so" 2>/dev/null \
  && cbcc clang -fvisibility=default -shared -fPIC -Dmain=cbc_test_main "$NAT/l1_shared.c" -o "$work/out/nat_l2.so" 2>/dev/null \
@@ -58,7 +60,7 @@ cbcc clang -fvisibility=default -shared -fPIC -Dmain=cbc_test_main "$NAT/l1_nati
  && cbcc clang -fvisibility=default -shared -fPIC -Dmain=cbc_test_main "$NAT/auto_neon.c" -o "$work/out/nat_l5.so" 2>/dev/null \
  && "${ADB[@]}" push "$work/out/nat_l1.so" "$work/out/nat_l2.so" "$work/out/nat_l3.so" "$work/out/nat_l4.so" "$work/out/nat_l5.so" "$REMOTE/t/" >/dev/null 2>&1 \
  || { echo "native functions: BUILD FAIL"; fail=1; }
-for b in nat_asm nat_obj nat_l1 nat_l2 nat_l3 nat_l4 nat_l5; do
+for b in nat_asm nat_obj nat_hidden nat_l1 nat_l2 nat_l3 nat_l4 nat_l5; do
   rc=$(run "./driver t/$b.so >/dev/null 2>&1; echo \$?" | tail -1 | tr -d '\r')
   [[ $rc == 0 ]] && echo "$b: ok" || { echo "$b: rc=$rc"; fail=1; }
 done

@@ -129,6 +129,17 @@ uint64_t hashExports(ArrayRef<const cbc::CBCExport *> Exports) {
   return H;
 }
 
+/// The same hash over the native symbol names (the engine's HashNames), in index order.
+uint64_t hashNatives(ArrayRef<std::string> Names) {
+  uint64_t H = 0xcbf29ce484222325ull;
+  for (const std::string &N : Names) {
+    for (unsigned char C : N)
+      H = (H ^ C) * 0x100000001b3ull;
+    H = (H ^ 0) * 0x100000001b3ull;
+  }
+  return H;
+}
+
 /// The trampoline table and the universal C2I stub (agents/c2_calls.md §6.3 of cbc-engine). Entry i is 16 bytes on
 /// both architectures; it captures an address inside itself and jumps to the universal stub, which turns it into the
 /// index of the export, loads the function handle the engine stored in __cbc_exported_handles[i] and jumps to its
@@ -248,18 +259,42 @@ std::unique_ptr<Module> buildWrapModule(LLVMContext &Ctx,
   TrampBegin->setVisibility(GlobalValue::HiddenVisibility);
   M->appendModuleInlineAsm(buildTableAsm(Host, Exports, ForExecutable));
 
-  // Host descriptor (CbcHostDescriptor in cbc-engine src/interpreter/trampolines.h).
-  constexpr uint32_t HostMagic = 0x48434243; // 'CBCH'
-  constexpr uint32_t HostAbi = 1;
+  // The product's native symbols (agents/34): entry i is what `ld.native #i` loads. Every entry is a strong reference
+  // to a symbol the product defines, so a missing one is a link error and an archive member that defines one is
+  // extracted without -u. A read-only array in .data.rel.ro: hidden definitions bind with a relative relocation.
+  Constant *NativesPtr = ConstantPointerNull::get(cast<PointerType>(I8Ptr));
+  if (!Result.natives.empty()) {
+    SmallVector<Constant *, 16> Entries;
+    for (const std::string &Name : Result.natives) {
+      GlobalValue *Sym = M->getNamedValue(Name);
+      if (!Sym)
+        Sym = new GlobalVariable(*M, Type::getInt8Ty(Ctx), /*isConstant=*/false,
+                                 GlobalValue::ExternalLinkage, nullptr, Name);
+      Entries.push_back(Sym);
+    }
+    ArrayType *NativesTy = ArrayType::get(I8Ptr, Entries.size());
+    auto *Natives = new GlobalVariable(
+        *M, NativesTy, /*isConstant=*/true, GlobalValue::InternalLinkage,
+        ConstantArray::get(NativesTy, Entries), "__cbc_natives");
+    Natives->setSection(".data.rel.ro");
+    Natives->setAlignment(Align(8));
+    NativesPtr = Natives;
+  }
+
+  // Host descriptor (CbcHostDescriptor in cbc-engine src/interpreter/trampolines.h): 56 bytes. The host ABI version
+  // is the last byte of the magic.
+  constexpr uint32_t HostMagic = 0x01484243; // bytes 'C' 'B' 'H' 0x01
   StructType *HostTy = StructType::create(
-      Ctx, {I32, I32, I8Ptr, I32, I32, I8Ptr, I64}, "CbcHostDescriptor");
+      Ctx, {I32, I32, I8Ptr, I8Ptr, I8Ptr, I32, I32, I64, I64}, "CbcHostDescriptor");
   auto *Host_ = new GlobalVariable(
       *M, HostTy, /*isConstant=*/false, GlobalValue::ExternalLinkage,
-      ConstantStruct::get(HostTy, {ConstantInt::get(I32, HostMagic),
-                                   ConstantInt::get(I32, HostAbi), TrampBegin,
-                                   ConstantInt::get(I32, 16),
-                                   ConstantInt::get(I32, N), Handles,
-                                   ConstantInt::get(I64, hashExports(Exports))}),
+      ConstantStruct::get(
+          HostTy,
+          {ConstantInt::get(I32, HostMagic), ConstantInt::get(I32, 16),
+           TrampBegin, Handles, NativesPtr, ConstantInt::get(I32, N),
+           ConstantInt::get(I32, Result.natives.size()),
+           ConstantInt::get(I64, hashExports(Exports)),
+           ConstantInt::get(I64, Result.natives.empty() ? 0 : hashNatives(Result.natives))}),
       "__cbc_host");
   Host_->setAlignment(Align(8));
   // Local references to the descriptor must not be interposed by another image's exported `__cbc_host`.
@@ -323,7 +358,24 @@ std::unique_ptr<Module> buildWrapModule(LLVMContext &Ctx,
   Value *Find = B.CreateLoad(I8Ptr, B.CreateStructGEP(DlsymTy, Resolver, 1));
   B.CreateCall(AddBuffer, {Blob, ConstantInt::get(I64, Result.bytes.size()),
                            Ctx0, Find});
-  B.CreateCall(Load);
+  // A CBC image that its host ELF does not match (an image or host of another toolchain version, a relinked table)
+  // must stop here with a message; going on would call a trampoline that the engine never bound.
+  Value *LoadStatus = B.CreateCall(Load);
+  BasicBlock *LoadFailed = BasicBlock::Create(Ctx, "load.failed", EmbedLoad);
+  BasicBlock *LoadOk = BasicBlock::Create(Ctx, "load.ok", EmbedLoad);
+  B.CreateCondBr(B.CreateICmpNE(LoadStatus, ConstantInt::get(I32, 0)), LoadFailed, LoadOk);
+  B.SetInsertPoint(LoadFailed);
+  FunctionCallee Dprintf = M->getOrInsertFunction(
+      "dprintf", FunctionType::get(I32, {I32, I8Ptr}, /*isVarArg=*/true));
+  FunctionCallee Abort = M->getOrInsertFunction("abort", FunctionType::get(Void, false));
+  B.CreateCall(Dprintf,
+               {ConstantInt::get(I32, 2),
+                B.CreateGlobalString("cbc: engine_load failed with status %d: the CBC image does not match its host ELF "
+                                     "(stale image or host, or a relinked native table)\n"),
+                LoadStatus});
+  B.CreateCall(Abort);
+  B.CreateUnreachable();
+  B.SetInsertPoint(LoadOk);
   B.CreateCall(LibStartTy, TrampBegin);
   B.CreateRetVoid();
 

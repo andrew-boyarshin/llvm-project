@@ -455,6 +455,7 @@ SDValue CBCTargetLowering::LowerCall(CallLoweringInfo &CLI,
 
   SDValue Callee = CLI.Callee;
   StringRef CalleeName;
+  bool ViaNativeTable = false;
   if (auto *G = dyn_cast<GlobalAddressSDNode>(Callee)) {
     const GlobalValue *GV = G->getGlobal();
     // Itanium complete-object constructors are aliases of the base constructor.
@@ -463,6 +464,13 @@ SDValue CBCTargetLowering::LowerCall(CallLoweringInfo &CLI,
         GV = Fn;
     CalleeName = GV->getName();
     Callee = DAG.getTargetGlobalAddress(GV, DL, MVT::i64);
+    // A function of the product's native part is reached through the host's native table (agents/34): load its
+    // address (`ld.native #i`) and call it indirectly; the engine decides interpreted-or-native at run time.
+    if (const auto *Fn = dyn_cast<Function>(GV))
+      if (Fn->hasFnAttribute("cbc-native-idx")) {
+        Callee = SDValue(DAG.getMachineNode(CBC::LD_FNPTR, DL, MVT::i64, Callee), 0);
+        ViaNativeTable = true;
+      }
   } else if (auto *E = dyn_cast<ExternalSymbolSDNode>(Callee)) {
     const char *Sym = E->getSymbol();
     if (!Sym)
@@ -470,9 +478,9 @@ SDValue CBCTargetLowering::LowerCall(CallLoweringInfo &CLI,
     CalleeName = Sym;
     Callee = DAG.getTargetExternalSymbol(Sym, MVT::i64);
   }
-  bool Indirect = CalleeName.empty() &&
-                  !isa<GlobalAddressSDNode>(CLI.Callee) &&
-                  !isa<ExternalSymbolSDNode>(CLI.Callee);
+  bool Indirect = ViaNativeTable ||
+                  (CalleeName.empty() && !isa<GlobalAddressSDNode>(CLI.Callee) &&
+                   !isa<ExternalSymbolSDNode>(CLI.Callee));
 
   if (CalleeName == "__cbc_fcb") {
     SDValue V = SDValue(

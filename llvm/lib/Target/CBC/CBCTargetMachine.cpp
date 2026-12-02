@@ -28,6 +28,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeCBCTarget() {
   initializeCBCDAGToDAGISelLegacyPass(PR);
   initializeCBCRejectUnsupportedIRLegacyPass(PR);
   initializeCBCLowerGlobalsLegacyPass(PR);
+  initializeCBCNativeTableLegacyPass(PR);
   initializeCBCSynthesizeEntryLegacyPass(PR);
   initializeCBCLowerSjLjLegacyPass(PR);
   initializeCBCLowerEHLegacyPass(PR);
@@ -152,6 +153,7 @@ public:
     // thread_local -> __emutls_v.* control objects and __emutls_get_address calls, before the globals get an image slot.
     if (TM->useEmulatedTLS())
       addPass(new CBCStripThreadLocalAddress());
+    addPass(createCBCNativeTablePass());
     addPass(createCBCLowerGlobalsPass());
     // After LowerGlobals so fence→atomicrmw rewriting is visible; expands
     // nand/min/max/FP RMW to cmpxchg and >64-bit atomics to libcalls.

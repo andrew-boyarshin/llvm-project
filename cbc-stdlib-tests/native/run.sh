@@ -37,10 +37,37 @@ check native-archive 0 ./t3
 $CLANG -fcbc -O1 "$HERE/main2.c" -L. -lvendor -o t4
 check native-archive-l 0 ./t4
 
-# 3. hidden native symbol referenced from CBC: diagnostic
+# 3. hidden native symbols are reached through the host's native table (agents/34): no error, and no name in .dynsym
 $CLANG -fcbc -c "$HERE/hidden.S" -o hidden.o
 $CLANG -fcbc "$HERE/main3.c" hidden.o -o t5 > err 2>&1
-if grep -q "is referenced from CBC code but is hidden" err; then echo "PASS hidden-error"; else echo "FAIL hidden-error"; cat err; fail=1; fi
+check hidden-native-links 0 test -x t5
+check hidden-native-runs 0 ./t5
+check hidden-native-not-exported 0 bash -c "! $PREFIX/bin/llvm-nm -D --defined-only t5 | grep -q vendor_hidden"
+$CLANG -fcbc -c "$HERE/hidden_table.S" -o hidden_table.o
+for O in -O0 -O1 -O2; do
+  $CLANG -fcbc $O "$HERE/hidden_table.c" hidden_table.o -o ht$O > err 2>&1
+  check "hidden-table$O" 0 ./ht$O
+done
+check hidden-table-not-exported 0 bash -c "! $PREFIX/bin/llvm-nm -D --defined-only ht-O1 | grep -q 'nat_'"
+check hidden-table-uses-ld-native 0 bash -c "python3 /home/user/dev/cbc-engine/tools/extract_cbc.py ht-O1 -o ht.cbc >/dev/null && /home/user/dev/hotfix-sdk/cangjie/tools/bin/disasm ht.cbc | grep -q 'ld.native'"
+# a host or image of another toolchain version, or a relinked native table, is a clean error (agents/34 §3.6)
+python3 - ht-O1 <<'EOT'
+import sys
+d = open(sys.argv[1], 'rb').read()
+i = d.find(bytes([0x43, 0x42, 0x48, 1]) + b'\x10\x00\x00\x00')       # the descriptor: magic 'CBH\x01', stride 16
+assert i > 0
+def save(name, data): open(name, 'wb').write(bytes(data)); import os; os.chmod(name, 0o755)
+save('ht_oldhost', d[:i] + b'CBCH' + d[i + 4:])                          # the old descriptor magic
+b = bytearray(d); b[i + 48] ^= 0xFF; save('ht_badhash', b)               # natives_hash
+b = bytearray(d); b[i + 36] = 0; save('ht_nocount', b)                   # native_count
+j = d.find(b'CBC\x01')                                                  # the image: poolOffset (offset 8) of the old layout
+assert j > 0
+b = bytearray(d); b[j + 8] = 57; save('ht_oldimage', b)
+EOT
+for v in oldhost badhash nocount oldimage; do
+  { ./ht_$v > err 2>&1; } 2>/dev/null; rc=$?
+  if [[ $rc -ne 0 ]] && grep -q "does not match its host ELF\|older toolchain" err; then echo "PASS stale-$v-clean-error"; else echo "FAIL stale-$v-clean-error (rc=$rc)"; cat err; fail=1; fi
+done
 # 4. native code referencing CBC data (R3) and a native main (R5)
 $CLANG -fcbc -c "$HERE/data_ref.S" -o data_ref.o
 $CLANG -fcbc "$HERE/main4.c" data_ref.o -o t6 > err 2>&1

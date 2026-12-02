@@ -318,6 +318,16 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
   uint32_t SAotDeps = UINT32_MAX;
   if (!AotDeps.empty())
     SAotDeps = addString(AotDeps);
+  // The native list: names separated (and ended) by NUL, in index order (agents/34 §3.5).
+  uint32_t SNatives = UINT32_MAX;
+  if (!Image.Natives.empty()) {
+    std::string All;
+    for (const std::string &N : Image.Natives) {
+      All += N;
+      All.push_back('\0');
+    }
+    SNatives = addString(All);
+  }
   SmallVector<uint32_t, 8> NameOffs;
   for (const CBCCompiledMethod &M : Methods)
     NameOffs.push_back(addString(M.Name));
@@ -523,7 +533,7 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
   // No AOT (Cangjie) references: all direct-call AOT tables are empty.
   SmallVector<uint32_t, 1> AotEntryOffs;
 
-  const uint32_t Base = 57;
+  const uint32_t Base = 65; // the header size (agents/34 §3.5)
   uint32_t TypeIndexAt = Base + Pool.size();
   std::string TypeIndex = hashTable(TypeDefs);
   std::string Direct = hashTable(AotEntryOffs);
@@ -562,7 +572,7 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
   appendULEB(Region, TermOffs.size());
   appendU32(Region, TermAt);
 
-  std::string Header(57, '\0');
+  std::string Header(Base, '\0');
   auto putU32 = [&](unsigned At, uint32_t V) {
     for (int I = 0; I < 4; ++I)
       Header[At + I] = static_cast<char>((V >> (8 * I)) & 0xFF);
@@ -572,7 +582,7 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
   Header[2] = 'C';
   Header[3] = 1;
   putU32(4, TypeIndexAt);
-  putU32(8, 57);
+  putU32(8, Base);
   for (int I = 0; I < 5; ++I)
     putU32(12 + 4 * I, AotOffs[I]);
   putU32(32, ExtAt);
@@ -586,6 +596,9 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
   putS32(48, -1); // no Cangjie AOT dependencies
   // Libraries of the natives (names without lib / .so) are foreign libraries.
   putS32(52, SAotDeps == UINT32_MAX ? -1 : static_cast<int32_t>(SAotDeps));
+  // Byte 56 is the coverage id (ULEB 0); then the native list.
+  putS32(57, SNatives == UINT32_MAX ? -1 : static_cast<int32_t>(SNatives));
+  putU32(61, Image.Natives.size());
 
   CBCFileBuildResult Result;
   Result.Bytes =

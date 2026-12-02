@@ -18,6 +18,7 @@ add_llvm_target(CBCCodeGen
   CBCInstrInfo.cpp
   CBCLowerEH.cpp
   CBCLowerGlobals.cpp
+  CBCNativeTable.cpp
   CBCLowerSjLj.cpp
   CBCRegisterInfo.cpp
   CBCRejectUnsupportedIR.cpp

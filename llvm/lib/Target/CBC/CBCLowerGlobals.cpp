@@ -337,6 +337,27 @@ bool CBCLowerGlobalsLegacy::runOnModule(Module &M) {
   for (GlobalVariable &GV : M.globals()) {
     if (!GV.isDeclaration() || GV.use_empty() || GV.getName().starts_with("llvm."))
       continue;
+    // A variable of the product's native part (agents/34): its address is an entry of the host's native table. The
+    // helper returns the address of a nameless declaration that ISel loads with `ld.native #i`, the same way as the
+    // address of a native function; no dlsym, no name in the image.
+    if (GV.hasAttribute("cbc-native-idx")) {
+      Type *PtrTy = PointerType::get(Ctx, 0);
+      std::string Key = symbolKey(GV.getName());
+      Function *Slot = Function::Create(FunctionType::get(Type::getVoidTy(Ctx), false),
+                                        GlobalValue::ExternalLinkage,
+                                        "__cbc_native_slot." + Key, &M);
+      Slot->addFnAttr("cbc-native-slot");
+      Slot->addFnAttr("cbc-native-idx",
+                      GV.getAttribute("cbc-native-idx").getValueAsString());
+      Function *Helper = Function::Create(FunctionType::get(PtrTy, false),
+                                          GlobalValue::InternalLinkage,
+                                          "__cbc_native_addr_" + Key, &M);
+      Helper->addFnAttr(Attribute::NoInline);
+      IRBuilder<> HB(BasicBlock::Create(Ctx, "entry", Helper));
+      HB.CreateRet(Slot);
+      NativeAddr[&GV] = Helper;
+      continue;
+    }
     // Always cache a pointer. Externals like `chtype acs_map[]` are `[0 x T]`
     // (alloc size 0, align of T); using that type left the cache short/unaligned
     // so the helper's 64-bit load read past the data image and treated heap

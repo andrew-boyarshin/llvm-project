@@ -3,7 +3,7 @@
 # Usage: PREFIX=<clang install> ./run.sh      (x86-64 host). The Android arm64 flavour is run by run-android.sh.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-PREFIX="${PREFIX:-$HERE/../../build-install}"
+PREFIX="${PREFIX:-$HERE/../../build-install-release}"
 if [[ -z "${CANGJIE_HOME:-}" ]]; then source "${ENVSETUP:-/home/user/dev/hotfix-sdk/cangjie/envsetup.sh}"; fi
 work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
 for O in -O0 -O2; do

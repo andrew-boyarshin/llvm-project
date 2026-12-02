@@ -379,6 +379,26 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
     return !GV || GV->use_empty();
   });
 
+  // agents/34: every declaration the link resolved against a native part of the product (native inputs, the
+  // partition's generated natives and shared-variable slots) is reached through the host's native table. The backend
+  // numbers the ones that are still used (CBCNativeTable).
+  {
+    auto Mark = [](GlobalValue *GV) {
+      if (!GV || !GV->isDeclaration())
+        return;
+      if (auto *F = dyn_cast<Function>(GV))
+        F->addFnAttr("cbc-native-slot");
+      else if (auto *V = dyn_cast<GlobalVariable>(GV))
+        V->addAttribute("cbc-native-slot");
+    };
+    for (const std::string &Name : out.nativeSymbols)
+      Mark(Composite->getNamedValue(Name));
+    for (GlobalValue &GV : Composite->global_values())
+      if (GV.getName().starts_with("__cbc_nat.") ||
+          GV.getName().starts_with("__cbc_shared."))
+        Mark(&GV);
+  }
+
   // N2C stubs make CBC callbacks legal for qsort/pthread_create/etc. Keep
   // rejecting pthread_atfork (fork, not attach) and the existing
   // signal/sigaction async crt guard.
@@ -429,6 +449,12 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
     OutE.addressTaken = E.AddressTaken;
     out.exports.push_back(std::move(OutE));
   }
+  out.natives.clear();
+  if (NamedMDNode *Nat = Composite->getNamedMetadata("cbc.natives"))
+    for (MDNode *Node : Nat->operands())
+      if (Node->getNumOperands())
+        if (auto *S = dyn_cast<MDString>(Node->getOperand(0)))
+          out.natives.push_back(S->getString().str());
   if (out.exports.empty() || out.exports[0].name != "__cbc_lib_start") {
     error("CBC wrap requires __cbc_lib_start as export index 0");
     return false;

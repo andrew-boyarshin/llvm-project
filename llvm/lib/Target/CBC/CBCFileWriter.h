@@ -60,6 +60,9 @@ struct CBCImageInfo {
   std::string Blob;
   /// Little-endian u32 file offsets for IMAGE_ABS64 slots. Empty skips apply.
   std::string Relocs;
+  /// The product's native symbols in `ld.native #i` order (agents/34): stored in the header as one
+  /// NUL-separated string and a count.
+  SmallVector<std::string, 0> Natives;
 };
 
 struct CBCFileBuildResult {

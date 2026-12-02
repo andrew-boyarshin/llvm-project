@@ -206,7 +206,7 @@ enum RegSymSel : uint8_t {
   SymNewObj = 2,
   SymTypeSize = 3,
   SymTypeAlign = 4,
-  SymUnused2 = 5,
+  SymLoadNative = 5,
   SymSpawn = 6,
   SymSpawnFuture = 7,
   SymUnused3 = 8,

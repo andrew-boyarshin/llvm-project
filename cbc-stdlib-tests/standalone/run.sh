@@ -4,7 +4,7 @@
 # library. Usage: PREFIX=<clang install> ./run.sh   (CANGJIE_HOME must be set, see ../run.sh)
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-PREFIX="${PREFIX:-$HERE/../../build-install}"
+PREFIX="${PREFIX:-$HERE/../../build-install-release}"
 CLANG="$PREFIX/bin/clang"
 if [[ -z "${CANGJIE_HOME:-}" ]]; then
   source "${ENVSETUP:-/home/user/dev/hotfix-sdk/cangjie/envsetup.sh}"

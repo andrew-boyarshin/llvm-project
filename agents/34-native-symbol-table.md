@@ -1,6 +1,6 @@
 # 34. Native symbol table: CBC reaches product-defined native symbols by index
 
-Status: **design** (2026-12-02, revised after review). Nothing of this is implemented. It replaces R2 of
+Status: **S1 and S2 implemented** (2026-12-02): engine opcode, 65-byte header, new descriptor and bind check; marking, `CBCNativeTable`, `ld.native`, the data helper, writer, wrap and the `__cbc_natives` table. **S3 is not done**: `-u` and `--export-dynamic-symbol` are still passed and `__cbc_nat.*`/slots are still default-visibility, so nothing leaves `.dynsym` yet except what was never there (hidden natives). Verified on x86-64 (all suites) and on the arm64 phone (`run-android.sh`). The text below is the design; deviations are in §6. It replaces R2 of
 `33-native-escape-hatches-overview.md` §5 (which proposed a `{name, address}` table) and makes R4 (hidden-symbol thunks)
 unnecessary. It needs one engine change (E9): one new instruction, a longer image header, and a new host descriptor.
 
@@ -269,7 +269,7 @@ Linking:
 
 ## 6. Delivery order
 
-Each step builds and passes `cbc-stdlib-tests/run.sh`, `native/run.sh` and `run-android.sh`.
+**S1 and S2 land together:** the engine of S1 rejects every image and host ELF of the old layout (poolOffset 57, descriptor magic `CBCH`), so the suites are red between installing S1 and having S2. S1 is built and unit-tested alone, but installed into the SDK together with S2. After S2, each step builds and passes `cbc-stdlib-tests/run.sh`, `native/run.sh`, `standalone/run.sh`, `abi-parity/run.sh` and `run-android.sh`.
 
 | Step | What | Engine | Result |
 |---|---|---|---|
@@ -277,6 +277,18 @@ Each step builds and passes `cbc-stdlib-tests/run.sh`, `native/run.sh` and `run-
 | S2 | Backend, writer and wrap: marking, `CBCNativeTable`, `LD_NATIVE`, new header, intrinsic for data, new descriptor, table. Every existing test image is regenerated. | no | product natives go through the table; hidden natives work |
 | S3 | Drop `-u` / `--export-dynamic-symbol` for these symbols; make `__cbc_nat.*` and the slots `hidden`. | no | `.dynsym` shrinks |
 | S4 | Documentation: 29, 30 (R1/R2), 31 §5, 33, `13` E9, `cbc-engine/agents/c2_calls.md`. | no | |
+
+### 6.1 What the implementation did differently
+
+* **Data through a function.** There is no `llvm.cbc.native.addr` intrinsic. `CBCLowerGlobals` gives a marked variable the same helper as before (`__cbc_native_addr_<name>`), but the helper returns the address of a nameless function declaration `__cbc_native_slot.<name>` that carries `cbc-native-idx`; ISel loads it with `ld.native #i` like a function address. Opaque pointers make the type difference irrelevant.
+* **Numbering by attribute.** `CBCNativeTable` writes `!cbc.natives` and sets `"cbc-native-idx"="i"` on every used marked declaration; ISel and the AsmPrinter read the attribute, not the metadata. Calls to a marked function are `LD_FNPTR` (printed as `ld.native`) plus `CALL_INDIRECT`.
+* **No new machine instruction.** `LD_FNPTR` is encoded as `ld.native` when its function has `cbc-native-idx`.
+* **Marking.** `CBCLink.cpp` marks `nativeSymbols`, and every declaration named `__cbc_nat.*` or `__cbc_shared.*`, before codegen; `CBCLinkResult::natives` is read back from `!cbc.natives` after codegen.
+* **The wrap fails cleanly.** `__cbc_embed_load` now checks the status of `engine_load()` and aborts with a message (`dprintf`); it used to call the unbound trampoline and crash.
+* **Interposition.** A table entry for a *default-visibility* native symbol is a dynamic `R_*_64` relocation against a preemptible symbol, so another library or the executable that defines the same name would win. Hidden symbols and the partition's `__cbc_nat.*`/slots (after S3) are not affected. Before this change `dlsym` of the host handle found the product's own symbol first.
+* **ifunc.** A native ifunc used from CBC is now bound through an `IRELATIVE` relocation: its resolver runs when relocations are processed (as in a native link), not at the first `dlsym`. `auto_ifunc.c` needed `__builtin_cpu_init()` in its resolver for that reason; the same source fails when built natively.
+* **Tests that changed.** The "hidden native symbol" error is gone (`native/run.sh` `hidden-native-*`, `lld/test/ELF/cbc-native-input.s`); `native/hidden_table.{S,c}` covers hidden functions and data, address-taken calls, `-O0/-O1/-O2`, no name in `.dynsym`, `ld.native` in the image, and the four clean-error cases (old host magic, bad `natives_hash`, bad `native_count`, old 57-byte image). `run-android.sh` runs `hidden_table` on the phone. `standalone/run.sh` and `abi-parity/run.sh` had a stale default prefix.
+* **Unit tests.** `cbc-engine/test/ld_native_test.cpp` (disassembly of `ld.native`, the descriptor layout) compiles but was **not run**: the engine's test binary is built only by `build.py --run-tests`, which `cbc-engine/AGENTS.md` forbids calling directly.
 
 ## 7. Tests
 

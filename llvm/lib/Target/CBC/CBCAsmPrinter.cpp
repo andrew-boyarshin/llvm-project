@@ -214,6 +214,18 @@ class CBCAsmPrinter : public AsmPrinter {
     }
     if (!GV || !Dest)
       report_fatal_error("CBC ld.fnptr is missing its operand");
+    // `ld.native dst, #i`: a symbol of the product's native part, by number (agents/34).
+    if (const auto *F = dyn_cast<Function>(GV))
+      if (F->hasFnAttribute("cbc-native-idx")) {
+        unsigned Idx = 0;
+        if (F->getFnAttribute("cbc-native-idx").getValueAsString().getAsInteger(10, Idx))
+          report_fatal_error("CBC: bad cbc-native-idx on " + F->getName());
+        Buf.push_back(CBCISA::RegSymGroup);
+        Buf.push_back(static_cast<char>((CBCISA::SymLoadNative << 4) |
+                                        (cbcEncodeReg(Dest) & 0xF)));
+        appendULEB(Buf, Idx);
+        return;
+      }
     Buf.push_back(CBCISA::RegSymGroup);
     Buf.push_back(static_cast<char>((CBCISA::SymLoadFuncPtr << 4) |
                                     (cbcEncodeReg(Dest) & 0xF)));
@@ -624,6 +636,11 @@ public:
       if (Meth.Name == "__cbc_image_init" &&
           (!Image.Blob.empty() || !Image.Relocs.empty()))
         Meth.NeedsImagePrologue = true;
+    if (NamedMDNode *Nat = M.getNamedMetadata("cbc.natives"))
+      for (MDNode *Node : Nat->operands())
+        if (Node->getNumOperands())
+          if (auto *S = dyn_cast<MDString>(Node->getOperand(0)))
+            Image.Natives.push_back(S->getString().str());
     if (NamedMDNode *Deps = M.getNamedMetadata("cbc.aotDeps")) {
       if (Deps->getNumOperands()) {
         MDNode *Node = Deps->getOperand(0);
