@@ -1,6 +1,7 @@
 # 35 — The CJMP-Engine (keels) as one CBC image: toolchain fixes, open issues, engine changes
 
-Status of this document: written on 2026-12-02 while the port was being brought up. Section 7 says what has been verified
+Status of this document: written on 2026-12-02 while the port was being brought up; updated 2026-12-03 (T16, section 8 "Resolution"): **the test app now shows the
+same screen with the CBC engine as with the native one** (blue "Hello Keels" button on white, click handler runs, no crash). Section 7 says what has been verified
 and what has not; anything not listed there as verified has not been run.
 
 Goal: compile the complete CJMP-Engine for Android arm64 (`libkeels_android.so`, 5 004 link inputs of the GN build) with
@@ -224,6 +225,23 @@ causes in this backend, and T7 is the third.
 code generation, 140 MB for the engine) and `<prefix>.o`. Before this option the temporary native object was deleted on a failed link, which made
 T9 impossible to analyse. No test.
 
+### T16 — `double`→`float` stores stored the raw 64-bit register (the bug that kept the engine from drawing)
+
+`llvm/lib/Target/CBC/CBCISelLowering.cpp`. `*out = (float)a;` (also `struct P p = {(float)v, ...}`, `float arr[i] = d`) selected `st.raw.mem.f32 fr0, ...` directly on the *f64* register: the DAG combiner
+turns `fp_round` + `store` into a truncating store `store<trunc to f32>`, and a target's truncating-store action defaults to **Legal**. The instruction stores the low 32 bits of the register, i.e. the low half of the double's
+mantissa, which is 0 for every "round" value (1316.0 → 0.0f). `return (float)x;` was fine (`cvt.ff`), only the fused store was wrong. The same defect exists for the reverse (`extload` f32→f64) in principle; the
+suite did not show it, the table now says Expand for both, and for the f16 pairs.
+
+Fix: `setTruncStoreAction(f64/f32 → f32/f16, Expand)` and `setLoadExtAction(EXTLOAD, ..., Expand)`; the legalizer then emits `cvt.ff` + `st.raw.mem.f32` (checked with `llc -march=cbc`).
+Test: `cbc-stdlib-tests/c/fptrunc-store.c` (pointer store, five stores to an array, struct of floats built from doubles, widening back).
+
+How it was found: nothing was drawn because **every layout size was 0**. `Dimension::NormalizeToPx` builds `CalcDimensionParam param = { value_, vpScale, ... }` (a struct of five `float`s from `double`s) and calls a `std::function` with it:
+the callee read `param.value == 0`, returned `true` with `result = 0`, so the 1316 px × 2560 px root constraint became 0 × 0, `needSyncRsNode` stayed false for every child (the frame size "did not change"), `BeginRecording(0, 0)` produced a
+`DrawCmdList` of width 0, and `DrawCmdList::Playback` returns immediately for `width_ <= 0`. The compositor showed the window background (the gradient). Details of the search are in section 8.
+
+Reproduced with a 20-line program on the phone (`-O0` and `-O2`, `f5(double, float*)`), which is the test above. Anything that stores a narrowed FP value was affected: all of libc++'s `<chrono>`/locale float code, Skia, Yoga-like layout code. The image
+that runs now was linked with the fixed backend (libc++/compiler-rt runtimes rebuilt with it).
+
 ---
 
 ## 3. Toolchain issues that remain
@@ -239,7 +257,7 @@ Ordered by importance for the engine port. "Workaround" is what the port does to
 | X5 | A native function with a vector or fp128 *signature* forces its callers native; a caller with C++ EH is then an error (`'entry' would have to be native because it uses 'vec(...)' but contains C++ exception handling`). | Small repro in session notes: NEON function taking `int32x4_t` called from a function with a `std::function`. Not hit by the engine so far, because the engine's NEON uses are inside functions with scalar signatures. | Same family as X3/X4. |
 | X6 | `typeinfo` in native-owned data cannot point at the shared `vtable for __cxxabiv1::...class_type_info`: `the initializer of native data 'typeinfo for Derived' takes the address of 'vtable for __cxxabiv1::__si_class_type_info', which is shared with bytecode code`. | `native/l1_vtable.cpp` first version. The engine is built `-fno-rtti`, so it does not occur. | RTTI in native classes needs the shared-global mechanism of doc 31 N2 for initializers (not available for static data). |
 | X7 | Native assembly cannot reference CBC data, and CBC reaches native symbols only by `dlsym`: `.hidden` in assembly is an error; assembly that reads a C global (`OPENSSL_armcap_P`) fails to link. | Messages "references CBC data ...; CBC globals have no ELF address", "is referenced from CBC code but is hidden". | `.protected` in the assembly (E7) and native-owned data object (this document's E9). Doc 34 (native symbol table: `ld.native` followed by `call.c.indirect`, no `call.native`) fixed the CBC-to-native half (hidden symbols) on 2026-12-02; it does **not** let native code read CBC data, so the native-owned data object stays. |
-| X8 | **The native part carries a `.deplibs` entry `pthread`** (found in the temporary object: `llvm-readelf -p .deplibs`) and Android has no `libpthread`: `unable to find library from dependent library specifier: pthread`. Where it comes from is **not understood**: no `llvm.dependent-libraries` or `llvm.linker.options` in the merged IR of the inputs (`-pthread` appears in 1 662 compile commands). `-Wl,--no-dependent-libraries` did not help, because the deferred native link does not receive it. | Stage: final native link after the CBC link. | An empty `libpthread.a` on `-L` (E10). Find the origin (candidates: the host code generator of the native module, or a driver default on this triple) and drop it, or forward linker options to the deferred link. |
+| X8 | **The native part carries a `.deplibs` entry `pthread`** (found in the temporary object: `llvm-readelf -p .deplibs`) and Android has no `libpthread`: `unable to find library from dependent library specifier: pthread`. Where it comes from is **not understood**: no `llvm.dependent-libraries` or `llvm.linker.options` in the merged IR of the inputs (`-pthread` appears in 1 662 compile commands). `-Wl,--no-dependent-libraries` did not help, because the deferred native link does not receive it. | Stage: final native link after the CBC link. | An empty `libpthread.a` on `-L` (E10). Find the origin (candidates: the host code generator of the native module, or a driver default on this triple) and drop it, or forward linker options to the deferred link. | **Still present on 2026-12-03** with the toolchain of doc 37 (P4 should have exempted `pthread` as a host runtime library): the same error for `/tmp/cbc-native-*.o` unless the empty `libpthread.a` is on `-L`. |
 | X9 | **Undefined C++ symbols of the native part are not diagnosed.** The CBC side rejects `_Z` names; the native object may contain references no one defines, and the shared-object link accepts them. Failure comes at `dlopen` time. | T9 (reported by lld only because the symbols were hidden), T10 (not reported at all). | `-Wl,-z,defs` for the deferred link, or a check of the undefined set of the product against `DT_NEEDED` libraries. Today: `llvm-nm -D --undefined-only libkeels_cbc.so \| grep '^U _Z'` must be empty. |
 | X10 | **Fixed (doc 36 D1, 2026-12-02 and 2026-12-03): named nodes, `local:` patterns and the deferred link now follow lld; `--exclude-libs`, `--dynamic-list`, `--export-dynamic-symbol` are reported as ignored. The original report follows.** **Version script support is partial.** Handled: global patterns (exact, wildcard, `extern "C++"` demangled), `local: *`. Not handled / not checked: named version nodes (their symbols are treated as global), `local:` patterns other than `*`, `--exclude-libs`, `--dynamic-list`, `--export-dynamic-symbol`, symbol versioning in the output. | `lld/ELF/Driver.cpp` request building. | Implement per need; `--exclude-libs` matters for static libc++ in other products. |
 | X11 | **Fixed 2026-12-03 (doc 37).** *(Original report:)* `-Wl,-soname=...` is accepted and ignored: the image has no `DT_SONAME` (the native engine has `libkeels_android.so`). Loading by path works. | `llvm-readelf -d`. | Honour it in the wrap, or document. |
@@ -365,6 +383,13 @@ Use: build the engine with `-DCBC_PROFILER=ON` (`cmake -DCBC_PROFILER=ON .` in `
 self and inclusive top lists. A thread "inside interpreted code" is one that is in a function of the image (also while that function is blocked in a native call). Do **not** set `cbc.debug.method.names=true`: it resolves the name of every
 function handle when it is created and the app does not get past start-up (names are built on demand now). Entry/exit hooks cost one call per interpreted function even when the profiler is off in a `CBC_PROFILER` build.
 
+**Call trace (added 2026-12-03, same build option).** `adb shell setprop debug.cbc.trace '<substring>[|<substring>...]'` (property values are limited to 91 characters) makes the first interpreted function whose
+mangled name contains one of the substrings write, to `/data/data/<package>/cache/cbc-trace.txt` (read it with `adb shell run-as <package> cat cache/cbc-trace.txt`), every interpreted function entered on that thread until it returns
+(indented by depth, libc++ left out; at most 12 activations and 400 000 lines). `debug.cbc.trace.calls=1` instead writes one line per call of a matching function and nothing else, in call order, tagged with the thread id. With
+`debug.cbc.trace.args=1` each such line has the first eight integer argument registers, the first six FP registers (as `float/double`), and for the first three integer arguments that are addresses a 16-float dump of what they point to;
+the exit line (`<- ret ...`) has `x0`, `x1`, the return `d0..d3` as float pairs (a returned `SizeF`) and the dump again if the memory changed (an out-parameter: `double& result`). That is enough to follow a value through the layout code without
+rebuilding the image; it is what located T16. Not reentrant-safe for exceptions (an exception through a traced call leaves its exit line out).
+
 
 ---
 
@@ -407,7 +432,7 @@ Verified (by running it):
 
 Not verified:
 
-* **That the engine renders: it does not (section 8).** The app starts, the engine initializes and runs the ArkUI pipeline, no frame is drawn.
+* **The engine renders, after T16** (section 8, "Resolution"): the screen is identical to the native engine's, a tap on the button runs the Cangjie handler and the JNI round trip (`logicTest`). Before T16 no frame had content.
 * Frame time, start-up time, memory (X15); the image maps about 90 MB read-only and runs the 615 initializers in the interpreter on every process start.
 * Cross-DSO behaviour of T12 beyond the suites; hot reload; the hosted mode (`interpreter_bridge_init` through the Cangjie runtime 1.2.1) together with the engine image in one process.
 * Tests marked "not verified to fail before" in section 2.
@@ -415,7 +440,7 @@ Not verified:
 
 Next steps, in order:
 
-1. Find why nothing is drawn (section 8, open questions); then X19 properly, X1 (GC).
+1. ~~Find why nothing is drawn~~ (T16, done). Then X19 properly; X1 (GC) exists now (`--gc-sections`, doc 37): the image is 66.4 MB instead of 89.5 MB.
 2. Commit the toolchain changes with their tests (T1–T15), add reduced IR tests (X17) and lit tests for the lld changes (X18).
 3. Decide for the engine: upstream the E1/E2 changes; keep E4–E10 in a build script that belongs to the engine repository; remove E8's stubs by implementing X1 (GC with version-script roots).
 4. Measure (X15); use mode lists (`-fcbc-mode-list`) to move hot code (Skia rasterization, text shaping, decoders) to native code where the measurements say so; consider whether
@@ -440,6 +465,27 @@ Procedure: SDK `ui-engine/android/arm64-v8a/libkeels_android.so` = CBC image, `l
 | 4. After E15 | `SIGSEGV` in `vsnprintf` called from the engine's C-ABI adapter, fault address `0x72467463656a6e69` = the ASCII text "injectFr": the Cangjie libraries called the exported **CBC** variadic `HiLogPrint` natively (X19). Workaround: `variadic-exports.modelist`. |
 | 5. After the mode list | The app stays alive (no crash, no assertion, 42 threads, 236 MB resident). Foreground activity is the app's. **No UI is drawn**: the screen shows the window background gradient only, also after minutes. |
 
+### Resolution (2026-12-03)
+
+The stall below was not a stall: **every layout size was zero** (toolchain bug T16, `double`→`float` stores), so no content was ever recorded. Order of the search, because the tools matter more than the answer:
+
+1. With the new toolchain of docs 34/36/37 (`--gc-sections`, native table, version script forwarded) the image relinks from the same 5 305 objects (66.4 MB, link 5 min) and runs; the new `libcbcengine.so` (v4, `ld.native`) is required. Still the same grey screen.
+2. Full `logcat` (not `--pid` filtered: the early lines are missing there) compared with the native run showed the *same* sequence of messages up to the first frames; the earlier "18 vs 1 691 `CJApp` lines" was an artefact of the filtered log. What differed: `ProcessCommands size: 3` never happened.
+3. The call trace (E16) showed that the Cangjie side built the page correctly (`FfiOHOSAceFrameworkRowCreate...`, `ColumnCreate...`, `ButtonCreateWithLabel`, `ViewAbstractSetHeight`), that layout ran (`CreateLayoutTask`, `TextLayoutAlgorithm::MeasureContent`, Skia shaping), that
+   `FrameNode::SyncGeometryNode` got `needSyncRsNode == false` for every child, that `RSCanvasNode::BeginRecording(0, 0)` was called, and that `DrawCmdList::Playback` has no children (`if (width_ <= 0 || height_ <= 0) return;`).
+4. Argument/return dumps: `LayoutProperty::CreateChildConstraint` returned a zero `maxSize` for a root with `maxSize` 1316 × 2560; `CalcLength::NormalizeToPx` returned `true` with `result == 0`; `CalcDimensionPx(const CalcDimensionParam&, double&)` was called with a parameter struct of all zeros
+   although the caller had just built it from `value_ = 1316.0` and `vpScale = 3.5`. The caller is `CalcDimensionParam param = { value_, vpScale, fpScale, lpxScale, parentLength };` (floats from doubles).
+5. A 20-line reproduction on the phone and `llc -march=cbc` on three lines of IR gave the answer (T16).
+
+Things that looked suspicious and were not: the ANR watchdog's 15 % CPU (below), `RSVsyncClientAndroid need RequestNextVsync at first time` (a startup race in `rs_vsync_client_android.cpp`: `RequestNextVsync` before `grapher_` is set sets `needVsyncOnce_`
+after the thread already checked it; present in native code too and harmless here because the next request goes through), `RSNodeMap::GetNode: node id 9 failed` (the log prints a 64-bit id with `%u`: it is the low half of a real id), the second `surfaceCreated`
+(Android recreates the surface in both runs).
+
+Remaining differences against the native run (not investigated): the SDK's own `libkeels_android.so` is not used; the interpreter costs about 15 % of a core for the 1 ms ANR polling (below); start-up time to first frame is about 0.9 s in the CBC run
+(first `DrawFrame` to last `onVsync`) against 0.15 s native; `Davey! duration=715ms` is logged by HWUI for the first frame.
+
+### The stall analysis before T16 (kept because the profiler findings are still correct)
+
 What the engine does in step 5 (from logcat, tag `Ace`): JNI load, `JniEnvironment created`, stage application, `Window::Create`, root node, `PipelineContext` first frame, focus handling, `RosenWindow onVsync`, and
 the Cangjie side runs (`MyAbilityStage onCreated`, `MainAbility onWindowStageCreate`). The `Ace` lines of both runs are nearly identical (295 native, 316 CBC; the 12 native-only ones are
 `MeasureContent[id:6]` (text layout), `start OnAreaChangedFunc`, `hide all menus enter`, ... i.e. everything after layout). The CBC run lacks the **layout/measure of the text node** and everything after it.
@@ -460,7 +506,7 @@ What is different and unexplained:
   timed wait, the Android main thread outside interpreted code. Nothing computes: the first frame is **waiting for something that never arrives** (a lost wake-up, a task never posted, a callback that is not called), not slow.
 * The log line `AddAppRes ... device=1, colorMode=-N` of the native run reads `device=0, colorMode=1` in the CBC run; the two runs may call it at different moments, not checked.
 
-Open questions, in the order I would take them (the profiler answered the earlier "is it computing?": no):
+Open questions at that point (all answered by T16; kept for the record):
 
 1. What does the UI wait for? After `ArkUI flush first frame messages` and focus handling there are 3 `RosenWindow onVsync` and then nothing; the native run needs the same few vsyncs and then lays out the text (`MeasureContent[id:6]`). The vsync source is the Android
    choreographer/`RSVsyncClientAndroid`; `VsyncThreadMain` is parked in a native call. Check with the profiler's call counts whether the vsync callback (`RSVsyncClientAndroid::...`, `RosenWindow::OnVsync`) is called again, and who should post the next request

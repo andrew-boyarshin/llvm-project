@@ -167,6 +167,15 @@ CBCTargetLowering::CBCTargetLowering(const TargetMachine &TM,
     setLoadExtAction(ISD::SEXTLOAD, VT, MVT::i16, Legal);
     setTruncStoreAction(VT, MVT::i16, Legal);
   }
+  // Narrowing an FP value on its way to memory (and widening on the way back) is a conversion, which the 32-bit/64-bit
+  // FP store and load instructions do not perform: have the legalizer split it into FP_ROUND + store and load + FP_EXTEND.
+  // (Truncating stores default to Legal; without this `*out = (float)double_value` stored the raw 64-bit register.)
+  setTruncStoreAction(MVT::f64, MVT::f32, Expand);
+  setTruncStoreAction(MVT::f64, MVT::f16, Expand);
+  setTruncStoreAction(MVT::f32, MVT::f16, Expand);
+  setLoadExtAction(ISD::EXTLOAD, MVT::f64, MVT::f32, Expand);
+  setLoadExtAction(ISD::EXTLOAD, MVT::f64, MVT::f16, Expand);
+  setLoadExtAction(ISD::EXTLOAD, MVT::f32, MVT::f16, Expand);
   setOperationAction(ISD::ADD, MVT::i32, Legal);
   setOperationAction(ISD::ADD, MVT::i64, Legal);
   setOperationAction(ISD::SUB, MVT::i64, Legal);
