@@ -82,6 +82,8 @@ scope**, and CBC function pointers are deliberately not executable (`13-engine-c
 | 33  | `[33-native-escape-hatches-overview.md](33-native-escape-hatches-overview.md)` | One-page decisions and verified/unverified facts for docs 30–32. |
 | 34  | `[34-native-symbol-table.md](34-native-symbol-table.md)` | **Design.** Product-defined native symbols (native inputs, assembly, generated natives; hidden allowed) are reached by index into an address table in the host ELF: `ld.native`, longer CBC header, descriptor with the ABI in its magic, engine change E9. Replaces R2/R4 of doc 33. |
 | 35  | `[35-cjmp-engine-port.md](35-cjmp-engine-port.md)` | The CJMP-Engine (keels) built as one CBC image: every toolchain fix it needed (T1–T15), the toolchain issues that remain (X1–X18), every change to the engine and the SDK (E1–E13, S1–S4), numbers, what is and is not verified. Drivers in `cbc-stdlib-tests/cjmp-engine/`. |
+| 36  | `[36-port-fixes-review-and-redesign.md](36-port-fixes-review-and-redesign.md)` | Review of T1–T15 and the designs that fixed the incomplete ones: version scripts (D1), aliases and the native/bytecode invariant (D2), dead-code elimination with roots (D3), tests. |
+| 37  | `[37-cbc-linker-options.md](37-cbc-linker-options.md)` | **Design.** Which linker options act in a CBC link (image, deferred native link, run time), a verdict for every option, forwarding of `-soname`, `-z`, `--build-id`, `-rpath`, `-Bsymbolic`, `--exclude-libs`, `--dynamic-list`, dependent libraries, and the clang driver side. |
 
 
 

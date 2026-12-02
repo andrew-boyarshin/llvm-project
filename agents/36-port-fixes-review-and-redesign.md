@@ -111,7 +111,7 @@ two exemptions that exist today (`__cbc*`, `llvm.*`), and add the roots the defe
 Cost: one lookup per global (exact map hit) and a demangle only for names that reach an `extern "C++"` wildcard — avoid the
 current unconditional `demangle()` of every global (about 100 000 in the engine).
 
-**Step 3 — no silent ignoring.** Any option that the CBC link accepts but the deferred link does not see gets a warning at the point
+**Step 3 — no silent ignoring.** *(Generalized to every option, with forwarding, in `37-cbc-linker-options.md`.)* Any option that the CBC link accepts but the deferred link does not see gets a warning at the point
 of parsing: `--exclude-libs`, `--dynamic-list`, `-Bsymbolic*`, `-soname`, `--no-dependent-libraries`, `--export-dynamic-symbol` (user supplied).
 One table in `Driver.cpp` (`cbcIgnoredOptions`) so that implementing one later removes one line. This is the cheap half of X11/X12.
 
