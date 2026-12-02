@@ -89,8 +89,8 @@ struct CBCLinkResult {
   /// Ordered argv items (paths, --whole-archive/--no-whole-archive) for the
   /// deferred native link.
   llvm::SmallVector<std::string, 0> nativeForward;
-  /// Native symbols CBC code references by name (forced into the final link
-  /// with -u and exported from the DSO).
+  /// Native symbols of the product's native inputs that CBC code references; the link marks them for the native
+  /// table (agents/34). Internal: the wrap uses `natives`.
   llvm::SmallVector<std::string, 0> nativeSymbols;
   /// The product's native symbol table (agents/34): the symbols the image reaches with `ld.native #i`, in index
   /// order (sorted by name). The wrap emits `__cbc_natives` with exactly these, in this order.

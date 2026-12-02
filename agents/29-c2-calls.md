@@ -27,6 +27,7 @@ A call is "set up the machine state of a host C call, then transfer". The backen
   writer, `CBCCompiledMethod::NameRelocs`), `stackWords` the outgoing stack words of this call.
 * `call.c.indirect reg, stackWords` (`CallCIndirect`): a function pointer in a register.
 * `ld.fnptr dst, @name`: the trampoline address of a function of the image, or the resolver's value of a foreign one.
+* `ld.native dst, #i` (`RegSymGroup` selector 5, `agents/34`): the address of entry *i* of the host ELF's native table, for a function or a variable that the product itself defines (native inputs, the partition's `__cbc_nat.*` functions and `__cbc_shared.*` slots). A call to such a function is `ld.native` followed by `call.c.indirect`.
 
 No method references, FOREIGN definitions, signatures or `Location` lists are written for C calls; every method
 definition carries the shared `FUNCTIONAL(0 params, I64)` term and, for exports, the `EXPORTED` flag (`0x8000`). The

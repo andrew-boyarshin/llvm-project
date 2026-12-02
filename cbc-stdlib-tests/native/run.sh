@@ -68,6 +68,30 @@ for v in oldhost badhash nocount oldimage; do
   { ./ht_$v > err 2>&1; } 2>/dev/null; rc=$?
   if [[ $rc -ne 0 ]] && grep -q "does not match its host ELF\|older toolchain" err; then echo "PASS stale-$v-clean-error"; else echo "FAIL stale-$v-clean-error (rc=$rc)"; cat err; fail=1; fi
 done
+# the table: native comparator through qsort, native data written by both sides, an archive member pulled by the
+# table's strong reference only (no -u), for default and hidden visibility of the native part
+for vis in default hidden; do
+  $CLANG -fno-cbc -fPIC -O1 -fvisibility=$vis -c "$HERE/table_native.c" -o tn_$vis.o
+  $CLANG -fno-cbc -fPIC -O1 -fvisibility=$vis -c "$HERE/table_archive.c" -o ta_$vis.o
+  rm -f libta_$vis.a; "$PREFIX/bin/llvm-ar" rc libta_$vis.a ta_$vis.o
+  for O in -O0 -O2; do
+    $CLANG -fcbc $O "$HERE/table_main.c" tn_$vis.o libta_$vis.a -o tt_$vis$O > err 2>&1
+    check "table-$vis$O" 0 ./tt_$vis$O
+  done
+done
+check table-hidden-not-in-dynsym 0 bash -c "! $PREFIX/bin/llvm-nm -D --defined-only tt_hidden-O2 | grep -q 'nat_'"
+# a Level 1 product exports neither __cbc_nat.* nor the shared-variable slots
+$CLANG -fcbc -O1 -fvisibility=default -shared -fPIC -Dmain=l1_main "$HERE/l1_native.c" -o libl1n.so > err 2>&1
+$CLANG -fcbc -O1 -fvisibility=default -shared -fPIC -Dmain=l1_main "$HERE/l1_shared.c" -o libl1s.so >> err 2>&1
+check level1-no-internal-dynsyms 0 bash -c "test -f libl1n.so && test -f libl1s.so && ! $PREFIX/bin/llvm-nm -D --defined-only libl1n.so libl1s.so | grep -q '__cbc_nat\\.\\|__cbc_shared\\.'"
+# a host ELF whose native table differs from the CBC image it is paired with is incompatible (remote CBC)
+$CLANG -fcbc -O1 -fvisibility=default -shared -fPIC "$HERE/table_remote_a.c" hidden_table.o -Wl,--cbc-host-only -Wl,--cbc-emit=ra.cbc -o libra.so > err 2>&1
+$CLANG -fcbc -O1 -fvisibility=default -shared -fPIC "$HERE/table_remote_b.c" hidden_table.o -Wl,--cbc-host-only -Wl,--cbc-emit=rb.cbc -o librb.so >> err 2>&1
+if [[ -f libra.so && -f librb.so ]]; then
+  gcc -O1 "$HERE/../standalone/main_remote.c" -o remote_t -ldl -L"$CANGJIE_HOME/tools/lib" -lcbcengine -Wl,-rpath,"$CANGJIE_HOME/tools/lib" > err2 2>&1
+  check table-remote-paired 0 bash -c "./remote_t ./libra.so ./ra.cbc | tail -1 | grep -q '^OK$'"
+  check table-remote-reordered-incompatible 0 bash -c "! ./remote_t ./libra.so ./rb.cbc 2>&1 | tail -1 | grep -q '^OK$'"
+else echo "FAIL table-remote-build"; cat err; fail=1; fi
 # 4. native code referencing CBC data (R3) and a native main (R5)
 $CLANG -fcbc -c "$HERE/data_ref.S" -o data_ref.o
 $CLANG -fcbc "$HERE/main4.c" data_ref.o -o t6 > err 2>&1

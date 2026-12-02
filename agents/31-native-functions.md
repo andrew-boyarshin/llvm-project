@@ -247,7 +247,7 @@ partitions with a hash suffix); do not call `splitModule` itself: its partitioni
 
 | Item | Treatment |
 |---|---|
-| native function `f` called from C | CBC-facing symbol: `f` if its visibility is default (public API), else alias `__cbc_nat.f` with default visibility defined in N; the declaration in C is renamed accordingly. Internal functions get a module-unique suffix (the IR linker already uniques colliding internals as `f.N`) |
+| native function `f` called from C | CBC-facing symbol: `f` if its visibility is default (public API, reached by name), else `__cbc_nat.f` defined in N with **hidden** visibility and reached through the host's native table (`agents/34`: `ld.native`, no `dlsym`, not in `.dynsym`); the declaration in C is renamed accordingly. Internal functions get a module-unique suffix (the IR linker already uniques colliding internals as `f.N`) |
 | CBC function `g` called from N | declaration in N; the wrap defines the stub under the **same name** (hidden ELF visibility unless `g` is default-visible). `"cbc-export"` set on `g`. |
 | address of `g` in N | the stub address; `g` marked `addressTaken` so `FNPTR64` in the image also stores the stub (existing mechanism) |
 | address of native `f` in C | `ld.fnptr` of the AOT name above |
@@ -431,7 +431,7 @@ channel from code generation:
 
 * A variable used by both sides stays in the image of C (`P.Shared` in `CBCPartition.cpp`).
 * Module N defines, for each shared variable `g`, a default-visibility slot
-  `ptr @__cbc_shared.g = null` (default visibility so `dlsym` finds it); every use of `g` in N becomes
+  `ptr @__cbc_shared.g = null` (hidden visibility; CBC reaches the slot through the native table, `agents/34`); every use of `g` in N becomes
   `load ptr, @__cbc_shared.g`.
 * Module C declares the slot as native data (the existing `llvm.cbc.native.addr` path) and a synthesized
   internal function `__cbc_native_bind` stores `&g` into it. It is entered **first** in `llvm.global_ctors`

@@ -109,6 +109,8 @@ def cbc_native_remarks: FF<"cbc-native-remarks">,
   HelpText<"With --cbc: report native functions, clones and native-to-bytecode calls (-Rcbc-native)">;
 def cbc_print_exports: FF<"cbc-print-exports">,
   HelpText<"With --cbc: print the CBC functions that get a native-to-CBC stub">;
+def cbc_print_natives: FF<"cbc-print-natives">,
+  HelpText<"With --cbc: print the product's native symbol table (agents/34): index and name">;
 defm cbc_emit: EEq<"cbc-emit", "With --cbc: also write the CBC image to <file>">;
 defm cbc_save_native: EEq<"cbc-save-native", "With --cbc: write the native part as <prefix>.ll and <prefix>.o (debugging)">;
 def no_native_validation: FF<"no-native-validation">,

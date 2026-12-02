@@ -7,6 +7,8 @@ Existing documents live in `agents/` (e.g. `agents/24-lld-integration.md`,
 `agents/25-cbc-native-libraries.md`, `agents/26-cbc-as-native-flavor.md`,
 `agents/29-c2-calls.md`) and are cited as `agents/NN`.
 
+**Update (agents/34, 2026-12-02):** CBC no longer reaches the product's native symbols by `dlsym`. Rule R1 below is superseded: a native symbol that CBC uses is reached through the host ELF's native table (`ld.native #i`), whatever its visibility, so `.hidden` assembly symbols and `-fvisibility=hidden` natives work and the error "is referenced from CBC code but is hidden" is gone. The deferred link no longer passes `-u` or `--export-dynamic-symbol` for these symbols: the table's strong references pull archive members and the product exports only what its own symbol visibility says. Text below that speaks of `dlsym`, `exportDynamic`, `-u` and the hidden-symbol thunks (§9) describes the earlier design.
+
 ## 0. Problem and verified current behaviour
 
 A CBC product is always a host ELF (DSO or PIE) that embeds the `.cbc` blob
@@ -165,7 +167,7 @@ run time, so add the test in §8 (archive member order).
 
 | # | Situation | Action |
 |---|---|---|
-| **R1** | symbol used (declared and referenced) in the CBC composite, and in `∪Def(native)` | It is a **native symbol**: unchanged CBC treatment (AOT call / AOT data by linkage name via `dlsym` on the wrap's handle, `agents/01`). Require `STV_DEFAULT`; add to `exportDynamic` (needed for `-shared` when `-fvisibility=hidden`-style link options apply; harmless otherwise). `STV_HIDDEN`/`INTERNAL`: **error** `native symbol 'f' (asm.o) is referenced from CBC code but is hidden; remove '.hidden' or mark it .globl default`. A thunk-based workaround is §9 (optional). |
+| **R1** | symbol used (declared and referenced) in the CBC composite, and in `∪Def(native)` | It is a **native symbol of the product**: marked `"cbc-native-slot"`, numbered by `CBCNativeTable` and reached with `ld.native #i` (`agents/34`). Any visibility works (`STV_HIDDEN` too). TLS symbols and Android ifuncs are still errors. *(Earlier design: `dlsym` by name, `STV_DEFAULT` required, `-u` and `--export-dynamic-symbol`.)* |
 | **R2** | symbol in `∪Und(native)` and **defined as a CBC function** in the composite | Force an N2C stub export: set function attribute `"cbc-export"` on the definition. The writer (`CBCFileWriter`, today: `__cbc_lib_start`, default-visibility externals, address-taken) treats `"cbc-export"` as a fourth criterion. The stub's ELF symbol is `STV_HIDDEN` when the CBC function is not default-visibility (static resolution inside the product is enough), otherwise default. |
 | **R3** | symbol in `∪Und(native)` and defined as a CBC **global variable** | **Error** `native object 'x.o' references CBC data 'g'; CBC globals have no ELF address. Pass a pointer, or define 'g' on the native side.` Level 1 (§31 §6) has an image-relative scheme for *compiled* native code; hand-written assembly cannot use it. |
 | **R4** | symbol in `∪Und(native)`, no CBC definition | ordinary: resolved by the final link against `-l` libraries / libc. |

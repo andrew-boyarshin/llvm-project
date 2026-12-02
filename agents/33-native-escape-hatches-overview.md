@@ -88,9 +88,9 @@ IDs are stable names for this list. "Effort" is a rough size: S ≈ a day or les
 | ID | Item | Doc | Effort | Priority |
 |---|---|---|---|---|
 | R1 | `-fcbc-outline-asm` / region outlining so `main` and entry code can use unsupported constructs | 32 §10.1, §3.1 | L | high |
-| R2 | Native symbol table in the engine (no `dlsym`) | 30 §9 | M (engine change) | medium |
+| R2 | Native symbol table in the engine (no `dlsym`) | 30 §9 | M (engine change) | **done** (agents/34, S1–S3) |
 | R3 | arm64 native→bytecode calls with stack arguments | 30 §11 | — | **closed: was a test bug, works** |
-| R4 | Hidden-symbol thunks | 30 §9 | S | excluded by decision |
+| R4 | Hidden-symbol thunks | 30 §9 | S | unnecessary: closed by R2 (agents/34) |
 | R5 | Mode consistency check across files | 31 §4.3 | — | **done** |
 | R6 | `"cbc-src"` so a link-time list can match header-defined functions | 31 §13.2 | S | low–medium |
 | R7 | Sema reads the mode list | 31 §14 | — | **done** |
@@ -136,6 +136,8 @@ region; allocas live across the boundary (must be passed by pointer, which `Code
 for `stdarg-1/2`, `va-arg-5`, `cdivchkld` go away; add `auto_main_asm.c` (today it asserts the error).
 
 ### R2 — native symbol table instead of `dlsym`
+
+**Done (2026-12-02), as designed in `34-native-symbol-table.md`:** `ld.native`, the 65-byte header, the new host descriptor and `__cbc_natives`; hidden native functions and data work; `__cbc_nat.*` and the shared-variable slots are hidden and no longer in `.dynsym`. The text below is the original proposal.
 
 *Direction.* This is about **CBC calling native functions**. It is the opposite direction from the "exported
 functions with addresses to C2I thunks" list, which already exists: `__cbc_exported_handles` and the trampoline table in

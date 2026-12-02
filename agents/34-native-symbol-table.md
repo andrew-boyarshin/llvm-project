@@ -1,6 +1,6 @@
 # 34. Native symbol table: CBC reaches product-defined native symbols by index
 
-Status: **S1 and S2 implemented** (2026-12-02): engine opcode, 65-byte header, new descriptor and bind check; marking, `CBCNativeTable`, `ld.native`, the data helper, writer, wrap and the `__cbc_natives` table. **S3 is not done**: `-u` and `--export-dynamic-symbol` are still passed and `__cbc_nat.*`/slots are still default-visibility, so nothing leaves `.dynsym` yet except what was never there (hidden natives). Verified on x86-64 (all suites) and on the arm64 phone (`run-android.sh`). The text below is the design; deviations are in §6. It replaces R2 of
+Status: **S1 and S2 implemented** (2026-12-02): engine opcode, 65-byte header, new descriptor and bind check; marking, `CBCNativeTable`, `ld.native`, the data helper, writer, wrap and the `__cbc_natives` table. **S3 and S4 are implemented too** (`-u` and `--export-dynamic-symbol` are gone; `__cbc_nat.*` and the slots are hidden). Verified on x86-64 (all suites, the engine's unit tests) and on the arm64 phone (`run-android.sh`). The text below is the design; deviations are in §6.1, answers to the open questions in §9. It replaces R2 of
 `33-native-escape-hatches-overview.md` §5 (which proposed a `{name, address}` table) and makes R4 (hidden-symbol thunks)
 unnecessary. It needs one engine change (E9): one new instruction, a longer image header, and a new host descriptor.
 
@@ -209,9 +209,7 @@ Linking:
   `-u`;
 * `hidden` definitions bind with `R_*_RELATIVE`; the partition's `__cbc_nat.*` and the slots can be made `hidden` and are no longer passed to `--export-dynamic-symbol`;
 * symbols the product exports for other reasons stay default-visibility.
-* **Which table symbols stay in `.dynsym` (S3).** The deferred link does not see the version script (doc 36 D1 step 4 is not done), so S3 keeps
-  `--export-dynamic-symbol` for a table symbol exactly when it is default-visibility and `VersionScriptMatcher::classify` (doc 36 D1, T11) does not make it local; every other table symbol is
-  reached through `__cbc_natives` only. Without a script, a default-visibility native symbol stays exported as today.
+* **Which table symbols stay in `.dynsym` (S3).** None are added: the deferred link passes no `--export-dynamic-symbol` and no `-u` for table symbols. A native symbol that the product exports is exported because its own object says so (default visibility in a shared product, `-rdynamic` for the executable wrap, which the wrap always passes). The deferred link does not see the version script (doc 36 D1 step 4 is not done), so a script cannot hide a default-visibility symbol of a native input; that was also true before this design.
 * the final link line keeps `--no-as-needed`, the library list and `-z nodelete` (they exist for the by-name path and the trampoline table).
 
 ### 3.7 Backend and link
@@ -247,7 +245,8 @@ Linking:
 | Remote CBC (`--cbc-host-only` ELF) | pairs by exports | pairs by exports **and** the native list; a different list, or a host with another descriptor magic, is `CBC_INCOMPATIBLE_HOST` |
 | Old `.cbc` images and old host ELFs | | not loadable; rebuild (breaking changes are free) |
 | Call to a table function | `call.c @name` (decided at rewrite) | `ld.native` + `call.c.indirect` (range check on each call) |
-| Image size | name per call (7 bytes) | 3 bytes for the load, plus 2 for the indirect call; names appear once |
+| Image size | `call.c @name`: 7 bytes per call | `ld.native` 3 bytes + `call.c.indirect` 3 bytes, but the load is shared: 500 calls of one native function took 4 bytes less per call (18 225 against 20 225 bytes), because the address stays in a register; names appear once in the header list |
+| Cost per call | resolved at rewrite time | no measurable difference: a native leaf called 20 million times took 230 ns per call both ways (x86-64, debug engine) |
 
 ### 4.1 What this design does not change
 
@@ -273,10 +272,10 @@ Linking:
 
 | Step | What | Engine | Result |
 |---|---|---|---|
-| S1 | E9 engine part: header constant 65 (and the `poolOffset` check), `LoadNative`, the new descriptor, bind check. Test with a hand-made image and a hand-made table. | yes | the engine runs `ld.native` |
-| S2 | Backend, writer and wrap: marking, `CBCNativeTable`, `LD_NATIVE`, new header, intrinsic for data, new descriptor, table. Every existing test image is regenerated. | no | product natives go through the table; hidden natives work |
-| S3 | Drop `-u` / `--export-dynamic-symbol` for these symbols; make `__cbc_nat.*` and the slots `hidden`. | no | `.dynsym` shrinks |
-| S4 | Documentation: 29, 30 (R1/R2), 31 §5, 33, `13` E9, `cbc-engine/agents/c2_calls.md`. | no | |
+| S1 | **Done.** E9 engine part: header constant 65 (and the `poolOffset` check), `LoadNative`, the new descriptor, bind check. Test with a hand-made image and a hand-made table. | yes | the engine runs `ld.native` |
+| S2 | **Done.** Backend, writer and wrap: marking, `CBCNativeTable`, `LD_NATIVE`, new header, intrinsic for data, new descriptor, table. Every existing test image is regenerated. | no | product natives go through the table; hidden natives work |
+| S3 | Drop `-u` / `--export-dynamic-symbol` for these symbols; make `__cbc_nat.*` and the slots `hidden`. | no | `.dynsym` shrinks. **Done.** |
+| S4 | **Done.** Documentation: 29, 30 (R1/R2), 31 §5, 33, `13` E9, `cbc-engine/agents/c2_calls.md`, `cbc_file_format.md`. | no | |
 
 ### 6.1 What the implementation did differently
 
@@ -285,8 +284,11 @@ Linking:
 * **No new machine instruction.** `LD_FNPTR` is encoded as `ld.native` when its function has `cbc-native-idx`.
 * **Marking.** `CBCLink.cpp` marks `nativeSymbols`, and every declaration named `__cbc_nat.*` or `__cbc_shared.*`, before codegen; `CBCLinkResult::natives` is read back from `!cbc.natives` after codegen.
 * **The wrap fails cleanly.** `__cbc_embed_load` now checks the status of `engine_load()` and aborts with a message (`dprintf`); it used to call the unbound trampoline and crash.
-* **Interposition.** A table entry for a *default-visibility* native symbol is a dynamic `R_*_64` relocation against a preemptible symbol, so another library or the executable that defines the same name would win. Hidden symbols and the partition's `__cbc_nat.*`/slots (after S3) are not affected. Before this change `dlsym` of the host handle found the product's own symbol first.
+* **Interposition.** A table entry for a *default-visibility* native symbol of a shared product is a dynamic `R_*_64` relocation against a preemptible symbol, so another library or the executable that defines the same name would win. Hidden symbols and the partition's `__cbc_nat.*`/slots (hidden since S3) are not affected. Before this change `dlsym` of the host handle found the product's own symbol first.
 * **ifunc.** A native ifunc used from CBC is now bound through an `IRELATIVE` relocation: its resolver runs when relocations are processed (as in a native link), not at the first `dlsym`. `auto_ifunc.c` needed `__builtin_cpu_init()` in its resolver for that reason; the same source fails when built natively.
+* **S3.** The wrap passes no `-u` and no `--export-dynamic-symbol` for table symbols (the executable wrap too); `CBCLink.cpp` no longer prunes `nativeSymbols` after O2 (the table lists only used symbols), and `nativeSymbols` is only the list of names to mark. `CBCPartition.cpp` makes the `__cbc_nat.*` functions, the renamed ifuncs and the slots hidden. `--cbc-print-natives` prints the table (`cbc-native: #i name`), which is what `lld/test/ELF/cbc-native-table.ll` checks.
+* **A latent bug found by the lit test.** `CBCLowerGlobals` returned early in a module that defines no variable, before it replaced the uses of external variables (a minimal IR module crashed in ISel). The replacement now also runs in that case.
+* **No `llvm/test/CodeGen/CBC/native-table.ll`.** Bare `llc` aborts in ISel on any function address or call of a marked function (non-ELF triple, `shouldAssumeDSOLocal`; the X17 caveat of doc 36). The table is tested through the real link instead: `lld/test/ELF/cbc-native-table.ll`.
 * **Tests that changed.** The "hidden native symbol" error is gone (`native/run.sh` `hidden-native-*`, `lld/test/ELF/cbc-native-input.s`); `native/hidden_table.{S,c}` covers hidden functions and data, address-taken calls, `-O0/-O1/-O2`, no name in `.dynsym`, `ld.native` in the image, and the four clean-error cases (old host magic, bad `natives_hash`, bad `native_count`, old 57-byte image). `run-android.sh` runs `hidden_table` on the phone. `standalone/run.sh` and `abi-parity/run.sh` had a stale default prefix.
 * **Unit tests.** `cbc-engine/test/ld_native_test.cpp` (disassembly of `ld.native`, the descriptor layout) compiles but was **not run**: the engine's test binary is built only by `build.py --run-tests`, which `cbc-engine/AGENTS.md` forbids calling directly.
 
@@ -304,7 +306,9 @@ Linking:
 | a stale image (57-byte header, `poolOffset` 57) and a stale host (old descriptor magic) | clean error, `CBC_INCOMPATIBLE_HOST` |
 | `extract_cbc.py` / `cbc_stats.py` on a new image | tools updated |
 | `standalone/run.sh`, `abi-parity/run.sh`, `run-android.sh` | regression |
-| lit: `llvm/test/CodeGen/CBC/native-table.ll`, `lld/test/ELF/cbc-native-table.ll` | metadata, indices, encoding, table, `hidden` |
+| lit: `lld/test/ELF/cbc-native-table.ll` (`llvm/test/CodeGen/CBC/native-table.ll` is not possible with bare `llc`, §6.1) | marking, numbering (sorted, only used symbols), partition names, no table without natives |
+
+Every row of this table is implemented in `cbc-stdlib-tests` (`native/run.sh`, `standalone`, `abi-parity`, `run-android.sh`) or in `lld/test/ELF`, and the engine's `test/ld_native_test.cpp`; the size row is measured in §4.
 | size of an image with native inputs before and after | measure the claim in §4 |
 
 ## 8. Risks
@@ -321,9 +325,9 @@ Linking:
 
 | # | Question | Leaning |
 |---|---|---|
-| Q3 | Should `ld.fnptr @name` also accept table symbols by name (keeping one load instruction)? | no: the name is not in the pool of a product symbol that is hidden |
-| Q1 | Can `__cbc_shared.<g>` slots be `hidden`? They are filled by `__cbc_native_bind`, a priority-0 constructor of the product, and referenced by the ELF linker | yes; verify in S3 |
-| Q2 | Native-owned data that is written by CBC and read by native code, with copy relocations in a PIE | table entry is the address, so copy relocations do not matter; test |
+| Q3 | Should `ld.fnptr @name` also accept table symbols by name (keeping one load instruction)? | no: the name is not in the pool of a product symbol that is hidden. **Decided: no.** |
+| Q1 | Can `__cbc_shared.<g>` slots be `hidden`? They are filled by `__cbc_native_bind`, a priority-0 constructor of the product, and referenced by the ELF linker | yes. **Answered (S3):** they are hidden; `l1_shared*` pass, `.dynsym` has none |
+| Q2 | Native-owned data that is written by CBC and read by native code, with copy relocations in a PIE | table entry is the address, so copy relocations do not matter; test. **Answered:** `native/table_main.c` in a PIE executable (native writes, CBC reads and writes, native reads), default and hidden visibility |
 
 ## 10. Effect on other documents
 
@@ -336,4 +340,4 @@ Linking:
 | `13-engine-changes.md` | E9 |
 | `cbc-engine/agents/c2_calls.md` §4, §6.1, §6.2, §10 | instruction, resolution, descriptor (magic carries the ABI), header |
 | `cbc-engine/agents/cbc_file_format.md` §2 | 65-byte header, magic version unchanged |
-| `cbc-stdlib-tests/remaining-issues.md` | hidden-symbol limitation removed |
+| `cbc-stdlib-tests/remaining-issues.md` | nothing to remove: it lists no hidden-symbol limitation |

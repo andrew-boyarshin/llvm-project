@@ -36,6 +36,7 @@ refer to the `cbc` branch unless noted.
 | **E6** | new instruction `CallIndirect reg` (`RegGroup` selector 9): `FunctionDescriptors::Lookup` hit → `DIRECT_CALL_2I`; miss → `DIRECT_CALL_2C`; null raises `NoneValueException` | ~40 lines | every dispatcher, every index-backed function pointer, the dispatcher calling convention and the trampoline budget |
 | **E7** | `engine_i2c_call` (x86-64) sets `al = 8` before every native call (§10) | 1 instruction | the redirection of floating-point variadic native calls to `v*` variants (`printf("%f")` becomes a plain native call) |
 | **E8** | untyped memory in the frame, `lea.frame`, runtime `alloca` / `stacksave` / `stackrestore`, freeing on return and unwind, `ld.fcb` (§11) | frame layout, five `RegGroup` selectors, shadow-stack runtime | the compiler-managed shadow stack, the reserved `IR13`, the startup `mmap`, the landing-pad reload of a stack pointer |
+| **E9** | new instruction `ld.native dst, #i` (`RegSymGroup` selector 5): the address of entry *i* of the host ELF's native table; the image header grows to 65 bytes (`nativeNames`, `nativeCount`); the host descriptor `__cbc_host` is 56 bytes and its magic carries the host ABI version (§14) | ~120 lines | `dlsym` of the product's own native symbols, `-u` / `--export-dynamic-symbol` for them, the "hidden native symbol" restriction |
 
 **Native→CBC is in scope** via N2C stubs (`engine_enter_via_n2c`, `engine_load_buffer`).
 A CBC function pointer is the stub address; native code can `call` it. Remaining
@@ -884,3 +885,23 @@ than "structs over 16 bytes".
 * `cbc-intrinsics.cbc` is written by `cbc_compiler`'s encoder, which does not yet write the
   `untypedMemSize` / `usesAlloca` fields, so the engine cannot load it. Until the Scala
   encoder is updated, no image runs on the rebased engine unmodified (see the engine plan, §18).
+
+---
+
+## 14. E9 — the host's native table (`ld.native`)
+
+Design and decisions: `34-native-symbol-table.md`. Engine side only; status **implemented** (cbc-engine `ab81c364`).
+
+| Piece | Change |
+|---|---|
+| `src/cbc/isa_opcodes.h` | `RegSymGroup` selector 5 (`Unused2`) is `LoadNative`; LLVM's `CBCOpcodes.h` is regenerated from it with `tools/gen_cbc_opcodes.py` |
+| `isa_parser.*`, `isa_disasm.cpp`, `tools/isa-scan` | `LoadNative(IReg dst, uint32_t index)`; the disassembler prints `ld.native IR5, #3` |
+| `isa_rewriter.cpp` | `LoadNative` emits `MovImm dst, host->natives[i]`; an index outside the table or a null entry is a rewrite failure that names the index |
+| `engine/image/cbc_file.h`, `engine.cpp` | header 65 bytes: `nativeNames` (s32 string offset, −1 none) and `nativeCount` (u32) after `coverageId`; `POOL_OFFSET_ADJUSTMENT` is 65; an image whose `poolOffset` is not 65 is rejected with a message (no compatibility with the 57-byte layout) |
+| `interpreter/trampolines.h` | `HostDescriptor`, 56 bytes: `magic` ('C' 'B' 'H' + ABI version), `stride`, `trampolines`, `handles`, `natives`, `count`, `nativeCount`, `exportsHash`, `nativesHash` |
+| `runtimesupport/impl/entrypoint.cpp` `BindBuffer` | splits the image's NUL-separated native list, checks the magic, `count`, `nativeCount` and both FNV-1a hashes against the host, keeps `host->natives` in the `CbcFile`; any mismatch is `CBC_INCOMPATIBLE_HOST` (also when the image has natives and the host has no table) |
+| `tools/extract_cbc.py`, `tools/cbc_stats.py` | header 65 |
+
+*Compatibility.* None, by decision: old images and old host ELFs are rejected (stale `poolOffset`, old descriptor magic `CBCH`).
+*Compiler impact.* The writer emits the 65-byte header and the native list; the wrap emits `__cbc_natives` and the new descriptor (`lld/CBC/CBCWrap.cpp`).
+*Tests.* `test/ld_native_test.cpp` (disassembly, descriptor layout); end to end in the LLVM repository: `cbc-stdlib-tests/native/run.sh` (`hidden-table*`, `table-*`, `stale-*`), `run-android.sh` (`nat_hidden`).

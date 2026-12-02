@@ -535,13 +535,9 @@ bool emitSharedWrap(StringRef outputPath, const CBCLinkResult &result,
     push(Obj);
   for (const std::string &Item : result.nativeForward)
     push(Item);
-  // CBC code reaches native symbols by name (dlsym), not through a relocation:
-  // -u pulls archive members, the dynamic symbol makes dlsym succeed.
-  for (const std::string &Sym : result.nativeSymbols) {
-    push("-u");
-    push(Sym);
-    push("--export-dynamic-symbol=" + Sym);
-  }
+  // CBC code reaches the product's native symbols through __cbc_natives (agents/34): every entry is a strong
+  // reference in the wrap object, which pulls the archive member that defines it, and nothing needs a dynamic
+  // symbol. What the product exports is decided by the visibility of its own symbols.
   for (StringRef Dir : hostSearchPaths) {
     if (Dir.empty())
       continue;
@@ -618,8 +614,6 @@ bool emitExecutableWrap(StringRef outputPath, const CBCLinkResult &result,
     else
       push(Item);
   }
-  for (const std::string &Sym : result.nativeSymbols)
-    push("-Wl,-u," + Sym);
   for (StringRef Dir : hostSearchPaths) {
     if (Dir.empty())
       continue;

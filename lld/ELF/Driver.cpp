@@ -1597,6 +1597,7 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
   ctx.arg.cbcEmit = args.getLastArgValue(OPT_cbc_emit);
   ctx.arg.cbcSaveNative = args.getLastArgValue(OPT_cbc_save_native);
   ctx.arg.cbcPrintExports = args.hasArg(OPT_cbc_print_exports);
+  ctx.arg.cbcPrintNatives = args.hasArg(OPT_cbc_print_natives);
   ctx.arg.cbcPrintPartition = args.hasArg(OPT_cbc_print_partition);
   ctx.arg.cbcFallback = args.getLastArgValue(OPT_cbc_fallback);
   ctx.arg.cbcNoWarnNativeHot = args.hasArg(OPT_no_cbc_warn_native_hot);
@@ -3607,6 +3608,9 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
         Msg(ctx) << "cbc-export: " << E.name
                  << (E.defaultVis ? " default" : " hidden")
                  << (E.addressTaken ? " address-taken" : "");
+    if (ctx.arg.cbcPrintNatives)
+      for (const auto &It : llvm::enumerate(Result.natives))
+        Msg(ctx) << "cbc-native: #" << It.index() << " " << It.value();
     if (!ctx.arg.cbcEmit.empty()) {
       std::error_code EC;
       raw_fd_ostream CbcOut(ctx.arg.cbcEmit, EC, sys::fs::OF_None);

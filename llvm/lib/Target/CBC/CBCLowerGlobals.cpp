@@ -371,6 +371,37 @@ bool CBCLowerGlobalsLegacy::runOnModule(Module &M) {
     NativeAddr[&GV] = dlsymHelper(M, GV.getName(), Cache);
   }
 
+  // Uses of external variables become calls of their address helpers. (Also needed in a module that defines no
+  // variable of its own, where the image layout below has nothing to do.)
+  auto ReplaceNativeAddr = [&]() {
+    for (auto &NA : NativeAddr) {
+      GlobalVariable *GV = NA.first;
+      Function *Helper = NA.second;
+      SmallVector<Constant *, 1> One{GV};
+      convertUsersOfConstantsToInstructions(One);
+      SmallVector<User *, 8> Users(GV->users());
+      for (User *U : Users) {
+        auto *I = dyn_cast<Instruction>(U);
+        if (!I)
+          report_fatal_error("CBC native data is used outside a function");
+        // A PHI operand is materialized at the end of its incoming block; code before a PHI is invalid IR.
+        if (auto *PN = dyn_cast<PHINode>(I)) {
+          for (unsigned Op = 0; Op != PN->getNumIncomingValues(); ++Op) {
+            if (PN->getIncomingValue(Op) != GV)
+              continue;
+            IRBuilder<> PB(PN->getIncomingBlock(Op)->getTerminator());
+            PN->setIncomingValue(Op, PB.CreateCall(Helper));
+          }
+          continue;
+        }
+        IRBuilder<> B(I);
+        I->replaceUsesOfWith(GV, B.CreateCall(Helper));
+      }
+      GV->eraseFromParent();
+    }
+
+  };
+
   // No fence opcode: rewrite fence to seq_cst fetch-add 0 on a dummy image
   // word so ISel emits AtomicFetchAdd on $cbc:A64.v.
   {
@@ -450,8 +481,10 @@ bool CBCLowerGlobalsLegacy::runOnModule(Module &M) {
     P.Initialized = !GV.getInitializer()->isNullValue();
     Items.push_back(P);
   }
-  if (Items.empty())
-    return false;
+  if (Items.empty()) {
+    ReplaceNativeAddr();
+    return true;
+  }
 
   llvm::stable_sort(Items, [](const Placed &A, const Placed &B) {
     if (A.Initialized != B.Initialized)
@@ -648,31 +681,7 @@ bool CBCLowerGlobalsLegacy::runOnModule(Module &M) {
     P.GV->eraseFromParent();
   }
 
-  for (auto &NA : NativeAddr) {
-    GlobalVariable *GV = NA.first;
-    Function *Helper = NA.second;
-    SmallVector<Constant *, 1> One{GV};
-    convertUsersOfConstantsToInstructions(One);
-    SmallVector<User *, 8> Users(GV->users());
-    for (User *U : Users) {
-      auto *I = dyn_cast<Instruction>(U);
-      if (!I)
-        report_fatal_error("CBC native data is used outside a function");
-      // A PHI operand is materialized at the end of its incoming block; code before a PHI is invalid IR.
-      if (auto *PN = dyn_cast<PHINode>(I)) {
-        for (unsigned Op = 0; Op != PN->getNumIncomingValues(); ++Op) {
-          if (PN->getIncomingValue(Op) != GV)
-            continue;
-          IRBuilder<> PB(PN->getIncomingBlock(Op)->getTerminator());
-          PN->setIncomingValue(Op, PB.CreateCall(Helper));
-        }
-        continue;
-      }
-      IRBuilder<> B(I);
-      I->replaceUsesOfWith(GV, B.CreateCall(Helper));
-    }
-    GV->eraseFromParent();
-  }
+  ReplaceNativeAddr();
 
   NamedMDNode *MD = M.getOrInsertNamedMetadata("cbc.image");
   MD->addOperand(MDNode::get(

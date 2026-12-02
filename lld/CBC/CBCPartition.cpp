@@ -736,6 +736,16 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
   };
   N = CloneModule(C, VMap, Keep);
 
+  // The names the bytecode side uses for native functions are reached through the host's native table (agents/34),
+  // so they need no dynamic symbol: hide them. A native function that kept its own plain name is the product's API
+  // and stays as it is.
+  for (Function *F : P.Native)
+    if (F->getName().starts_with("__cbc_nat."))
+      cast<Function>(VMap[F])->setVisibility(GlobalValue::HiddenVisibility);
+  for (GlobalIFunc &GI : N->ifuncs())
+    if (GI.getName().starts_with("__cbc_nat."))
+      GI.setVisibility(GlobalValue::HiddenVisibility);
+
   // Hosts: clones and internal constants are private to N.
   for (Function *F : P.Clones) {
     auto *NF = cast<Function>(VMap[F]);
@@ -796,6 +806,7 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
       auto *NSlot = new GlobalVariable(
           *N, PtrTy, false, GlobalValue::ExternalLinkage,
           Constant::getNullValue(PtrTy), SlotName);
+      NSlot->setVisibility(GlobalValue::HiddenVisibility); // reached through the native table
       auto *NG = cast<GlobalVariable>(VMap[G]);
       SmallVector<Constant *, 1> One{NG};
       convertUsersOfConstantsToInstructions(One);

@@ -372,12 +372,8 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
       PB.buildPerModuleDefaultPipeline(OptimizationLevel::O2);
   MPM.run(*Composite, MAM);
 
-  // R1 re-evaluated after O2 (agents/30 §4.2): drop native symbols that no
-  // CBC code references any more.
-  llvm::erase_if(out.nativeSymbols, [&](const std::string &Name) {
-    GlobalValue *GV = Composite->getNamedValue(Name);
-    return !GV || GV->use_empty();
-  });
+  // (Native symbols that no CBC code references any more after O2 need no pruning: the table lists only used ones,
+  // CBCNativeTable.)
 
   // agents/34: every declaration the link resolved against a native part of the product (native inputs, the
   // partition's generated natives and shared-variable slots) is reached through the host's native table. The backend
