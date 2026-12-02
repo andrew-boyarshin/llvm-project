@@ -1,6 +1,6 @@
 # 37. Linker options in a CBC link: which ones act, where, and how they get there
 
-Status: **design** (2026-12-03). Nothing of this is implemented except what is marked as such. It generalizes the warnings of
+Status: **implemented** (P1–P6, 2026-12-03; §11 lists what changed against the design and what is not done). It generalizes the warnings of
 `36-port-fixes-review-and-redesign.md` D1 (which only *report* four options) into a rule for every option, and it is the plan
 for `35-cjmp-engine-port.md` X8, X10, X11 and X12. Paths are relative to `llvm-project-upstream`.
 
@@ -321,3 +321,27 @@ P1 and P2 are independent of the rest and remove the "build succeeds, product is
 | `36-port-fixes-review-and-redesign.md` | D1 step 3's "reported as ignored" is replaced by the verdict table (P1) |
 | `34-native-symbol-table.md` | the interposition caveat points to `-Bsymbolic` (§4.3) |
 | `24-lld-integration.md`, `README.md` | list this document |
+
+---
+
+## 11. Implementation status (2026-12-03)
+
+All six steps are in. Verified: `run.sh` 6599, `native/run.sh` 76 checks (including `flags_diff.sh` and `flags.sh`), `standalone`, `abi-parity`, 10 lit tests, all of them also with
+`--gc-sections` on every link, and `run-android.sh` on the phone (including a link with the NDK's flag set).
+
+| Step | Where |
+|---|---|
+| P1 | `lld/ELF/CBCOptions.{h,cpp}` (the verdict table: every option not listed is a warning, families `cbc-*`, `lto*`, `thinlto*`, `plugin*`, `opt-remarks*`, `bp-*` are silent), the loop in `Driver.cpp` that renders the original `Arg`s into `CBCLinkRequest::deferredArgs`, `CBCWrap.cpp` (appended after the wrap object, before the version script and the wrap's own tail; `-Xlinker` per token for the executable wrap), `--cbc-print-deferred-link`. Canonical spelling: `--soname libx.so.1`, `--strip-all`, `--build-id=sha1`. |
+| P2 | `clang/lib/Driver/ToolChains/CBC.cpp`: `-z`, `-rdynamic` (as `--export-dynamic`), `-s`, `-u` are forwarded; `-static`/`-static-pie` and `-fuse-ld=<not lld>` are `unsupported option` errors. `-pie`/`-no-pie` still make clang warn "argument unused", `-nostdlib` is still silent (only `-Wl,--nostdlib` reaches the table). |
+| P3 | `-Bsymbolic*` forwarded; `--exclude-libs`: forwarded for native archives, and for bitcode archives `hideDefinitions` runs before the member is linked (whole-archive members use `BitcodeFile::archiveName`); `--dynamic-list` / `--export-dynamic-symbol(-list)`: forwarded and, through a `VersionScriptMatcher` over `ctx.arg.dynamicList`, roots of the GC; a listed definition with `-Bsymbolic` warns. |
+| P4 | Dependent libraries. **The design guessed the cause wrong:** `Driver.cpp` set `ctx.arg.dependentLibraries = false` in CBC mode on purpose, because the toolchain's own `libc++abi.a` carries `#pragma comment(lib, "pthread")` and Android has no libpthread (the link failed with "unable to find library from dependent library specifier: pthread"; this is also X8's empty `libpthread.a`). Now they are honoured except for the host runtime (`cbcIsHostRuntimeLib`: c, m, dl, pthread, rt, gcc, gcc_s, resolv), `--no-dependent-libraries` works. |
+| P5 | `--wrap`: `applyWrap` renames undefined `sym` to `__wrap_sym` and `__real_sym` to `sym` per module before it is linked (as lld does for undefined references), and the native objects' undefined symbols are mapped the same way before the native-input analysis; both forwarded. `-u`: kept as an image root; forwarded only if no CBC code defines it (`forwardUndefined`). `--gc-sections` is forwarded to the deferred link (suite run with GC on every link passes). `--defsym` naming a CBC definition is an error. `-z defs`/`--no-undefined` are forwarded (X9). |
+| P6 | The executable wrap passes `-rdynamic` only with `--export-dynamic`; otherwise it exports `__cbc_host` and `__cbc_lib_start` (plus the forwarded dynamic list). To make that safe every symbol that CBC reaches **by name** from the product itself now goes through the native table: partition natives with plain names (`cbc-native-slot` on every native function that bytecode uses) and symbols defined by the native part and declared by CBC (module-level assembly: read from the compiled native object). Only libc, libm and other libraries are looked up by name now. |
+
+Things the tests found that the design did not say:
+
+* A shared library given as an input was linked in the deferred link as `-l:<soname>`, which fails when the soname is not a file name (`libsa.so` with `DT_SONAME libsa_t.so.7`). It is linked by its path now (`aotDepPaths`); the soname is what `DT_NEEDED` records.
+* `--no-undefined` (the NDK default) failed on Android: the wrap calls `abort` and `dprintf`, and the deferred link did not link libc there. `-lc` is always linked now.
+* `--export-dynamic-symbol` printed "--dynamic-list is ignored"; there is no such message any more.
+
+Not done: `--no-undefined` checked in the CBC link itself (Q3), `-Map` of the CBC image (Q4), the build-time check that every option of `Options.td` is in the table (an unknown option is a warning instead), `-pie`/`-nostdlib` handling in the clang driver, `--wrap` of data symbols that native objects reference through a different spelling.

@@ -32,6 +32,7 @@
 #include "MarkLive.h"
 #include "OutputSections.h"
 #include "ScriptParser.h"
+#include "CBCOptions.h"
 #include "SymbolTable.h"
 #include "VersionScriptMatcher.h"
 #include "Symbols.h"
@@ -95,6 +96,10 @@ static bool isLauncherHostLib(StringRef name) {
          name == "rt" || name == "gcc" || name == "gcc_s" || name == "resolv";
 }
 
+// The libraries the host ELF always has (libc, libm, libdl, ...): a dependent-library request for one of them is
+// satisfied by the wrap, and does not exist on every platform (Android has no libpthread).
+bool elf::cbcIsHostRuntimeLib(StringRef name) { return isLauncherHostLib(name); }
+
 // Derive omit-stem from libFOO.so(.N)* for launcher-omit / non-lib* filtering.
 // Returns empty if the name does not match lib*.so*.
 static StringRef cbcOmitStem(StringRef soName, SmallString<64> &storage) {
@@ -124,10 +129,12 @@ static StringRef cbcOmitStem(StringRef soName, SmallString<64> &storage) {
 static void makeCBCRequest(Ctx &ctx, SmallVectorImpl<MemoryBufferRef> &wholeMods,
                            SmallVectorImpl<StringRef> &lazyArchives,
                            SmallVectorImpl<StringRef> &aotDeps,
+                           SmallVectorImpl<StringRef> &aotDepPaths,
                            Triple &triple) {
   wholeMods.clear();
   lazyArchives.clear();
   aotDeps.clear();
+  aotDepPaths.clear();
 
   for (BitcodeFile *f : ctx.bitcodeFiles)
     wholeMods.push_back(f->mb);
@@ -150,11 +157,15 @@ static void makeCBCRequest(Ctx &ctx, SmallVectorImpl<MemoryBufferRef> &wholeMods
     StringRef stem = cbcOmitStem(token, stemStorage);
     if (stem.empty() || isLauncherHostLib(stem))
       continue;
-    if (seenSonames.insert(token).second)
+    if (seenSonames.insert(token).second) {
       aotDeps.push_back(ctx.saver.save(token));
+      aotDepPaths.push_back(ctx.saver.save(f->getName()));
+    }
   }
-  for (StringRef stem : ctx.driver.cbcNativeStems)
+  for (StringRef stem : ctx.driver.cbcNativeStems) {
     aotDeps.push_back(stem);
+    aotDepPaths.push_back(StringRef());
+  }
 
   if (!ctx.bitcodeFiles.empty() && ctx.bitcodeFiles.front()->obj)
     triple = Triple(ctx.bitcodeFiles.front()->obj->getTargetTriple());
@@ -1598,6 +1609,7 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
   ctx.arg.cbcSaveNative = args.getLastArgValue(OPT_cbc_save_native);
   ctx.arg.cbcPrintExports = args.hasArg(OPT_cbc_print_exports);
   ctx.arg.cbcPrintNatives = args.hasArg(OPT_cbc_print_natives);
+  ctx.arg.cbcPrintDeferredLink = args.hasArg(OPT_cbc_print_deferred_link);
   ctx.arg.cbcPrintPartition = args.hasArg(OPT_cbc_print_partition);
   ctx.arg.cbcFallback = args.getLastArgValue(OPT_cbc_fallback);
   ctx.arg.cbcNoWarnNativeHot = args.hasArg(OPT_no_cbc_warn_native_hot);
@@ -1617,8 +1629,8 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
 
   ctx.arg.dependentLibraries =
       args.hasFlag(OPT_dependent_libraries, OPT_no_dependent_libraries, true);
-  if (ctx.arg.cbcMode)
-    ctx.arg.dependentLibraries = false;
+  // Dependent libraries (`#pragma comment(lib, ...)`) are honoured in a CBC link too (agents/37 §4.5): they become
+  // -l inputs, i.e. DT_NEEDED entries or bitcode archives. --no-dependent-libraries turns them off.
   ctx.arg.disableVerify = args.hasArg(OPT_disable_verify);
   ctx.arg.discard = getDiscard(args);
   ctx.arg.dtltoDistributor = args.getLastArgValue(OPT_thinlto_distributor_eq);
@@ -3527,26 +3539,52 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
       return;
     SmallVector<MemoryBufferRef, 0> wholeMods;
     SmallVector<StringRef, 0> lazyArchives;
-    SmallVector<StringRef, 0> aotDeps;
+    SmallVector<StringRef, 0> aotDeps, aotDepPaths;
     Triple triple;
-    makeCBCRequest(ctx, wholeMods, lazyArchives, aotDeps, triple);
-    // The CBC link builds the output itself (the deferred native link sees only a few options), so these are
-    // accepted and have no effect. Say so instead of silently producing a different product (agents/36 D1).
-    auto ignored = [&](const char *opt) {
-      Warn(ctx) << "--cbc: " << opt << " is ignored";
-    };
-    if (!ctx.arg.soName.empty())
-      ignored("-soname");
-    if (!ctx.arg.dynamicList.empty())
-      ignored("--dynamic-list");
-    if (ctx.arg.bsymbolic != BsymbolicKind::None)
-      ignored("-Bsymbolic");
-    if (args.hasArg(OPT_exclude_libs))
-      ignored("--exclude-libs");
+    makeCBCRequest(ctx, wholeMods, lazyArchives, aotDeps, aotDepPaths, triple);
+    // Every linker option has a verdict in a CBC link (agents/37): forwarded to the deferred native link, consumed
+    // here, irrelevant, or reported. None is dropped silently.
+    SmallVector<std::string, 0> deferredArgs;
+    for (opt::Arg *a : args) {
+      const opt::Option &o = a->getOption().getUnaliasedOption();
+      if (o.getKind() == opt::Option::InputClass || o.getKind() == opt::Option::UnknownClass)
+        continue;
+      StringRef name = o.getName();
+      name.consume_back("=");
+      CBCOptionInfo info = cbcOptionVerdict(name);
+      auto forward = [&] {
+        opt::ArgStringList tokens;
+        a->render(args, tokens);
+        for (const char *t : tokens)
+          deferredArgs.push_back(t);
+      };
+      switch (info.verdict) {
+      case CBCVerdict::NA:
+      case CBCVerdict::Image:
+        break;
+      case CBCVerdict::Forward:
+      case CBCVerdict::Both:
+        if (name == "soname" && !ctx.arg.shared) {
+          Warn(ctx) << "--cbc: " << a->getAsString(args) << " has no meaning for an executable";
+        } else if (name == "z" && StringRef(a->getValue()) == "delete") {
+          Warn(ctx) << "--cbc: -z delete is not forwarded: the host ELF must stay loaded (-z nodelete)";
+        } else {
+          forward();
+        }
+        break;
+      case CBCVerdict::Warn:
+        Warn(ctx) << "--cbc: " << a->getAsString(args) << " is not supported (" << info.reason << ")";
+        break;
+      case CBCVerdict::Error:
+        Err(ctx) << "--cbc: " << a->getAsString(args) << " cannot be used (" << info.reason << ")";
+        break;
+      }
+    }
     cbc::CBCLinkRequest req;
     req.wholeModules = wholeMods;
     req.lazyArchives = lazyArchives;
     req.aotDeps = aotDeps;
+    req.aotDepPaths = aotDepPaths;
     SmallVector<cbc::CBCNativeInput, 0> nativeInputs;
     for (const auto &it : ctx.driver.cbcNativeItems)
       nativeInputs.push_back(
@@ -3572,6 +3610,42 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
       req.deferredVersionScript = emitVersionScript(
           ctx.arg.versionDefinitions, {"__cbc_host", "__cbc_lib_start"});
     }
+    // --exclude-libs: the bitcode archives' definitions are hidden by the CBC link; native archives get the forwarded
+    // option in the deferred link.
+    SmallVector<StringRef, 0> excludeLibs;
+    for (StringRef l : getExcludeLibs(args))
+      excludeLibs.push_back(l);
+    req.excludeLibs = excludeLibs;
+    SmallVector<StringRef, 0> wholeArchives;
+    for (BitcodeFile *f : ctx.bitcodeFiles)
+      wholeArchives.push_back(f->archiveName);
+    req.wholeModuleArchives = wholeArchives;
+    // --dynamic-list / --export-dynamic-symbol: roots of the dead-code elimination.
+    std::optional<VersionScriptMatcher> dynMatcher;
+    SmallVector<VersionDefinition, 3> dynDefs;
+    if (!ctx.arg.dynamicList.empty()) {
+      dynDefs.push_back({"local", VER_NDX_LOCAL, {}, {}});
+      dynDefs.push_back({"global", VER_NDX_GLOBAL, {}, {}});
+      VersionDefinition listed;
+      listed.name = "dynamic-list";
+      listed.id = 2;
+      for (const SymbolVersion &sv : ctx.arg.dynamicList)
+        listed.nonLocalPatterns.push_back(sv);
+      dynDefs.push_back(std::move(listed));
+      dynMatcher.emplace(ctx, dynDefs);
+      req.isDynamicListed = [&](StringRef name) { return dynMatcher->classify(name) == 2; };
+    }
+    SmallVector<StringRef, 0> wrapNames, defsyms;
+    for (auto *a : args.filtered(OPT_wrap, OPT_wrap_eq))
+      wrapNames.push_back(a->getValue());
+    for (auto *a : args.filtered(OPT_defsym, OPT_defsym_eq))
+      defsyms.push_back(a->getValue());
+    req.wrapNames = wrapNames;
+    req.defsyms = defsyms;
+    req.bsymbolic = ctx.arg.bsymbolic != BsymbolicKind::None;
+    req.deferredArgs = deferredArgs;
+    req.printDeferredLink = ctx.arg.cbcPrintDeferredLink;
+    req.exportDynamic = ctx.arg.exportDynamic;
     req.gcSections = ctx.arg.gcSections;
     req.gcRoots = ctx.arg.undefined;
     req.printGcSections = ctx.arg.printGcSections;

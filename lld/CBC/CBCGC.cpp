@@ -77,6 +77,7 @@ bool isRuntimeName(StringRef N, const TargetLibraryInfo &TLI,
 } // namespace
 
 void cbc::gcComposite(Module &M, const Triple &T, const StringSet<> &ExtraRoots,
+                      const std::function<bool(StringRef)> &IsRoot,
                       std::vector<std::string> &Removed) {
   TargetLibraryInfoImpl TLII(T);
   TargetLibraryInfo TLI(TLII);
@@ -138,7 +139,7 @@ void cbc::gcComposite(Module &M, const Triple &T, const StringSet<> &ExtraRoots,
     if (GV.isDeclaration() || GV.getName().starts_with("llvm."))
       continue;
     StringRef N = GV.getName();
-    bool Root = N == "main" || ExtraRoots.contains(N) || isRuntimeName(N, TLI, RL);
+    bool Root = N == "main" || ExtraRoots.contains(N) || isRuntimeName(N, TLI, RL) || (IsRoot && IsRoot(N));
     if (!Root)
       if (auto *F = dyn_cast<Function>(&GV))
         Root = F->hasFnAttribute("cbc-export");

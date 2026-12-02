@@ -433,10 +433,15 @@ bool writeTempObject(ArrayRef<char> ObjBuf, SmallString<256> &TmpPath) {
 }
 
 void appendAotDeps(SmallVectorImpl<std::string> &Storage,
-                   ArrayRef<std::string> AotDeps) {
+                   ArrayRef<std::string> AotDeps,
+                   ArrayRef<std::string> AotDepPaths) {
   auto push = [&](Twine S) { Storage.emplace_back(S.str()); };
-  for (const std::string &Dep : AotDeps) {
-    if (StringRef(Dep).starts_with("lib") && StringRef(Dep).contains(".so"))
+  for (size_t I = 0; I != AotDeps.size(); ++I) {
+    const std::string &Dep = AotDeps[I];
+    // A shared library given as a file is linked by its path (its soname is what DT_NEEDED will say).
+    if (I < AotDepPaths.size() && !AotDepPaths[I].empty())
+      push(AotDepPaths[I]);
+    else if (StringRef(Dep).starts_with("lib") && StringRef(Dep).contains(".so"))
       push(Twine("-l:") + Dep);
     else {
       push("-l");
@@ -490,6 +495,14 @@ std::string writeVersionScript(const cbc::CBCLinkResult &Result,
   OS.close();
   Temps.push_back(std::string(Path));
   return std::string(Path);
+}
+
+/// --cbc-print-deferred-link: the command line of the deferred native link, one token per word.
+void printDeferred(ArrayRef<std::string> Tokens) {
+  std::string Line = "cbc-deferred-link:";
+  for (const std::string &T : Tokens)
+    Line += " " + T;
+  message(Line);
 }
 
 std::string joinTemps(StringRef Wrap, ArrayRef<std::string> Extra) {
@@ -551,6 +564,13 @@ bool emitSharedWrap(StringRef outputPath, const CBCLinkResult &result,
   push("-o");
   push(outputPath);
   push(TmpPath);
+  // The user's linker options (agents/37), before what the wrap itself needs.
+  for (const std::string &Tok : result.deferredArgs)
+    push(Tok);
+  for (const std::string &U : result.forwardUndefined) {
+    push("-u");
+    push(U);
+  }
   if (!VersionScript.empty()) {
     push("--version-script=" + VersionScript);
     push("--undefined-version");
@@ -578,10 +598,11 @@ bool emitSharedWrap(StringRef outputPath, const CBCLinkResult &result,
   push("-lcbcengine");
   push("-lm");
   push("-ldl");
-  appendAotDeps(Storage, result.aotDeps);
+  appendAotDeps(Storage, result.aotDeps, result.aotDepPaths);
+  // The wrap itself calls abort and dprintf (a failed engine_load), so libc is always a dependency of the host ELF.
+  // Without it --no-undefined (the NDK's default) fails (agents/37 §3.3).
+  push("-lc");
   if (!result.nativeForward.empty() || !result.generatedObjects.empty()) {
-    if (!Host.isAndroid())
-      push("-lc");
     std::string Builtins = !result.hostBuiltins.empty()
                                ? result.hostBuiltins
                                : findHostBuiltins(Host);
@@ -592,6 +613,8 @@ bool emitSharedWrap(StringRef outputPath, const CBCLinkResult &result,
   SmallVector<const char *, 32> Argv;
   for (const std::string &S : Storage)
     Argv.push_back(S.c_str());
+  if (result.printDeferredLink)
+    printDeferred(Storage);
   setDeferredNativeLink(Argv, joinTemps(TmpPath, ExtraTemps));
   return true;
 }
@@ -631,10 +654,28 @@ bool emitExecutableWrap(StringRef outputPath, const CBCLinkResult &result,
   std::string VersionScript = writeVersionScript(result, ExtraTemps);
   push(Clang);
   push("-pie");
-  push("-rdynamic");
+  // Export every default-visibility symbol only when asked (--export-dynamic / -rdynamic); the engine needs the host
+  // descriptor and the image start function (agents/37 §4.4). --dynamic-list and --export-dynamic-symbol arrive with
+  // the forwarded options.
+  if (result.exportDynamic) {
+    push("-rdynamic");
+  } else {
+    push("-Wl,--export-dynamic-symbol=__cbc_host");
+    push("-Wl,--export-dynamic-symbol=__cbc_lib_start");
+  }
   push("-o");
   push(outputPath);
   push(TmpPath);
+  for (const std::string &Tok : result.deferredArgs) {
+    push("-Xlinker");
+    push(Tok);
+  }
+  for (const std::string &U : result.forwardUndefined) {
+    push("-Xlinker");
+    push("-u");
+    push("-Xlinker");
+    push(U);
+  }
   if (!VersionScript.empty()) {
     push("-Wl,--version-script=" + VersionScript);
     push("-Wl,--undefined-version");
@@ -660,11 +701,13 @@ bool emitExecutableWrap(StringRef outputPath, const CBCLinkResult &result,
   push("-lcbcengine");
   push("-lm");
   push("-ldl");
-  appendAotDeps(Storage, result.aotDeps);
+  appendAotDeps(Storage, result.aotDeps, result.aotDepPaths);
 
   SmallVector<const char *, 48> Argv;
   for (const std::string &S : Storage)
     Argv.push_back(S.c_str());
+  if (result.printDeferredLink)
+    printDeferred(Storage);
   setDeferredExternalLink(Argv, joinTemps(TmpPath, ExtraTemps));
   return true;
 }

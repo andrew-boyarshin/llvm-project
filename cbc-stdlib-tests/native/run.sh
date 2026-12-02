@@ -182,11 +182,11 @@ check version-script-exports-one 0 bash -c "$PREFIX/bin/llvm-nm -D --defined-onl
 # --version-script: the CBC image exports what a native lld link exports (agents/36 D1)
 "$HERE/vs_diff.sh" > vsd.out 2>&1; vsd=$?
 if [[ $vsd -eq 0 ]]; then echo "PASS version-script-differential ($(grep -c '^PASS' vsd.out) scripts)"; else echo "FAIL version-script-differential"; cat vsd.out; fail=1; fi
-# options the CBC link cannot honour are reported, not silently dropped (agents/36 D1)
-$CLANG -fcbc -O1 -shared -fPIC -Wl,-soname,libx.so -Wl,-Bsymbolic -Wl,--exclude-libs,ALL "$HERE/vs_lib.c" -o libign.so > err 2>&1
-if grep -q "\-soname is ignored" err && grep -q "\-Bsymbolic is ignored" err && grep -q "\--exclude-libs is ignored" err; then echo "PASS ignored-option-warnings"; else echo "FAIL ignored-option-warnings"; cat err; fail=1; fi
-$CLANG -fcbc -O1 -shared -fPIC "$HERE/vs_lib.c" -o libnoign.so > err 2>&1
-if grep -q "is ignored" err; then echo "FAIL no-spurious-ignored-warning"; cat err; fail=1; else echo "PASS no-spurious-ignored-warning"; fi
+# linker options (agents/37): the ELF facts equal a native link's, and every named option does its job
+for sc in flags_diff flags; do
+  "$HERE/$sc.sh" > $sc.out 2>&1; rc=$?
+  if [[ $rc -eq 0 ]]; then echo "PASS $sc ($(grep -c '^PASS' $sc.out) checks)"; else echo "FAIL $sc"; cat $sc.out; fail=1; fi
+done
 $PREFIX/bin/clang++ -fcbc "$HERE/l1_eh.cpp" -o l1z > err 2>&1
 if grep -q "cannot contain C++ exception handling" err; then echo "PASS l1-eh-error"; else echo "FAIL l1-eh-error"; cat err; fail=1; fi
 # 8. Level 2: automatic fallback (agents/32)

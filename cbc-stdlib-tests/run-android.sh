@@ -65,6 +65,16 @@ for b in nat_asm nat_obj nat_hidden nat_l1 nat_l2 nat_l3 nat_l4 nat_l5; do
   [[ $rc == 0 ]] && echo "$b: ok" || { echo "$b: rc=$rc"; fail=1; }
 done
 
+echo "== linker options (agents/37): the NDK's link line, and the facts of the product"
+cat > "$work/ndk_lib.c" <<'EOT'
+int ndk_pub(int x) { return x + 1; }
+EOT
+if cbcc clang -O1 -fvisibility=default -shared -fPIC "$work/ndk_lib.c" -Wl,--build-id=sha1 -Wl,--no-rosegment -Wl,-z,noexecstack -Wl,-z,relro -Wl,-z,now \
+     -Wl,--no-undefined -Wl,--fatal-warnings -Wl,--hash-style=gnu -Wl,-soname,libndk_t.so.3 -Wl,--gc-sections -o "$work/out/ndk_lib.so" 2>"$work/ndk.err" \
+   && "$PREFIX/bin/llvm-readelf" -d "$work/out/ndk_lib.so" | grep -q 'libndk_t.so.3' \
+   && "$PREFIX/bin/llvm-readelf" -d "$work/out/ndk_lib.so" | grep -qi 'BIND_NOW\|FLAGS.*NOW' \
+   && "$PREFIX/bin/llvm-readelf" -n "$work/out/ndk_lib.so" | grep -q 'Build ID'; then echo "ndk link line: ok"; else echo "ndk link line: FAIL"; cat "$work/ndk.err"; fail=1; fi
+
 echo "== examples (puts, stdio-file, iostream write to /tmp, which Android lacks: expected rc=1)"
 for f in "$HERE"/c/*.c "$HERE"/cxx/*.cpp; do
   n=$(basename "$f"); b=${n%.*}; drv=clang; std=; [[ $f == *.cpp ]] && { drv=clang++; std=-std=c++20; }

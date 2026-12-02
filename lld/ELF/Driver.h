@@ -39,6 +39,8 @@ std::optional<std::string> findFromSearchPaths(Ctx &, StringRef path);
 std::optional<std::string> searchScript(Ctx &, StringRef path);
 std::optional<std::string> searchLibraryBaseName(Ctx &, StringRef path);
 std::optional<std::string> searchLibrary(Ctx &, StringRef path);
+// libc, libm, libdl, libpthread, ...: provided by the host ELF of a CBC product.
+bool cbcIsHostRuntimeLib(StringRef name);
 
 } // namespace lld::elf
 

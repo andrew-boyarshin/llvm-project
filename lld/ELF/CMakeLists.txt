@@ -55,6 +55,7 @@ add_lld_library(lldELF
   ScriptLexer.cpp
   ScriptParser.cpp
   SymbolTable.cpp
+  CBCOptions.cpp
   VersionScriptMatcher.cpp
   Symbols.cpp
   SyntheticSections.cpp

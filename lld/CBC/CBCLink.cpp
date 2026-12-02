@@ -29,6 +29,7 @@
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/CBCModeList.h"
 #include "llvm/Demangle/Demangle.h"
+#include "llvm/Object/ObjectFile.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
@@ -38,6 +39,7 @@
 #include "llvm/TargetParser/Triple.h"
 #include "CBCFileWriter.h"
 #include "CBCGC.h"
+#include "llvm/Demangle/Demangle.h"
 #include "CBCNative.h"
 #include "llvm/Support/GlobPattern.h"
 #include "llvm/ADT/StringSet.h"
@@ -70,6 +72,54 @@ bool checkCBCModuleFlag(Module &M, StringRef Ident) {
   return true;
 }
 
+
+/// --exclude-libs for a bitcode archive: its external definitions are not exported (lld gives them STV_HIDDEN).
+void hideDefinitions(Module &M) {
+  for (GlobalValue &GV : M.global_values()) {
+    if (GV.isDeclaration() || GV.hasLocalLinkage() || GV.getVisibility() != GlobalValue::DefaultVisibility)
+      continue;
+    StringRef N = GV.getName();
+    if (N.starts_with("llvm.") || N.starts_with("__cbc"))
+      continue;
+    GV.setVisibility(GlobalValue::HiddenVisibility);
+  }
+}
+
+/// --wrap, as lld does it for an undefined reference: `sym` becomes `__wrap_sym`, `__real_sym` becomes `sym`. A module
+/// that defines `sym` keeps its direct references.
+void applyWrap(Module &M, const StringSet<> &Wrap) {
+  auto rename = [&](GlobalValue *Old, StringRef NewName) {
+    if (!Old || !Old->isDeclaration())
+      return;
+    GlobalValue *Existing = M.getNamedValue(NewName);
+    if (Existing && Existing != Old) {
+      Old->replaceAllUsesWith(Existing);
+      Old->eraseFromParent();
+    } else {
+      Old->setName(NewName);
+    }
+  };
+  for (const auto &E : Wrap) {
+    StringRef S = E.getKey();
+    std::string Real = ("__real_" + S).str(), Wrapped = ("__wrap_" + S).str();
+    // `__real_sym` first: it must become `sym` before `sym` becomes `__wrap_sym` (a module that uses both).
+    GlobalValue *R = M.getNamedValue(Real);
+    GlobalValue *Orig = M.getNamedValue(S);
+    if (Orig && Orig->isDeclaration())
+      rename(Orig, Wrapped);
+    if (R)
+      rename(R, S);
+  }
+}
+
+bool isExcludedLib(const cbc::CBCLinkRequest &R, StringRef Archive) {
+  if (Archive.empty())
+    return false;
+  for (StringRef L : R.excludeLibs)
+    if (L == "ALL" || L == sys::path::filename(Archive))
+      return true;
+  return false;
+}
 } // namespace
 
 bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
@@ -77,8 +127,13 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
   out.wrap = request.wrap;
   out.hostBuiltins = request.hostBuiltins.str();
   out.versionScript = request.deferredVersionScript;
+  out.deferredArgs.assign(request.deferredArgs.begin(), request.deferredArgs.end());
+  out.printDeferredLink = request.printDeferredLink;
+  out.exportDynamic = request.exportDynamic;
   for (StringRef D : request.aotDeps)
     out.aotDeps.push_back(D.str());
+  for (StringRef P : request.aotDepPaths)
+    out.aotDepPaths.push_back(P.str());
 
   if (request.wholeModules.empty()) {
     error("no bitcode input");
@@ -105,7 +160,13 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
 
   Triple ExpectedTriple = request.triple;
   bool SawCBC = false;
+  StringSet<> WrapSet;
+  for (StringRef W : request.wrapNames)
+    WrapSet.insert(W);
+  size_t WholeIdx = 0;
   for (MemoryBufferRef MB : request.wholeModules) {
+    StringRef FromArchive = WholeIdx < request.wholeModuleArchives.size() ? request.wholeModuleArchives[WholeIdx] : StringRef();
+    ++WholeIdx;
     std::unique_ptr<Module> M = parseIR(MB, Err, Ctx);
     if (!M) {
       Err.print("ld.lld", errs());
@@ -116,6 +177,9 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
       return false;
     if (ModeList)
       cbc::applyModeList(*M, *ModeList);
+    if (isExcludedLib(request, FromArchive))
+      hideDefinitions(*M);
+    applyWrap(*M, WrapSet);
     SawCBC = true;
     Triple MT(M->getTargetTriple());
     if (ExpectedTriple.getTriple().empty())
@@ -212,6 +276,9 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
           return false;
         if (ModeList)
           cbc::applyModeList(*M, *ModeList);
+        if (isExcludedLib(request, Path))
+          hideDefinitions(*M);
+        applyWrap(*M, WrapSet);
         if (L.linkInModule(std::move(M))) {
           error("failed to link member of " + Path + " defining " +
                 Item.second);
@@ -225,6 +292,25 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
     if (Round == 63) {
       error("archive extraction did not converge");
       return false;
+    }
+  }
+
+  // -u: a root of the image. It is forwarded to the deferred link only when no CBC code defines it (agents/37 §4.7);
+  // a symbol the image defines would be undefined in the native link.
+  for (StringRef R : request.gcRoots) {
+    GlobalValue *GV = Composite->getNamedValue(R);
+    if (!GV || GV->isDeclaration())
+      out.forwardUndefined.push_back(R.str());
+  }
+  // --defsym cannot alias a bytecode function: native references would bind to the stub, CBC calls to the original.
+  for (StringRef D : request.defsyms) {
+    auto [L, Rhs] = D.split('=');
+    for (StringRef Sym : {L, Rhs}) {
+      GlobalValue *GV = Composite->getNamedValue(Sym.trim());
+      if (GV && !GV->isDeclaration()) {
+        error("CBC: --defsym=" + D + " names '" + Sym.trim() + "', which is defined by CBC code");
+        return false;
+      }
     }
   }
 
@@ -255,10 +341,10 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
     StringSet<> Roots;
     for (StringRef R : request.gcRoots)
       Roots.insert(R);
-    if (!cbc::collectNativeUndefs(*Composite, request.nativeInputs, Roots))
+    if (!cbc::collectNativeUndefs(*Composite, request.nativeInputs, WrapSet, Roots))
       return false;
     std::vector<std::string> Removed;
-    cbc::gcComposite(*Composite, ExpectedTriple, Roots, Removed);
+    cbc::gcComposite(*Composite, ExpectedTriple, Roots, request.isDynamicListed, Removed);
     if (!request.printGcSections.empty()) {
       std::error_code GEC;
       raw_fd_ostream GOS(request.printGcSections, GEC, sys::fs::OF_Text);
@@ -269,6 +355,14 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
           GOS << "removing unused definition " << N << "\n";
     }
   }
+
+  // A CBC definition is bound symbolically: it cannot be interposed even when --dynamic-list lists it (agents/37 §4.3).
+  if (request.bsymbolic && request.isDynamicListed)
+    for (GlobalValue &GV : Composite->global_values())
+      if (!GV.isDeclaration() && !GV.hasLocalLinkage() && GV.getVisibility() == GlobalValue::DefaultVisibility &&
+          !GV.getName().starts_with("llvm.") && request.isDynamicListed(GV.getName()))
+        warn("CBC: '" + demangle(GV.getName().str()) +
+             "' is listed in --dynamic-list but a CBC definition is always bound symbolically; it cannot be interposed");
 
   // Report every native C++ symbol, not just the first: a port has to see the whole list.
   bool HasNativeCxx = false;
@@ -314,6 +408,24 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
       }
       if (!cbc::compileNativeModule(*NativeMod, ExpectedTriple, Obj))
         return false;
+      // Whatever the native part defines and CBC code declares (module-level assembly defines names no function of
+      // the partition carries) is reached through the native table too (agents/37 §4.4).
+      if (Expected<std::unique_ptr<object::ObjectFile>> NO = object::ObjectFile::createObjectFile(
+              MemoryBufferRef(StringRef(Obj.data(), Obj.size()), "cbc-native"))) {
+        for (const object::SymbolRef &S : (*NO)->symbols()) {
+          Expected<uint32_t> Fl = S.getFlags();
+          Expected<StringRef> Nm = S.getName();
+          if (!Fl || !Nm) {
+            consumeError(Fl.takeError());
+            consumeError(Nm.takeError());
+            continue;
+          }
+          if ((*Fl & object::SymbolRef::SF_Global) && !(*Fl & object::SymbolRef::SF_Undefined) && !Nm->empty())
+            out.nativeSymbols.push_back(Nm->str());
+        }
+      } else {
+        consumeError(NO.takeError());
+      }
       if (!request.saveNative.empty()) {
         std::error_code SEC;
         raw_fd_ostream OO((request.saveNative + ".o").str(), SEC, sys::fs::OF_None);
@@ -335,7 +447,7 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
   }
 
   if (!cbc::analyzeNativeInputs(*Composite, request.nativeInputs,
-                                ExpectedTriple, out))
+                                ExpectedTriple, out, WrapSet))
     return false;
 
   Composite->setTargetTriple(ExpectedTriple);

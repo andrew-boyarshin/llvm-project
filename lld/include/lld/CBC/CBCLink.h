@@ -41,6 +41,9 @@ struct CBCLinkRequest {
   llvm::ArrayRef<llvm::StringRef> lazyArchives;
   // Opaque dlopen tokens (SONAMEs, then unresolved -l stems).
   llvm::ArrayRef<llvm::StringRef> aotDeps;
+  /// For every entry of aotDeps the path of the shared library it came from, or empty (an unresolved -l stem). The
+  /// deferred link names the file, not the soname: a library's soname need not be the name of its file (agents/37 §4.1).
+  llvm::ArrayRef<llvm::StringRef> aotDepPaths;
   llvm::StringRef outputPath;
   llvm::ArrayRef<CBCNativeInput> nativeInputs;
   /// --cbc-mode-list files (agents/31 §2.2).
@@ -52,6 +55,24 @@ struct CBCLinkRequest {
   /// The version script for the deferred native link (agents/36 D1 step 4): the user's script as the linker
   /// understood it, plus the symbols the wrap itself must export. Empty when there is no script.
   std::string deferredVersionScript;
+  /// Linker options forwarded to the deferred native link, as tokens in the order given (agents/37 §3.2).
+  llvm::ArrayRef<std::string> deferredArgs;
+  /// --cbc-print-deferred-link.
+  bool printDeferredLink = false;
+  /// --exclude-libs (agents/37 §4.2): the names of the archives whose definitions must not be exported ("ALL" for all),
+  /// and for every entry of wholeModules the archive it came from (empty if none).
+  llvm::ArrayRef<llvm::StringRef> excludeLibs;
+  llvm::ArrayRef<llvm::StringRef> wholeModuleArchives;
+  /// --dynamic-list / --export-dynamic-symbol(-list): true for the names they list. Such a definition is a GC root.
+  std::function<bool(llvm::StringRef)> isDynamicListed;
+  /// --wrap=<sym> (agents/37 §4.9): references to an undefined `sym` go to `__wrap_sym`, to `__real_sym` go to `sym`.
+  llvm::ArrayRef<llvm::StringRef> wrapNames;
+  /// --defsym=<sym>=<expr>: refused if it names a CBC definition.
+  llvm::ArrayRef<llvm::StringRef> defsyms;
+  /// -Bsymbolic*: a CBC definition is always bound symbolically; a listed one cannot be interposed (warning).
+  bool bsymbolic = false;
+  /// The product is a shared object (`-soname`, `--export-dynamic` have different meanings).
+  bool exportDynamic = false;
   /// --gc-sections (agents/36 D3): remove the definitions that no root reaches. \p gcRoots are the `-u` symbols.
   bool gcSections = false;
   llvm::ArrayRef<llvm::StringRef> gcRoots;
@@ -90,6 +111,7 @@ struct CBCLinkResult {
   llvm::SmallVector<char, 0> bytes;
   llvm::Triple triple;
   llvm::SmallVector<std::string, 0> aotDeps;
+  llvm::SmallVector<std::string, 0> aotDepPaths;
   /// N2C stub candidates only; index 0 == __cbc_lib_start.
   llvm::SmallVector<CBCExport, 0> exports;
   bool hasMain = false;
@@ -103,6 +125,12 @@ struct CBCLinkResult {
   /// Version script text for the deferred native link (request.deferredVersionScript); the wrap writes it to a
   /// temporary file.
   std::string versionScript;
+  /// Linker options for the deferred link (request.deferredArgs) and its debugging switches.
+  llvm::SmallVector<std::string, 0> deferredArgs;
+  /// `-u` symbols for the deferred link: the ones no CBC code defines (those are roots of the image, not of the native part).
+  llvm::SmallVector<std::string, 0> forwardUndefined;
+  bool printDeferredLink = false;
+  bool exportDynamic = false;
   /// The product's native symbol table (agents/34): the symbols the image reaches with `ld.native #i`, in index
   /// order (sorted by name). The wrap emits `__cbc_natives` with exactly these, in this order.
   llvm::SmallVector<std::string, 0> natives;

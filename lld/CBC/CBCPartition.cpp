@@ -674,6 +674,7 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
   }
 
   // Names the bytecode side uses for native functions.
+  SmallVector<Function *, 16> NativeUsedByC;
   for (Function *F : P.Native) {
     bool UsedByC = false;
     for (const User *U : F->users()) {
@@ -684,6 +685,8 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
         UsedByC = true; // initializers, ctor lists, aliases, constant users
       }
     }
+    if (UsedByC)
+      NativeUsedByC.push_back(F);
     if (UsedByC && P.needsRename(*F)) {
       F->setName("__cbc_nat." + F->getName());
       F->setLinkage(GlobalValue::ExternalLinkage);
@@ -870,6 +873,10 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
     F->setLinkage(GlobalValue::ExternalLinkage);
     F->setComdat(nullptr);
   }
+  // Every native function that bytecode calls is reached through the host's native table, whatever its name: an
+  // executable that does not export its symbols (agents/37 §4.4) must not be searched by name for it.
+  for (Function *F : NativeUsedByC)
+    F->addFnAttr("cbc-native-slot");
   for (GlobalVariable *G : P.NativeData) {
     G->replaceAllUsesWith(PoisonValue::get(G->getType()));
     G->eraseFromParent();

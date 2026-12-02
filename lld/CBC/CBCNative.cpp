@@ -178,11 +178,32 @@ bool loadNativeMembers(ArrayRef<cbc::CBCNativeInput> Inputs,
   return true;
 }
 
+/// --wrap: what the native objects really reference (agents/37 §4.9). An undefined `sym` is `__wrap_sym`, an undefined
+/// `__real_sym` is `sym`.
+void applyWrapToUndefs(std::vector<std::unique_ptr<NativeMember>> &Members, const StringSet<> &Wrap) {
+  if (Wrap.empty())
+    return;
+  for (auto &M : Members) {
+    StringSet<> New;
+    for (auto &U : M->undefs) {
+      StringRef N = U.getKey();
+      if (Wrap.contains(N))
+        New.insert(("__wrap_" + N).str());
+      else if (N.starts_with("__real_") && Wrap.contains(N.drop_front(7)))
+        New.insert(N.drop_front(7));
+      else
+        New.insert(N);
+    }
+    M->undefs = std::move(New);
+  }
+}
+
 } // namespace
 
 bool cbc::analyzeNativeInputs(Module &Composite,
                               ArrayRef<CBCNativeInput> Inputs,
-                              const Triple &T, CBCLinkResult &Out) {
+                              const Triple &T, CBCLinkResult &Out,
+                              const StringSet<> &Wrap) {
   if (Inputs.empty())
     return true;
 
@@ -198,6 +219,7 @@ bool cbc::analyzeNativeInputs(Module &Composite,
   std::vector<std::unique_ptr<NativeMember>> Members;
   if (!loadNativeMembers(Inputs, Members))
     return false;
+  applyWrapToUndefs(Members, Wrap);
 
   // Composite view.
   StringMap<GlobalValue *> CbcDefs;
@@ -357,12 +379,13 @@ bool cbc::analyzeNativeInputs(Module &Composite,
 
 bool cbc::collectNativeUndefs(const Module &Composite,
                               ArrayRef<CBCNativeInput> Inputs,
-                              StringSet<> &Out) {
+                              const StringSet<> &Wrap, StringSet<> &Out) {
   if (Inputs.empty())
     return true;
   std::vector<std::unique_ptr<NativeMember>> Members;
   if (!loadNativeMembers(Inputs, Members))
     return false;
+  applyWrapToUndefs(Members, Wrap);
   // The same closure as analyzeNativeInputs, with what the composite declares today (a superset of what survives
   // the elimination, so the roots are too).
   StringSet<> Needed;

@@ -11,6 +11,7 @@
 
 #include "llvm/ADT/StringSet.h"
 #include "llvm/TargetParser/Triple.h"
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,7 @@ namespace cbc {
 /// in a native link. Unused declarations are removed too. \p Removed receives the names of what was removed.
 void gcComposite(llvm::Module &M, const llvm::Triple &T,
                  const llvm::StringSet<> &ExtraRoots,
+                 const std::function<bool(llvm::StringRef)> &IsRoot,
                  std::vector<std::string> &Removed);
 
 } // namespace cbc

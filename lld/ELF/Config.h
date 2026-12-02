@@ -351,6 +351,7 @@ struct Config {
   llvm::StringRef cbcSaveNative;
   bool cbcPrintExports = false;
   bool cbcPrintNatives = false;
+  bool cbcPrintDeferredLink = false;
   bool cbcPrintPartition = false;
   llvm::StringRef cbcFallback;
   bool cbcNoWarnNativeHot = false;

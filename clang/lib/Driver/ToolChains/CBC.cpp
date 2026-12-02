@@ -185,6 +185,31 @@ void cbc::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   Args.addAllArgs(CmdArgs, {options::OPT_L});
   getToolChain().AddFilePathLibArgs(Args, CmdArgs);
 
+  // Linker options of the clang driver that ld.lld --cbc must see (agents/37 §5). Without this they were accepted
+  // and dropped.
+  Args.AddAllArgs(CmdArgs, options::OPT_z);
+  if (const Arg *A = Args.getLastArg(options::OPT_rdynamic)) {
+    A->claim();
+    CmdArgs.push_back("--export-dynamic");
+  }
+  if (const Arg *A = Args.getLastArg(options::OPT_s)) {
+    A->claim();
+    CmdArgs.push_back("-s");
+  }
+  for (const Arg *A : Args.filtered(options::OPT_u)) {
+    A->claim();
+    CmdArgs.push_back("-u");
+    CmdArgs.push_back(A->getValue());
+  }
+  // A CBC executable is dynamic (the engine is a shared library), and the CBC link is ld.lld.
+  if (const Arg *A = Args.getLastArg(options::OPT_static, options::OPT_static_pie))
+    getToolChain().getDriver().Diag(diag::err_drv_unsupported_opt) << A->getAsString(Args);
+  if (const Arg *A = Args.getLastArg(options::OPT_fuse_ld_EQ)) {
+    StringRef V = A->getValue();
+    if (V != "lld" && V != "ld.lld" && !V.ends_with("/ld.lld") && !V.ends_with("/lld"))
+      getToolChain().getDriver().Diag(diag::err_drv_unsupported_opt) << A->getAsString(Args);
+  }
+
   AddLinkerInputs(getToolChain(), Inputs, Args, CmdArgs, JA);
 
   if (getToolChain().ShouldLinkCXXStdlib(Args)) {

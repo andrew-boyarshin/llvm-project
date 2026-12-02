@@ -381,6 +381,9 @@ static void addDependentLibrary(Ctx &ctx, StringRef specifier,
                                 const InputFile *f) {
   if (!ctx.arg.dependentLibraries)
     return;
+  // The toolchain's own bitcode (libc++abi.a ...) asks for pthread, m, ...: the host ELF has them already (agents/37 §4.5).
+  if (ctx.arg.cbcMode && cbcIsHostRuntimeLib(specifier))
+    return;
   if (std::optional<std::string> s = searchLibraryBaseName(ctx, specifier))
     ctx.driver.addFile(ctx.saver.save(*s), /*withLOption=*/true);
   else if (std::optional<std::string> s = findFromSearchPaths(ctx, specifier))
