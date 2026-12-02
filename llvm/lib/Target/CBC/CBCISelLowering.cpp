@@ -227,6 +227,14 @@ CBCTargetLowering::CBCTargetLowering(const TargetMachine &TM,
     setOperationAction(ISD::FRINT, VT, LibCall);
     setOperationAction(ISD::FCOPYSIGN, VT, Expand);
     setOperationAction(ISD::SELECT, VT, Expand);
+    // The math library functions that LLVM turns into ISD nodes (llvm.sin, llvm.pow, ... also appear without
+    // -ffast-math, e.g. for pow with a constant exponent) are calls into libm.
+    for (unsigned Opc : {ISD::FSIN, ISD::FCOS, ISD::FTAN, ISD::FASIN, ISD::FACOS,
+                         ISD::FATAN, ISD::FATAN2, ISD::FSINH, ISD::FCOSH,
+                         ISD::FTANH, ISD::FPOW, ISD::FPOWI, ISD::FEXP, ISD::FEXP2,
+                         ISD::FEXP10, ISD::FLOG, ISD::FLOG2, ISD::FLOG10,
+                         ISD::FLDEXP, ISD::FCBRT})
+      setOperationAction(static_cast<unsigned>(Opc), VT, LibCall);
   }
   setOperationAction(ISD::DYNAMIC_STACKALLOC, MVT::i64, Custom);
   setOperationAction(ISD::STACKSAVE, MVT::Other, Custom);
@@ -559,25 +567,31 @@ SDValue CBCTargetLowering::LowerFormalArguments(
   if (!Ins.empty() && Ins[0].Flags.isSRet() &&
       !MF.getFunction().hasStructRetAttr())
     MF.getInfo<CBCMachineFunctionInfo>()->DemotedSRet = true;
+  // The caller's stack-argument pointer is a physical register that is live only on entry. Copy it into a virtual
+  // register once, in the entry block: reading the physical register where the argument is used breaks as soon as
+  // instruction selection splits the entry block (select diamonds), "Using an undefined physical register".
+  SDValue TailVal;
+  auto tailBase = [&]() -> SDValue {
+    if (!TailVal) {
+      Register TailV = MF.getRegInfo().createVirtualRegister(&CBC::GPRRegClass);
+      MF.getRegInfo().addLiveIn(TailReg, TailV);
+      TailVal = DAG.getCopyFromReg(DAG.getEntryNode(), DL, TailV, MVT::i64);
+    }
+    return TailVal;
+  };
   for (unsigned I = 0; I != ArgLocs.size(); ++I) {
     CCValAssign &VA = ArgLocs[I];
     if (VA.isMemLoc() && Ins[I].Flags.isByVal()) {
       // The parameter is the address of the caller's copy: the incoming stack arguments are the caller's
       // outgoing slots, which the callee may modify (they are dead after the call).
-      Register TailV = MF.getRegInfo().createVirtualRegister(&CBC::GPRRegClass);
-      MF.getRegInfo().addLiveIn(TailReg, TailV);
-      SDValue Tail = DAG.getCopyFromReg(Chain, DL, TailV, MVT::i64);
+      SDValue Tail = tailBase();
       InVals.push_back(DAG.getNode(ISD::ADD, DL, MVT::i64, Tail,
                                    DAG.getConstant(VA.getLocMemOffset(), DL, MVT::i64)));
-      Chain = Tail.getValue(1);
       continue;
     }
     if (VA.isMemLoc()) {
-      if (!MF.front().isLiveIn(TailReg))
-        MF.front().addLiveIn(TailReg);
       unsigned Off = VA.getLocMemOffset();
-      SDValue Ops[] = {DAG.getRegister(TailReg, MVT::i64),
-                       DAG.getTargetConstant(Off, DL, MVT::i64), Chain};
+      SDValue Ops[] = {tailBase(), DAG.getTargetConstant(Off, DL, MVT::i64), Chain};
       SDNode *Ld =
           DAG.getMachineNode(CBC::LDRAW64, DL, MVT::i64, MVT::Other, Ops);
       SDValue Val = SDValue(Ld, 0);

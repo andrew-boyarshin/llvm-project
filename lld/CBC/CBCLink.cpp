@@ -38,6 +38,8 @@
 #include "llvm/TargetParser/Triple.h"
 #include "CBCFileWriter.h"
 #include "CBCNative.h"
+#include "llvm/Support/GlobPattern.h"
+#include "llvm/ADT/StringSet.h"
 #include "CBCPartition.h"
 #include "CBCUnsupported.h"
 #include "llvm/Support/FileSystem.h"
@@ -224,6 +226,38 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
     }
   }
 
+  // --version-script `local: *;`: only the listed definitions stay exported (everything else is hidden, so the wrap
+  // neither exports it nor lets a system library bind to it).
+  if (request.restrictExports) {
+    SmallVector<std::pair<GlobPattern, bool>, 16> Globs;
+    StringSet<> Exact, ExactDemangled;
+    for (const auto &EP : request.exportPatterns) {
+      if (EP.wildcard) {
+        if (Expected<GlobPattern> G = GlobPattern::create(EP.pattern))
+          Globs.push_back({std::move(*G), EP.demangled});
+        else
+          consumeError(G.takeError());
+      } else
+        (EP.demangled ? ExactDemangled : Exact).insert(EP.pattern);
+    }
+    auto Kept = [&](const GlobalValue &GV) {
+      StringRef N = GV.getName();
+      if (N.starts_with("__cbc") || N.starts_with("llvm.") || Exact.contains(N))
+        return true;
+      std::string D = demangle(N.str());
+      if (ExactDemangled.contains(D) || ExactDemangled.contains(D.substr(0, D.find('('))))
+        return true;
+      for (auto &[G, Dem] : Globs)
+        if (G.match(Dem ? StringRef(D) : N))
+          return true;
+      return false;
+    };
+    for (GlobalValue &GV : Composite->global_values())
+      if (!GV.isDeclaration() && GV.getVisibility() == GlobalValue::DefaultVisibility &&
+          !GV.hasLocalLinkage() && !Kept(GV))
+        GV.setVisibility(GlobalValue::HiddenVisibility);
+  }
+
   // Report every native C++ symbol, not just the first: a port has to see the whole list.
   bool HasNativeCxx = false;
   for (GlobalValue &GV : Composite->global_values()) {
@@ -260,8 +294,20 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
       return false;
     if (NativeMod) {
       SmallVector<char, 0> Obj;
+      if (!request.saveNative.empty()) {
+        std::error_code SEC;
+        raw_fd_ostream LL((request.saveNative + ".ll").str(), SEC, sys::fs::OF_Text);
+        if (!SEC)
+          NativeMod->print(LL, nullptr);
+      }
       if (!cbc::compileNativeModule(*NativeMod, ExpectedTriple, Obj))
         return false;
+      if (!request.saveNative.empty()) {
+        std::error_code SEC;
+        raw_fd_ostream OO((request.saveNative + ".o").str(), SEC, sys::fs::OF_None);
+        if (!SEC)
+          OO.write(Obj.data(), Obj.size());
+      }
       SmallString<256> Tmp;
       int FD = -1;
       if (std::error_code EC =

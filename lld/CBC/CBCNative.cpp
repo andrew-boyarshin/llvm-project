@@ -297,10 +297,12 @@ bool cbc::analyzeNativeInputs(Module &Composite,
       Ok = false;
       continue;
     }
-    if (D.visibility != ELF::STV_DEFAULT) {
+    // dlsym finds default and protected symbols (both are in .dynsym); protected also lets native code address the
+    // symbol pc-relatively in a shared object.
+    if (D.visibility != ELF::STV_DEFAULT && D.visibility != ELF::STV_PROTECTED) {
       error("CBC: native symbol '" + Name + "' (" + It->second->name +
             ") is referenced from CBC code but is hidden; remove '.hidden' "
-            "or mark it .globl default");
+            "or mark it .globl default (or .protected)");
       Ok = false;
       continue;
     }

@@ -2,7 +2,9 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/CFG.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/Transforms/Utils/Local.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Module.h"
@@ -110,6 +112,7 @@ bool lowerFunction(Function &F) {
     PHINode *Phi;
     BasicBlock *Cont;
     Value *Buf = nullptr;
+    AllocaInst *BufSlot = nullptr;
     BasicBlock *ValBB = nullptr;
     Value *Val = nullptr;
   };
@@ -121,6 +124,12 @@ bool lowerFunction(Function &F) {
                                            "sjlj.after");
     IRBuilder<> B(CI);
     Value *Buf = CI->getArgOperand(0);
+    // The landing pad is reachable from every call of the function, including calls that come before the
+    // computation of the buffer address; the value of Buf then does not dominate the pad. Keep it in a stack
+    // slot made in the entry block: the pad only takes the setjmp path after a longjmp, i.e. after this store.
+    AllocaInst *BufSlot = new AllocaInst(Ptr, 0, nullptr, Align(8), "sjlj.buf",
+                                         F.getEntryBlock().getFirstNonPHIIt());
+    B.CreateStore(Buf, BufSlot);
     Value *Shadow = B.CreateCall(StackSave, {}, "sjlj.shadow");
     if (Shadow->getType() != I64)
       Shadow = B.CreatePtrToInt(Shadow, I64);
@@ -129,7 +138,7 @@ bool lowerFunction(Function &F) {
     Phi->addIncoming(ConstantInt::get(CI->getType(), 0), BB);
     CI->replaceAllUsesWith(Phi);
     CI->eraseFromParent();
-    Rewritten.push_back({Phi, Cont, Buf});
+    Rewritten.push_back({Phi, Cont, Buf, BufSlot});
   }
 
   BasicBlock *LPad = BasicBlock::Create(Ctx, "sjlj.lpad", &F);
@@ -153,8 +162,8 @@ bool lowerFunction(Function &F) {
     LB.CreateCondBr(LB.CreateICmpEQ(Which, ConstantInt::get(I32, Index + 1)),
                     ValBB, Next);
     IRBuilder<> VB(ValBB);
-    Value *Slot = VB.CreateConstInBoundsGEP1_64(
-        Type::getInt8Ty(Ctx), Rewritten[Index].Buf, 24);
+    Value *BufNow = VB.CreateLoad(Ptr, Rewritten[Index].BufSlot, "sjlj.buf.reload");
+    Value *Slot = VB.CreateConstInBoundsGEP1_64(Type::getInt8Ty(Ctx), BufNow, 24);
     Value *Saved = VB.CreateLoad(I64, Slot, "sjlj.shadow.reload");
     Value *RestoreArg = Saved;
     if (StackRestore->getFunctionType()->getParamType(0) != I64)
@@ -212,6 +221,33 @@ bool lowerFunction(Function &F) {
     for (BasicBlock *Pred : Preds) {
       Value *Inc = Pred == S.ValBB ? S.Val : ConstantInt::get(S.Phi->getType(), 0);
       S.Phi->addIncoming(Inc, Pred);
+    }
+  }
+
+  // Every call now has an unwind edge to the landing pad, and the pad leads to the setjmp continuation. A value defined
+  // between the function entry and the setjmp (or after a call that can now reach the pad) no longer dominates its uses
+  // after the setjmp. Keep such values in stack slots, like the SjLj EH preparation does for values live across an
+  // invoke: the slot holds what the definition stored, which is what a longjmp back to the setjmp must see.
+  for (unsigned Round = 0; Round != 16; ++Round) {
+    DominatorTree DT(F);
+    SmallVector<Instruction *, 16> Bad;
+    for (BasicBlock &BB : F)
+      for (Instruction &I : BB) {
+        if (I.getType()->isVoidTy() || isa<AllocaInst>(I))
+          continue;
+        for (Use &U : I.uses())
+          if (!DT.dominates(&I, U)) {
+            Bad.push_back(&I);
+            break;
+          }
+      }
+    if (Bad.empty())
+      break;
+    for (Instruction *I : Bad) {
+      if (auto *PN = dyn_cast<PHINode>(I))
+        DemotePHIToStack(PN);
+      else
+        DemoteRegToStack(*I);
     }
   }
 

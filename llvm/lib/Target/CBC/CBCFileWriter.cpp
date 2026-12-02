@@ -65,8 +65,12 @@ static uint32_t nameHash(StringRef S) {
   return H;
 }
 
-/// One bucket holding every entry. Valid for any key: hash % 1 == 0.
-static std::string hashTable(ArrayRef<uint32_t> Entries) {
+/// The engine finds a member by hashing its name (Decoder::FindBucketRange: nameHash % (bucketTableSize - 1)) and
+/// then scans only that bucket. Layout: u32 bucketTableSize (= buckets + 1), u32 entry count, bucketTableSize u32
+/// bucket start indexes, the entries grouped by bucket. Without keys (or for a handful of entries) everything goes
+/// into one bucket, which is valid for any key (hash % 1 == 0); an image with 100k methods needs real buckets, or
+/// every lookup is a linear scan.
+static std::string hashTable(ArrayRef<uint32_t> Entries, ArrayRef<StringRef> Keys = {}) {
   std::string O;
   if (Entries.empty()) {
     appendU32(O, 1);
@@ -74,13 +78,30 @@ static std::string hashTable(ArrayRef<uint32_t> Entries) {
     appendU32(O, 0);
     return O;
   }
-  appendU32(O, 2);
+  if (Keys.size() != Entries.size() || Entries.size() < 16) {
+    appendU32(O, 2);
+    appendU32(O, Entries.size());
+    appendU32(O, 0);
+    appendU32(O, Entries.size());
+    for (uint32_t E : Entries)
+      appendU32(O, E);
+    return O;
+  }
+  uint32_t B = static_cast<uint32_t>(Entries.size() / 2) | 1; // about two entries per bucket
+  std::vector<std::vector<uint32_t>> Buckets(B);
+  for (size_t I = 0; I < Entries.size(); ++I)
+    Buckets[nameHash(Keys[I]) % B].push_back(Entries[I]);
+  appendU32(O, B + 1);
   appendU32(O, Entries.size());
-  appendU32(O, 0);
-  appendU32(O, Entries.size());
-  for (uint32_t E : Entries)
-    appendU32(O, E);
-  (void)nameHash;
+  uint32_t Start = 0;
+  for (uint32_t I = 0; I < B; ++I) {
+    appendU32(O, Start);
+    Start += Buckets[I].size();
+  }
+  appendU32(O, Start);
+  for (const auto &Bk : Buckets)
+    for (uint32_t E : Bk)
+      appendU32(O, E);
   return O;
 }
 
@@ -412,7 +433,10 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
   Type.push_back(0);
   appendU16(Type, 0x0001); // PUBLIC class
   appendULEB(Type, 0);     // no super
-  Type += hashTable(MDefs);
+  SmallVector<StringRef, 0> MNames;
+  for (const CBCCompiledMethod &M : Methods)
+    MNames.push_back(M.Name);
+  Type += hashTable(MDefs, MNames);
   appendULEB(Type, 0); // virtual methods
   Type += hashTable({});
   appendULEB(Type, 0); // instance fields

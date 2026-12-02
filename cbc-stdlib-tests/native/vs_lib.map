@@ -1,0 +1,6 @@
+{
+  global:
+    vs_exported;
+  local:
+    *;
+};

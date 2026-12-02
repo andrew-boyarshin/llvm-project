@@ -12,6 +12,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Dominators.h"
@@ -23,6 +24,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Verifier.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/raw_ostream.h"
@@ -433,7 +435,9 @@ struct Partitioner {
       scan(F);
     for (Function *F : Clones)
       scan(F);
-    for (GlobalVariable *G : NativeData) {
+    // Native-owned data and cloned constants (vtables, tables of function pointers) can hold bytecode function
+    // addresses: those need a stub as well.
+    auto scanInit = [&](GlobalVariable *G) {
       SmallVector<GlobalValue *, 8> Refs;
       SmallPtrSet<const Constant *, 16> Seen;
       if (G->hasInitializer())
@@ -442,7 +446,11 @@ struct Partitioner {
         if (auto *Fn = dyn_cast<Function>(R))
           if (!Fn->isIntrinsic() && !inN(Fn) && !Fn->isDeclaration())
             Out.insert(Fn);
-    }
+    };
+    for (GlobalVariable *G : NativeData)
+      scanInit(G);
+    for (GlobalVariable *G : CloneConst)
+      scanInit(G);
     return SmallVector<Function *, 16>(Out.begin(), Out.end());
   }
 
@@ -459,7 +467,8 @@ struct Partitioner {
         return true;
       }
       if (isa<GlobalVariable>(Usr) &&
-          NativeData.count(const_cast<GlobalVariable *>(cast<GlobalVariable>(Usr))))
+          (NativeData.count(const_cast<GlobalVariable *>(cast<GlobalVariable>(Usr))) ||
+           CloneConst.count(const_cast<GlobalVariable *>(cast<GlobalVariable>(Usr)))))
         return true;
       if (isa<Constant>(Usr) && !isa<GlobalVariable>(Usr))
         return true; // conservative: reached through a constant expression
@@ -539,6 +548,13 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
   N.reset();
   if (!checkModeDecls(C))
     return false;
+  // Constructor/destructor aliases (C1 -> C2, D1 -> D2) are the same function under another name. The partition,
+  // the stubs and the native references work on functions, so point every use at the aliasee; the alias itself stays
+  // as the exported name.
+  for (GlobalAlias &GA : llvm::make_early_inc_range(C.aliases()))
+    if (auto *F = dyn_cast<Function>(GA.getAliasee()->stripPointerCasts()))
+      if (!GA.use_empty() && !F->isInterposable())
+        GA.replaceAllUsesWith(F);
   Partitioner P(C, Opts);
   if (!P.seed())
     return false;
@@ -630,6 +646,33 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
       check(F);
   }
 
+  // Aliases of native functions (agents/36 D2). The alias must not stay in C: deleteBody() below would leave it
+  // pointing at a declaration (invalid IR, and LazyCallGraph then runs the inliner pipeline on the body-less
+  // aliasee). Instead the alias moves into N, next to its aliasee, where the native link defines the same exported
+  // name; C reaches the function through the aliasee's name (every use is redirected below).
+  SmallPtrSet<const GlobalAlias *, 4> NativeAliases;
+  for (GlobalAlias &GA : C.aliases()) {
+    const GlobalObject *Obj = GA.getAliaseeObject();
+    if (auto *F = dyn_cast_or_null<Function>(Obj)) {
+      if (!P.Native.count(const_cast<Function *>(F)))
+        continue;
+      if (GA.getAliasee()->stripPointerCasts() != F) {
+        error("CBC: alias '" + demangle(GA.getName()) +
+              "' of native function " + describeFn(*F) +
+              " has an offset aliasee, which is not supported");
+        return false;
+      }
+      NativeAliases.insert(&GA);
+    } else if (auto *V = dyn_cast_or_null<GlobalVariable>(Obj)) {
+      if (P.NativeData.count(const_cast<GlobalVariable *>(V)) ||
+          P.CloneConst.count(const_cast<GlobalVariable *>(V))) {
+        error("CBC: alias '" + demangle(GA.getName()) + "' of native data '" +
+              demangle(V->getName()) + "' is not supported");
+        return false;
+      }
+    }
+  }
+
   // Names the bytecode side uses for native functions.
   for (Function *F : P.Native) {
     bool UsedByC = false;
@@ -679,9 +722,11 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
       GI.setVisibility(GlobalValue::DefaultVisibility);
     }
   }
-  auto Keep = [&](const GlobalValue *GV) {
+  auto Keep = [&](const GlobalValue *GV) -> bool {
     if (isa<GlobalIFunc>(GV))
       return true;
+    if (const auto *A = dyn_cast<GlobalAlias>(GV))
+      return NativeAliases.contains(A);
     if (const auto *F = dyn_cast<Function>(GV))
       return P.inN(F);
     if (const auto *V = dyn_cast<GlobalVariable>(GV))
@@ -799,6 +844,14 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
   }
   C.removeModuleInlineAsm();
 
+  // The aliases now live in N. Whatever in C still named one refers to the aliasee instead.
+  for (const GlobalAlias *CA : NativeAliases) {
+    auto *GA = const_cast<GlobalAlias *>(CA);
+    auto *F = const_cast<Function *>(cast<Function>(GA->getAliaseeObject()));
+    GA->replaceAllUsesWith(F);
+    GA->eraseFromParent();
+  }
+
   // Strip bodies of the native functions from C; native-owned data and cloned
   // constants without remaining users disappear.
   for (Function *F : P.Native) {
@@ -810,7 +863,48 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
     G->replaceAllUsesWith(PoisonValue::get(G->getType()));
     G->eraseFromParent();
   }
-  return true;
+
+  // Both halves must be valid IR, and native code must not name a bytecode definition that has no stub
+  // (agents/36 D2: the failure otherwise surfaces as a crash in a later pass or as a dlopen error).
+  for (Module *M : {&C, N.get()}) {
+    std::string Msg;
+    raw_string_ostream OS(Msg);
+    if (verifyModule(*M, &OS)) {
+      error("CBC: internal error after partitioning (" +
+            std::string(M == &C ? "bytecode" : "native") + " module): " +
+            OS.str());
+      return false;
+    }
+  }
+  StringSet<> StubNames;
+  for (Function *F : Stubs)
+    StubNames.insert(F->getName());
+  auto checkDecl = [&](const GlobalValue &D, StringRef Kind) {
+    // CloneModule declares every function of C in N; only referenced ones matter.
+    if (D.use_empty() || D.getName().starts_with("llvm."))
+      return true;
+    const GlobalValue *Def = C.getNamedValue(D.getName());
+    if (!Def || Def->isDeclaration() || StubNames.contains(D.getName()))
+      return true;
+    std::string From;
+    for (const User *U : D.users())
+      if (auto *I = dyn_cast<Instruction>(U)) {
+        From = " (used by '" + demangle(I->getFunction()->getName()) + "')";
+        break;
+      }
+    error("CBC: native code references the bytecode " + Kind.str() + " '" +
+          demangle(D.getName()) + "'" + From +
+          ", which has no stub; this is a partitioner bug (agents/36 D2)");
+    return false;
+  };
+  bool Ok = true;
+  for (const Function &F : *N)
+    if (F.isDeclaration())
+      Ok &= checkDecl(F, "function");
+  for (const GlobalVariable &G : N->globals())
+    if (G.isDeclaration())
+      Ok &= checkDecl(G, "variable");
+  return Ok;
 }
 
 bool cbc::compileNativeModule(Module &N, const Triple &Host,

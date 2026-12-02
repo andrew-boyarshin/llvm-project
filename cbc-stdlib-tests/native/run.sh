@@ -86,6 +86,29 @@ $CLANG -fcbc "$HERE/l1_shared_tls.c" -o l1t > err 2>&1
 if grep -q "CBC TLS is emulated" err; then echo "PASS l1-shared-tls-error"; else echo "FAIL l1-shared-tls-error"; cat err; fail=1; fi
 $CLANG -fcbc "$HERE/l1_shared_init.c" -o l1i > err 2>&1
 if grep -q "takes the address of" err; then echo "PASS l1-shared-init-error"; else echo "FAIL l1-shared-init-error"; cat err; fail=1; fi
+# vtable used only by native code, slots are bytecode functions
+$PREFIX/bin/clang++ -fcbc -fno-exceptions -fno-rtti -O1 "$HERE/l1_vtable.cpp" -o l1vt
+check native-vtable-stubs 0 ./l1vt
+$PREFIX/bin/clang++ -fcbc -fno-exceptions -fno-rtti -O2 "$HERE/l1_vtable.cpp" -o l1vt2
+check native-vtable-stubs-o2 0 ./l1vt2
+# constructor/destructor aliases referenced from native code
+$PREFIX/bin/clang++ -fcbc -fno-exceptions -O1 "$HERE/l1_alias.cpp" -o l1al
+check native-ctor-alias 0 ./l1al
+$PREFIX/bin/clang++ -fcbc -fno-exceptions -O2 "$HERE/l1_alias.cpp" -o l1al2
+check native-ctor-alias-o2 0 ./l1al2
+# native constructors/destructors: the C1/D1 alias of a native body (agents/36 D2)
+for O in -O0 -O1 -O2; do
+  $PREFIX/bin/clang++ -fcbc -fno-exceptions -fno-rtti $O "$HERE/l1_alias_native.cpp" -o l1an$O
+  check "native-ctor-dtor-body$O" 0 ./l1an$O
+done
+# exported alias of a native function: moves into the native module, dlsym finds and calls it
+$PREFIX/bin/clang++ -fcbc -fno-exceptions -O1 -Wl,--export-dynamic "$HERE/l1_alias_exported.cpp" -o l1ae
+check native-alias-exported 0 ./l1ae
+check native-alias-exported-symbol 0 bash -c "$PREFIX/bin/llvm-nm -D --defined-only l1ae | grep -q ' T _ZN1SC1Ei\$'"
+# --version-script (local: *): only the listed symbols are exported
+$CLANG -fcbc -O1 -shared -fPIC -Wl,--version-script="$HERE/vs_lib.map" "$HERE/vs_lib.c" -o libvs.so
+check version-script-links 0 test -f libvs.so
+check version-script-exports-one 0 bash -c "$PREFIX/bin/llvm-nm -D --defined-only libvs.so | grep -q ' vs_exported\$' && ! $PREFIX/bin/llvm-nm -D --defined-only libvs.so | grep -q vs_hidden_by_script"
 $PREFIX/bin/clang++ -fcbc "$HERE/l1_eh.cpp" -o l1z > err 2>&1
 if grep -q "cannot contain C++ exception handling" err; then echo "PASS l1-eh-error"; else echo "FAIL l1-eh-error"; cat err; fail=1; fi
 # 8. Level 2: automatic fallback (agents/32)

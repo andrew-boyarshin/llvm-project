@@ -17,6 +17,7 @@
 #include "llvm/IR/ReplaceConstant.h"
 #include "llvm/Support/Alignment.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -376,6 +377,43 @@ bool CBCLowerGlobalsLegacy::runOnModule(Module &M) {
     }
   }
 
+  // @llvm.used / @llvm.compiler.used (__attribute__((used))) name variables from outside any function; the data image
+  // keeps every placed global anyway, so the lists carry no information here and would be users that cannot be
+  // rewritten into image offsets.
+  llvm::removeFromUsedLists(M, [](Constant *C) {
+    return isa<GlobalVariable>(C->stripPointerCasts());
+  });
+
+  // The third field of an @llvm.global_ctors/dtors entry ("associated data": the ctor of a linkonce static data
+  // member is dropped with the variable) is a user outside any function too. The link has already decided what
+  // stays, so null it; the sorted list is consumed by CBCSynthesizeEntry afterwards.
+  for (const char *List : {"llvm.global_ctors", "llvm.global_dtors"}) {
+    GlobalVariable *GVList = M.getGlobalVariable(List);
+    if (!GVList || !GVList->hasInitializer())
+      continue;
+    auto *Arr = dyn_cast<ConstantArray>(GVList->getInitializer());
+    if (!Arr)
+      continue;
+    SmallVector<Constant *, 16> NewEntries;
+    bool Changed = false;
+    for (Value *Op : Arr->operands()) {
+      auto *CS = dyn_cast<ConstantStruct>(Op);
+      if (!CS || CS->getNumOperands() < 3 ||
+          CS->getOperand(2)->isNullValue()) {
+        NewEntries.push_back(cast<Constant>(Op));
+        continue;
+      }
+      SmallVector<Constant *, 3> Fields;
+      for (unsigned F = 0; F != CS->getNumOperands(); ++F)
+        Fields.push_back(CS->getOperand(F));
+      Fields[2] = Constant::getNullValue(Fields[2]->getType());
+      NewEntries.push_back(ConstantStruct::get(CS->getType(), Fields));
+      Changed = true;
+    }
+    if (Changed)
+      GVList->setInitializer(ConstantArray::get(Arr->getType(), NewEntries));
+  }
+
   SmallVector<Placed, 8> Items;
   for (GlobalVariable &GV : M.globals()) {
     if (GV.isDeclaration() || GV.getName().starts_with("llvm."))
@@ -559,8 +597,14 @@ bool CBCLowerGlobalsLegacy::runOnModule(Module &M) {
     SmallVector<User *, 8> Users(P.GV->users());
     for (User *U : Users) {
       auto *I = dyn_cast<Instruction>(U);
-      if (!I)
-        report_fatal_error("CBC global is used outside a function");
+      if (!I) {
+        std::string Msg;
+        raw_string_ostream OS(Msg);
+        OS << "CBC global '" << P.GV->getName()
+           << "' is used outside a function, by: ";
+        U->print(OS);
+        report_fatal_error(Twine(Msg));
+      }
       Value *ImagePtr = basePtrIn(*I->getFunction());
       if (auto *PN = dyn_cast<PHINode>(I)) {
         for (unsigned Op = 0; Op < PN->getNumIncomingValues(); ++Op) {
@@ -593,6 +637,16 @@ bool CBCLowerGlobalsLegacy::runOnModule(Module &M) {
       auto *I = dyn_cast<Instruction>(U);
       if (!I)
         report_fatal_error("CBC native data is used outside a function");
+      // A PHI operand is materialized at the end of its incoming block; code before a PHI is invalid IR.
+      if (auto *PN = dyn_cast<PHINode>(I)) {
+        for (unsigned Op = 0; Op != PN->getNumIncomingValues(); ++Op) {
+          if (PN->getIncomingValue(Op) != GV)
+            continue;
+          IRBuilder<> PB(PN->getIncomingBlock(Op)->getTerminator());
+          PN->setIncomingValue(Op, PB.CreateCall(Helper));
+        }
+        continue;
+      }
       IRBuilder<> B(I);
       I->replaceUsesOfWith(GV, B.CreateCall(Helper));
     }

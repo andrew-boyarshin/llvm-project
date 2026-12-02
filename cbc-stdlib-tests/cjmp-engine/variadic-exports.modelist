@@ -1,0 +1,9 @@
+# Exported variadic functions must be native code: a CBC-defined variadic function takes a pointer to a buffer of
+# its variable arguments (agents/04 §10.1), which a native caller (the Cangjie libraries, other engine libraries) does not
+# pass. agents/35 X19.
+[native]
+fun:HiLogPrint
+fun:snprintf_s
+fun:sprintf_s
+fun:sscanf_s
+fun:FfiOHOSAceFrameworkViewAbstractbindSheetParamV2

@@ -348,6 +348,7 @@ struct Config {
   llvm::StringRef cbcCrt;
   bool cbcHostOnly = false;
   llvm::StringRef cbcEmit;
+  llvm::StringRef cbcSaveNative;
   bool cbcPrintExports = false;
   bool cbcPrintPartition = false;
   llvm::StringRef cbcFallback;

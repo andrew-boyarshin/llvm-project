@@ -171,8 +171,11 @@ std::string buildTableAsm(const Triple &Host,
   for (unsigned I = 0, E = Exports.size(); I != E; ++I) {
     const cbc::CBCExport &Ex = *Exports[I];
     StringRef Sym = elfStubName(Ex.name, ForExecutable);
-    bool Hidden =
-        isAlwaysHiddenExport(Ex.name) || !(Ex.defaultVis || Ex.addressTaken);
+    // An address-taken function needs a stub, but not an exported name: its address is a table entry (the image
+    // and native code are in the same link). Exporting every virtual function and callback by name lets a
+    // system library that has a same-named libc++ symbol bind to the stub; only default-visibility definitions
+    // are exported.
+    bool Hidden = isAlwaysHiddenExport(Ex.name) || !Ex.defaultVis;
     OS << "  .p2align 4, 0xcc\n";
     OS << "  .globl " << Sym << "\n";
     if (Hidden)

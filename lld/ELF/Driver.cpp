@@ -1594,6 +1594,7 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
   ctx.arg.cbcCrt = args.getLastArgValue(OPT_crt);
   ctx.arg.cbcHostOnly = args.hasArg(OPT_cbc_host_only);
   ctx.arg.cbcEmit = args.getLastArgValue(OPT_cbc_emit);
+  ctx.arg.cbcSaveNative = args.getLastArgValue(OPT_cbc_save_native);
   ctx.arg.cbcPrintExports = args.hasArg(OPT_cbc_print_exports);
   ctx.arg.cbcPrintPartition = args.hasArg(OPT_cbc_print_partition);
   ctx.arg.cbcFallback = args.getLastArgValue(OPT_cbc_fallback);
@@ -3542,7 +3543,18 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
            it.path.str(), it.mb});
     req.nativeInputs = nativeInputs;
     req.modeLists = ctx.arg.cbcModeLists;
+    // A version script with `local: *;` limits the exports; the CBC image honours it by hiding the other definitions.
+    SmallVector<cbc::CBCLinkRequest::ExportPattern, 0> exportPatterns;
+    for (const VersionDefinition &vd : ctx.arg.versionDefinitions) {
+      for (const SymbolVersion &sv : vd.localPatterns)
+        if (sv.name == "*" && vd.id == VER_NDX_LOCAL)
+          req.restrictExports = true;
+      for (const SymbolVersion &sv : vd.nonLocalPatterns)
+        exportPatterns.push_back({sv.name.str(), sv.isExternCpp, sv.hasWildcard});
+    }
+    req.exportPatterns = exportPatterns;
     req.printPartition = ctx.arg.cbcPrintPartition;
+    req.saveNative = ctx.arg.cbcSaveNative;
     req.warnNativeHot = !ctx.arg.cbcNoWarnNativeHot;
     req.nativeRemarks = ctx.arg.cbcNativeRemarks;
     req.hostBuiltins = ctx.arg.cbcHostBuiltins;

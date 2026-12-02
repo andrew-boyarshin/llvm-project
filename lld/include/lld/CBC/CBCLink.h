@@ -44,7 +44,15 @@ struct CBCLinkRequest {
   llvm::ArrayRef<CBCNativeInput> nativeInputs;
   /// --cbc-mode-list files (agents/31 §2.2).
   llvm::ArrayRef<llvm::StringRef> modeLists;
+  /// --version-script: when set, a definition with default visibility that matches none of
+  /// \p exportPatterns becomes hidden (what `local: *;` does in a native link).
+  bool restrictExports = false;
+  /// Global patterns of the version script: glob, or (isDemangled) a glob over the demangled name.
+  struct ExportPattern { std::string pattern; bool demangled; bool wildcard; };
+  llvm::ArrayRef<ExportPattern> exportPatterns;
   bool printPartition = false;
+  /// --cbc-save-native: prefix for <prefix>.ll / <prefix>.o of the native part (debugging).
+  llvm::StringRef saveNative;
   bool warnNativeHot = true;
   bool nativeRemarks = false;
   /// Host compiler-rt builtins for natively compiled code (optional).
