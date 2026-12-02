@@ -4,6 +4,8 @@ Status: **design** (2026-12-02, revised after review). Nothing of this is implem
 `33-native-escape-hatches-overview.md` §5 (which proposed a `{name, address}` table) and makes R4 (hidden-symbol thunks)
 unnecessary. It needs one engine change (E9): one new instruction, a longer image header, and a new host descriptor.
 
+Numbering: "E9" in this document is the engine change of `13-engine-changes.md`; the E-series of `35-cjmp-engine-port.md` (E9 there is `native_data.c`) is a different list.
+
 CBC is work in progress and **breaking changes are free**: there is no compatibility with older images or older host ELFs. The engine
 rejects what it does not understand, and everything is rebuilt.
 
@@ -50,7 +52,7 @@ and caches the result in `__cbc_dlcache_<name>`.
 
 `CBCWrap.cpp` (`emitSharedWrap`): for each name in `CBCLinkResult::nativeSymbols` (symbols the link resolved against native inputs,
 `CBCNative.cpp`) it passes `-u <sym>` and `--export-dynamic-symbol=<sym>`. The partition's natives are exported as `__cbc_nat.<name>`, the
-shared-variable slots as `__cbc_shared.<name>` (31 §5). After O2 `CBCLink.cpp:348` prunes `nativeSymbols` of names that CBC code no longer references.
+shared-variable slots as `__cbc_shared.<name>` (31 §5). After O2 the `erase_if` over `out.nativeSymbols` in `CBCLink.cpp` (about line 377) prunes it of names that CBC code no longer references.
 
 ### 1.3 Native to CBC (for contrast, unchanged)
 
@@ -103,7 +105,7 @@ the attribute `"cbc-native-slot"` on the declaration (a function attribute, or a
 `"cbc"`, `"cbc-mode"` and `"cbc-export"` attributes. Names the link resolved against a library given by `-l` are **not** marked.
 
 The list is built after O2 by a codegen pass, so inlining and dead-code elimination have already decided which symbols are used; the old pruning step
-(`CBCLink.cpp:348`) goes away. Order: **sorted by name** (byte order), so the numbering and the hash depend only on the set of names.
+(the `erase_if` over `nativeSymbols` in `CBCLink.cpp`) goes away. Order: **sorted by name** (byte order), so the numbering and the hash depend only on the set of names.
 
 ### 3.3 The instruction
 
@@ -160,7 +162,7 @@ With no old images to read, the change is a constant, not a per-file value:
 
 | Place | Change |
 |---|---|
-| `src/engine/image/cbc_file.h:938` `POOL_OFFSET_ADJUSTMENT` (used by `src/engine/decode/decoder.cpp`, nine uses, and `src/engine/engine.cpp:261`) | 57 → 65 |
+| `src/engine/image/cbc_file.h:938` `POOL_OFFSET_ADJUSTMENT` (used through `OFFSET_ADJUSTMENT` in `src/engine/decode/decoder.cpp:16` and directly at `src/engine/engine.cpp:261`; re-grep for `OFFSET_ADJUSTMENT` and `poolOffset` when implementing) | 57 → 65 |
 | `src/engine/engine.cpp` `TryReadCbcFile` | magic `CBC\x01` as today; read the two new fields after `coverageId`; reject a file whose `poolOffset` is not 65 (a stale image) |
 | `tools/extract_cbc.py` (`HEADER_SIZE`, `POOL_OFFSET`), `tools/cbc_stats.py` (`HEADER_SIZE`) | 65 |
 | `llvm/lib/Target/CBC/CBCFileWriter.cpp` | `Base = 65`, `Header(65)`, `putU32(8, 65)`, write the two fields; the magic stays `CBC\x01` |
@@ -207,18 +209,21 @@ Linking:
   `-u`;
 * `hidden` definitions bind with `R_*_RELATIVE`; the partition's `__cbc_nat.*` and the slots can be made `hidden` and are no longer passed to `--export-dynamic-symbol`;
 * symbols the product exports for other reasons stay default-visibility.
+* **Which table symbols stay in `.dynsym` (S3).** The deferred link does not see the version script (doc 36 D1 step 4 is not done), so S3 keeps
+  `--export-dynamic-symbol` for a table symbol exactly when it is default-visibility and `VersionScriptMatcher::classify` (doc 36 D1, T11) does not make it local; every other table symbol is
+  reached through `__cbc_natives` only. Without a script, a default-visibility native symbol stays exported as today.
 * the final link line keeps `--no-as-needed`, the library list and `-z nodelete` (they exist for the by-name path and the trampoline table).
 
 ### 3.7 Backend and link
 
 | Stage | Change |
 |---|---|
-| `CBCNative.cpp`, `CBCPartition.cpp` (link) | set `"cbc-native-slot"` on every CBC-side declaration resolved against a native part; make the generated natives `hidden`; keep reporting the set (now `CBCLinkResult::natives` is produced from codegen, §below) |
+| `CBCNative.cpp`, `CBCPartition.cpp` (link) | remove the "is referenced from CBC code but is hidden" error (`CBCNative.cpp`, 30 R1) and the `.protected` workaround that T8 accepts (`STV_PROTECTED` stays accepted, it is just no longer needed); set `"cbc-native-slot"` on every CBC-side declaration resolved against a native part; make the generated natives `hidden`; keep reporting the set (now `CBCLinkResult::natives` is produced from codegen, §below) |
 | new `CBCNativeTable` pass (`llvm/lib/Target/CBC/CBCNativeTable.cpp`), before `CBCLowerGlobals` | collect marked, used declarations, sort, write `!cbc.natives` |
 | `CBCLowerGlobals.cpp` | an external variable with the attribute becomes `call i64 @llvm.cbc.native.addr(i32 idx)` (new target intrinsic; there is no `IntrinsicsCBC.td` today); unmarked variables keep the `__cbc_dlsym_*` helper |
 | `CBCISelLowering.cpp` | the intrinsic and `GlobalAddress` of a marked function select `LD_NATIVE idx`; a call to a marked function becomes `LD_NATIVE` + `CALL_INDIRECT`; unmarked callees keep `CALL` / `LD_FNPTR` |
 | `CBCAsmPrinter.cpp`, `CBCFileWriter.cpp` | encode `LoadNative`; write the 65-byte header and the native list string; return `CBCFileBuildResult::natives` in index order |
-| `CBCLink.cpp` / `CBCLink.h` | `CBCLinkResult::natives` replaces `nativeSymbols`; the pruning step at `CBCLink.cpp:348` is no longer needed |
+| `CBCLink.cpp` / `CBCLink.h` | `CBCLinkResult::natives` replaces `nativeSymbols`; the `erase_if` pruning of `nativeSymbols` in `CBCLink.cpp` is no longer needed |
 | `CBCWrap.cpp` | emit `__cbc_natives` and the new descriptor fields; drop `-u` and `--export-dynamic-symbol` for these symbols |
 
 ### 3.8 Engine (E9)
@@ -243,6 +248,11 @@ Linking:
 | Old `.cbc` images and old host ELFs | | not loadable; rebuild (breaking changes are free) |
 | Call to a table function | `call.c @name` (decided at rewrite) | `ld.native` + `call.c.indirect` (range check on each call) |
 | Image size | name per call (7 bytes) | 3 bytes for the load, plus 2 for the indirect call; names appear once |
+
+### 4.1 What this design does not change
+
+* **Native code reading CBC data.** Assembly that reads a C global (`OPENSSL_armcap_P`, doc 35 X7) still fails with "references CBC data ...; CBC globals have no ELF address". The table goes CBC → native only; the native-owned data object of doc 35 (E9) remains the way.
+* Everything in doc 35 X1 (dead-code elimination) and X2 (default visibility). The table needs neither.
 
 ## 5. Alternatives considered
 
@@ -289,7 +299,7 @@ Each step builds and passes `cbc-stdlib-tests/run.sh`, `native/run.sh` and `run-
 
 | Risk | Mitigation |
 |---|---|
-| Header growth touches the engine's file reader and every consumer of the constant 57 | one constant and ten uses (§3.5), found by grep; every image in the tests is regenerated by S2; done first (S1) |
+| Header growth touches the engine's file reader and every consumer of the constant 57 | one constant and a few uses (§3.5), found by grep; every image in the tests is regenerated by S2; done first (S1) |
 | Two ways to call native code (`call.c @name` for libraries, `ld.native` + indirect for product symbols) | the split is exactly "defined in the product" versus "found by name"; the marking is made in one place (the link) |
 | `call.c.indirect` is slower than a folded direct call | measured cost model: the range check is a subtract, a compare, a shift; verify with the existing `run-android.sh` call benchmarks |
 | PIE executable wrap with `__cbc_natives` referencing hidden symbols of the executable | ordinary relative relocations; test on both architectures |

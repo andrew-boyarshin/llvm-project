@@ -128,7 +128,8 @@ Steps 1–3 are done; step 4 (pass the script to the deferred link) is not.
 * **Step 2:** `CBCLinkRequest::restrictExports`/`exportPatterns` are replaced by `isLocalByVersionScript`; `Driver.cpp` builds the matcher and `CBCLink.cpp` hides a default-visibility definition when `classify(name) == VER_NDX_LOCAL`. No demangling unless an `extern "C++"` exact pattern exists.
 * **Step 3:** `-soname`, `--dynamic-list`, `-Bsymbolic*` and `--exclude-libs` give a warning with `--cbc` ("is ignored"). The table `cbcIgnoredOptions` of the design is a short list of `if`s in `Driver.cpp`. `--export-dynamic-symbol` and `--no-dependent-libraries` are not covered.
 * **Tests:** `native/vs_diff.sh` links `vs_diff.cpp` natively and as CBC under ten scripts (the four rows of §2.1, a named-node `local: *` in the last node, `extern "C++"` exact, wildcard and `local:`, an empty script) and compares the exported symbols; all ten agree. `native/run.sh` runs it and tests the warnings. The `extern "C++"` rows needed the syntax `extern "C++" { "ns::f(int)"; }`.
-* **Not done:** lit test for the predicate path (X18), and the demangled-name-without-parameters fallback is gone with the old matcher, so an `extern "C++"` pattern without parameters now names one signature, as in lld.
+* **Lit:** `lld/test/ELF/cbc-version-script.ll` (five scripts, checked on `--cbc-print-exports`) and `cbc-ignored-options.ll`.
+* **Behaviour change:** the old demangled-name-without-parameters fallback is gone with the old matcher, so an `extern "C++"` pattern without parameters now names one signature, as in lld. Not done: step 4 (the script for the deferred link).
 
 ### 2.4 Tests
 
@@ -217,6 +218,7 @@ Parts A, B and C (first branch) are in `lld/CBC/CBCPartition.cpp`; part D is cov
 * **A:** aliases of native functions go into N (`Keep`) and are erased from C, with their remaining uses redirected to the aliasee, before the bodies are stripped. An alias with an offset aliasee, or an alias of native data, is a link error.
 * **B:** `verifyModule` runs on C and on N after partitioning.
 * **C:** a *referenced* declaration in N that C defines, and that has no stub, is a link error naming the user. Unreferenced declarations are ignored: `CloneModule` declares every function of C in N. The second branch (undefined C++ symbols, X9) is not implemented.
+* **Lit:** `lld/test/ELF/cbc-native-alias.ll` checks the saved native part (`--cbc-save-native`): the alias is in N next to `__cbc_nat._ZN1SC2Ei`.
 * **Tests:** `l1_alias_native.cpp` (-O0/-O1/-O2, matches the native build), `l1_alias_exported.cpp` (`dlsym` finds `_ZN1SC1Ei`); both are in `native/run.sh`.
 * **Verified:** `native/run.sh` and `run.sh` (6599 passed) on x86-64. Not run: aarch64, the engine link (its 5 303 objects are not on this machine), so a false positive of check C on the engine link is not excluded.
 
