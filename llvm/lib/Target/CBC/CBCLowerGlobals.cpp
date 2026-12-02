@@ -431,14 +431,16 @@ bool CBCLowerGlobalsLegacy::runOnModule(Module &M) {
 
   // @llvm.used / @llvm.compiler.used (__attribute__((used))) name variables from outside any function; the data image
   // keeps every placed global anyway, so the lists carry no information here and would be users that cannot be
-  // rewritten into image offsets.
+  // rewritten into image offsets. (The link's dead-code elimination, lld/CBC/CBCGC.cpp, has already used the lists as
+  // roots; only now is the information that nobody needs any more dropped, agents/36 D3.)
   llvm::removeFromUsedLists(M, [](Constant *C) {
     return isa<GlobalVariable>(C->stripPointerCasts());
   });
 
   // The third field of an @llvm.global_ctors/dtors entry ("associated data": the ctor of a linkonce static data
   // member is dropped with the variable) is a user outside any function too. The link has already decided what
-  // stays, so null it; the sorted list is consumed by CBCSynthesizeEntry afterwards.
+  // stays (CBCGC.cpp drops the entries whose variable it removed), so null it; the sorted list is consumed by
+  // CBCSynthesizeEntry afterwards.
   for (const char *List : {"llvm.global_ctors", "llvm.global_dtors"}) {
     GlobalVariable *GVList = M.getGlobalVariable(List);
     if (!GVList || !GVList->hasInitializer())

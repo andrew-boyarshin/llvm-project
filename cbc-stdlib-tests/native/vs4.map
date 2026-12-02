@@ -1,0 +1,1 @@
+V1 { global: a_*; nat_pub; local: *; };

@@ -49,6 +49,14 @@ struct CBCLinkRequest {
   /// that name). Empty when there is no script. Such a definition with default visibility becomes hidden, so the
   /// wrap neither exports it nor lets a system library bind to it.
   std::function<bool(llvm::StringRef)> isLocalByVersionScript;
+  /// The version script for the deferred native link (agents/36 D1 step 4): the user's script as the linker
+  /// understood it, plus the symbols the wrap itself must export. Empty when there is no script.
+  std::string deferredVersionScript;
+  /// --gc-sections (agents/36 D3): remove the definitions that no root reaches. \p gcRoots are the `-u` symbols.
+  bool gcSections = false;
+  llvm::ArrayRef<llvm::StringRef> gcRoots;
+  /// --print-gc-sections=<file>: write the names of the removed definitions there.
+  llvm::StringRef printGcSections;
   bool printPartition = false;
   /// --cbc-save-native: prefix for <prefix>.ll / <prefix>.o of the native part (debugging).
   llvm::StringRef saveNative;
@@ -92,6 +100,9 @@ struct CBCLinkResult {
   /// Native symbols of the product's native inputs that CBC code references; the link marks them for the native
   /// table (agents/34). Internal: the wrap uses `natives`.
   llvm::SmallVector<std::string, 0> nativeSymbols;
+  /// Version script text for the deferred native link (request.deferredVersionScript); the wrap writes it to a
+  /// temporary file.
+  std::string versionScript;
   /// The product's native symbol table (agents/34): the symbols the image reaches with `ld.native #i`, in index
   /// order (sorted by name). The wrap emits `__cbc_natives` with exactly these, in this order.
   llvm::SmallVector<std::string, 0> natives;

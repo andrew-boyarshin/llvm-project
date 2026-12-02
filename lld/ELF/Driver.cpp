@@ -3563,10 +3563,18 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
     for (const VersionDefinition &vd : ctx.arg.versionDefinitions)
       if (!vd.localPatterns.empty() || !vd.nonLocalPatterns.empty())
         versionMatcher.emplace(ctx, ctx.arg.versionDefinitions);
-    if (versionMatcher)
+    if (versionMatcher) {
       req.isLocalByVersionScript = [&](StringRef name) {
         return versionMatcher->classify(name) == VER_NDX_LOCAL;
       };
+      // The deferred native link gets the script too (native inputs, the partition's natives, the stubs); the wrap
+      // adds what it has to export itself: the host descriptor and __cbc_lib_start.
+      req.deferredVersionScript = emitVersionScript(
+          ctx.arg.versionDefinitions, {"__cbc_host", "__cbc_lib_start"});
+    }
+    req.gcSections = ctx.arg.gcSections;
+    req.gcRoots = ctx.arg.undefined;
+    req.printGcSections = ctx.arg.printGcSections;
     req.printPartition = ctx.arg.cbcPrintPartition;
     req.saveNative = ctx.arg.cbcSaveNative;
     req.warnNativeHot = !ctx.arg.cbcNoWarnNativeHot;

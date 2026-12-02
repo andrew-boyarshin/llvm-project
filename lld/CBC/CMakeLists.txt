@@ -1,4 +1,5 @@
 add_lld_library(lldCBC
+  CBCGC.cpp
   CBCLink.cpp
   CBCNative.cpp
   CBCPartition.cpp

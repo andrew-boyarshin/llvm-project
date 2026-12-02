@@ -11,6 +11,8 @@
 
 #include "lld/CBC/CBCLink.h"
 
+#include "llvm/ADT/StringSet.h"
+
 namespace llvm {
 class Module;
 }
@@ -24,6 +26,13 @@ namespace cbc {
 bool analyzeNativeInputs(llvm::Module &Composite,
                          llvm::ArrayRef<CBCNativeInput> Inputs,
                          const llvm::Triple &T, CBCLinkResult &Out);
+
+/// The names that native inputs reference (the undefined symbols of the objects and of the archive members that the
+/// link would extract). They are roots of the dead-code elimination (agents/36 D3): native code may call any CBC
+/// definition of that name.
+bool collectNativeUndefs(const llvm::Module &Composite,
+                         llvm::ArrayRef<CBCNativeInput> Inputs,
+                         llvm::StringSet<> &Out);
 
 } // namespace cbc
 } // namespace lld

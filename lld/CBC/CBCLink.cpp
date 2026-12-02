@@ -37,6 +37,7 @@
 #include "llvm/TargetParser/CBCABI.h"
 #include "llvm/TargetParser/Triple.h"
 #include "CBCFileWriter.h"
+#include "CBCGC.h"
 #include "CBCNative.h"
 #include "llvm/Support/GlobPattern.h"
 #include "llvm/ADT/StringSet.h"
@@ -75,6 +76,7 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
   out = CBCLinkResult();
   out.wrap = request.wrap;
   out.hostBuiltins = request.hostBuiltins.str();
+  out.versionScript = request.deferredVersionScript;
   for (StringRef D : request.aotDeps)
     out.aotDeps.push_back(D.str());
 
@@ -238,6 +240,35 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
       if (request.isLocalByVersionScript(N))
         GV.setVisibility(GlobalValue::HiddenVisibility);
     }
+
+  // A CBC image has no sections: code that enumerates one with __start_<name> / __stop_<name> (the linker defines
+  // them in a native link) would find nothing. Say so at link time instead of failing at run time.
+  for (GlobalVariable &GV : Composite->globals())
+    if (GV.isDeclaration() && !GV.use_empty() &&
+        (GV.getName().starts_with("__start_") || GV.getName().starts_with("__stop_")))
+      warn("CBC: '" + GV.getName() + "' enumerates a section, but a CBC image has no sections, so the symbol is not "
+           "defined [-Wcbc-section-ignored]");
+
+  // --gc-sections (agents/36 D3). After the version script has hidden what it makes local (those definitions are no
+  // longer roots), and before the native C++ check, so that a declaration only dead code used is not an error.
+  if (request.gcSections) {
+    StringSet<> Roots;
+    for (StringRef R : request.gcRoots)
+      Roots.insert(R);
+    if (!cbc::collectNativeUndefs(*Composite, request.nativeInputs, Roots))
+      return false;
+    std::vector<std::string> Removed;
+    cbc::gcComposite(*Composite, ExpectedTriple, Roots, Removed);
+    if (!request.printGcSections.empty()) {
+      std::error_code GEC;
+      raw_fd_ostream GOS(request.printGcSections, GEC, sys::fs::OF_Text);
+      if (GEC)
+        error("cannot write " + request.printGcSections + ": " + GEC.message());
+      else
+        for (const std::string &N : Removed)
+          GOS << "removing unused definition " << N << "\n";
+    }
+  }
 
   // Report every native C++ symbol, not just the first: a port has to see the whole list.
   bool HasNativeCxx = false;

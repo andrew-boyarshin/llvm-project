@@ -92,6 +92,25 @@ if [[ -f libra.so && -f librb.so ]]; then
   check table-remote-paired 0 bash -c "./remote_t ./libra.so ./ra.cbc | tail -1 | grep -q '^OK$'"
   check table-remote-reordered-incompatible 0 bash -c "! ./remote_t ./libra.so ./rb.cbc 2>&1 | tail -1 | grep -q '^OK$'"
 else echo "FAIL table-remote-build"; cat err; fail=1; fi
+# --version-script reaches the deferred native link (agents/36 D1 step 4): a native input's symbol that the script makes
+# local is not exported, the node's version is in the product (.gnu.version_d), and the product still loads
+$CLANG -fno-cbc -fPIC -O1 -c "$HERE/vs4_native.c" -o vs4_native.o
+$CLANG -fcbc -O1 -fvisibility=default -shared -fPIC "$HERE/../standalone/lib_a.c" vs4_native.o -Wl,--version-script="$HERE/vs4.map" -o liba_vs4.so > err 2>&1
+check vs4-links 0 test -f liba_vs4.so
+check vs4-native-local-hidden 0 bash -c "! $PREFIX/bin/llvm-nm -D --defined-only liba_vs4.so | grep -q ' nat_priv'"
+check vs4-native-global-exported 0 bash -c "$PREFIX/bin/llvm-nm -D --defined-only liba_vs4.so | grep -q ' nat_pub'"
+check vs4-host-exported 0 bash -c "$PREFIX/bin/llvm-nm -D --defined-only liba_vs4.so | grep -q ' __cbc_host' && $PREFIX/bin/llvm-nm -D --defined-only liba_vs4.so | grep -q ' __cbc_lib_start'"
+check vs4-version-definition 0 bash -c "$PREFIX/bin/llvm-readelf -V liba_vs4.so | grep -q 'V1'"
+gcc -O1 "$HERE/../standalone/main_native.c" -o native_vs4 -ldl -lpthread -L"$CANGJIE_HOME/tools/lib" -lcbcengine -Wl,-rpath,"$CANGJIE_HOME/tools/lib" > err 2>&1
+check vs4-loads-and-runs 0 bash -c "./native_vs4 ./liba_vs4.so | tail -1 | grep -q '^OK$'"
+$CLANG -fcbc -O1 "$HERE/vs4_main.c" vs4_native.o -Wl,--version-script="$HERE/vs4_exe.map" -o t_vs4_exe > err 2>&1
+check vs4-executable-runs 0 ./t_vs4_exe
+# --gc-sections: constructors tied to template static members behave as in a native link; the removed definitions are listed
+for f in a b; do $CLANG -fno-cbc -O1 -fvisibility=hidden -ffunction-sections -fdata-sections -c "$HERE/gc_$f.cpp" -o gcn_$f.o; done
+$CLANG -fno-cbc gcn_a.o gcn_b.o -Wl,--gc-sections -o gc_native
+$CLANG -fcbc -O1 -fvisibility=hidden "$HERE/gc_a.cpp" "$HERE/gc_b.cpp" -Wl,--gc-sections -Wl,--print-gc-sections=gc_removed.txt -o gc_cbc > err 2>&1
+check gc-ctor-same-as-native 0 bash -c "test \"\$(./gc_cbc)\" = \"\$(./gc_native)\" && test \"\$(./gc_cbc)\" = 'unused=1 used=1 both=1'"
+check gc-removes-dead-function 0 grep -q "_Z7touch3av" gc_removed.txt
 # 4. native code referencing CBC data (R3) and a native main (R5)
 $CLANG -fcbc -c "$HERE/data_ref.S" -o data_ref.o
 $CLANG -fcbc "$HERE/main4.c" data_ref.o -o t6 > err 2>&1

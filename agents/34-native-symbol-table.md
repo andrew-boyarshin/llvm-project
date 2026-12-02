@@ -209,7 +209,7 @@ Linking:
   `-u`;
 * `hidden` definitions bind with `R_*_RELATIVE`; the partition's `__cbc_nat.*` and the slots can be made `hidden` and are no longer passed to `--export-dynamic-symbol`;
 * symbols the product exports for other reasons stay default-visibility.
-* **Which table symbols stay in `.dynsym` (S3).** None are added: the deferred link passes no `--export-dynamic-symbol` and no `-u` for table symbols. A native symbol that the product exports is exported because its own object says so (default visibility in a shared product, `-rdynamic` for the executable wrap, which the wrap always passes). The deferred link does not see the version script (doc 36 D1 step 4 is not done), so a script cannot hide a default-visibility symbol of a native input; that was also true before this design.
+* **Which table symbols stay in `.dynsym` (S3).** None are added: the deferred link passes no `--export-dynamic-symbol` and no `-u` for table symbols. A native symbol that the product exports is exported because its own object says so (default visibility in a shared product, `-rdynamic` for the executable wrap, which the wrap always passes). The deferred link sees the version script since doc 36 D1 step 4 (2026-12-03: a regenerated copy with `__cbc_host` and `__cbc_lib_start` added), so a script that makes a native input's symbol local does hide it.
 * the final link line keeps `--no-as-needed`, the library list and `-z nodelete` (they exist for the by-name path and the trampoline table).
 
 ### 3.7 Backend and link

@@ -48,6 +48,12 @@ buildVersionWildcards(Ctx &ctx, llvm::ArrayRef<VersionDefinition> defs);
 const WildcardPattern *findFirstMatch(llvm::ArrayRef<WildcardPattern> pats,
                                       llvm::StringRef name);
 
+// The text of a version script that makes a linker see the same node structure as \p defs (the parsed user script),
+// with \p extraGlobals exported in addition. Empty when \p defs holds no pattern. Used to hand the script to the
+// deferred native link of a CBC product (agents/36 D1 step 4).
+std::string emitVersionScript(llvm::ArrayRef<VersionDefinition> defs,
+                              llvm::ArrayRef<llvm::StringRef> extraGlobals);
+
 class VersionScriptMatcher {
 public:
   VersionScriptMatcher(Ctx &ctx, llvm::ArrayRef<VersionDefinition> defs);

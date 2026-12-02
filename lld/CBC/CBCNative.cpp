@@ -123,26 +123,11 @@ bool scanMember(NativeMember &M) {
   return true;
 }
 
-} // namespace
-
-bool cbc::analyzeNativeInputs(Module &Composite,
-                              ArrayRef<CBCNativeInput> Inputs,
-                              const Triple &T, CBCLinkResult &Out) {
-  if (Inputs.empty())
-    return true;
-
-  // Forwarded argv, original order.
-  for (const CBCNativeInput &In : Inputs) {
-    if (In.kind == CBCNativeInput::WholeArchive)
-      Out.nativeForward.push_back("--whole-archive");
-    Out.nativeForward.push_back(In.path);
-    if (In.kind == CBCNativeInput::WholeArchive)
-      Out.nativeForward.push_back("--no-whole-archive");
-  }
-
-  std::vector<std::unique_ptr<NativeMember>> Members;
-  for (const CBCNativeInput &In : Inputs) {
-    if (In.kind == CBCNativeInput::Object) {
+/// Reads every object and archive member of \p Inputs and scans its symbols.
+bool loadNativeMembers(ArrayRef<cbc::CBCNativeInput> Inputs,
+                       std::vector<std::unique_ptr<NativeMember>> &Members) {
+  for (const cbc::CBCNativeInput &In : Inputs) {
+    if (In.kind == cbc::CBCNativeInput::Object) {
       auto M = std::make_unique<NativeMember>();
       M->name = In.path;
       Expected<std::unique_ptr<object::ObjectFile>> O =
@@ -179,7 +164,7 @@ bool cbc::analyzeNativeInputs(Module &Composite,
       auto M = std::make_unique<NativeMember>();
       M->name = In.path + "(" + MB->getBufferIdentifier().str() + ")";
       M->obj = std::move(*O);
-      M->lazy = In.kind == CBCNativeInput::Archive;
+      M->lazy = In.kind == cbc::CBCNativeInput::Archive;
       Members.push_back(std::move(M));
     }
     if (Err) {
@@ -190,6 +175,29 @@ bool cbc::analyzeNativeInputs(Module &Composite,
   for (auto &M : Members)
     if (!scanMember(*M))
       return false;
+  return true;
+}
+
+} // namespace
+
+bool cbc::analyzeNativeInputs(Module &Composite,
+                              ArrayRef<CBCNativeInput> Inputs,
+                              const Triple &T, CBCLinkResult &Out) {
+  if (Inputs.empty())
+    return true;
+
+  // Forwarded argv, original order.
+  for (const CBCNativeInput &In : Inputs) {
+    if (In.kind == CBCNativeInput::WholeArchive)
+      Out.nativeForward.push_back("--whole-archive");
+    Out.nativeForward.push_back(In.path);
+    if (In.kind == CBCNativeInput::WholeArchive)
+      Out.nativeForward.push_back("--no-whole-archive");
+  }
+
+  std::vector<std::unique_ptr<NativeMember>> Members;
+  if (!loadNativeMembers(Inputs, Members))
+    return false;
 
   // Composite view.
   StringMap<GlobalValue *> CbcDefs;
@@ -345,4 +353,50 @@ bool cbc::analyzeNativeInputs(Module &Composite,
 
   llvm::sort(Out.nativeSymbols);
   return Ok;
+}
+
+bool cbc::collectNativeUndefs(const Module &Composite,
+                              ArrayRef<CBCNativeInput> Inputs,
+                              StringSet<> &Out) {
+  if (Inputs.empty())
+    return true;
+  std::vector<std::unique_ptr<NativeMember>> Members;
+  if (!loadNativeMembers(Inputs, Members))
+    return false;
+  // The same closure as analyzeNativeInputs, with what the composite declares today (a superset of what survives
+  // the elimination, so the roots are too).
+  StringSet<> Needed;
+  for (const GlobalValue &GV : Composite.global_values())
+    if (GV.isDeclaration() && !GV.use_empty())
+      Needed.insert(GV.getName());
+  for (auto &M : Members)
+    if (!M->lazy) {
+      M->extracted = true;
+      for (auto &U : M->undefs)
+        Needed.insert(U.getKey());
+    }
+  for (bool Progress = true; Progress;) {
+    Progress = false;
+    for (auto &M : Members) {
+      if (M->extracted)
+        continue;
+      bool Hit = false;
+      for (auto &D : M->defs)
+        if (Needed.contains(D.getKey())) {
+          Hit = true;
+          break;
+        }
+      if (!Hit)
+        continue;
+      M->extracted = true;
+      Progress = true;
+      for (auto &U : M->undefs)
+        Needed.insert(U.getKey());
+    }
+  }
+  for (auto &M : Members)
+    if (M->extracted)
+      for (auto &U : M->undefs)
+        Out.insert(U.getKey());
+  return true;
 }

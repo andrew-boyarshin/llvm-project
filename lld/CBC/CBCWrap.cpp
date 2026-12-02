@@ -473,6 +473,25 @@ std::string findHostBuiltins(const Triple &Host) {
 }
 
 /// Temp files to delete after the deferred link: newline separated.
+/// Writes the version script for the deferred link (agents/36 D1 step 4) to a temporary file and returns its path;
+/// empty when there is no script. The path is appended to \p Temps (removed after the link).
+std::string writeVersionScript(const cbc::CBCLinkResult &Result,
+                               SmallVectorImpl<std::string> &Temps) {
+  if (Result.versionScript.empty())
+    return {};
+  SmallString<256> Path;
+  int FD = -1;
+  if (std::error_code EC = sys::fs::createTemporaryFile("cbc-vs", "map", FD, Path)) {
+    error("CBC wrap: cannot create the version script: " + EC.message());
+    return {};
+  }
+  raw_fd_ostream OS(FD, /*shouldClose=*/true);
+  OS << Result.versionScript;
+  OS.close();
+  Temps.push_back(std::string(Path));
+  return std::string(Path);
+}
+
 std::string joinTemps(StringRef Wrap, ArrayRef<std::string> Extra) {
   std::string S = Wrap.str();
   for (const std::string &E : Extra)
@@ -524,11 +543,18 @@ bool emitSharedWrap(StringRef outputPath, const CBCLinkResult &result,
 
   SmallVector<std::string, 32> Storage;
   auto push = [&](Twine S) { Storage.emplace_back(S.str()); };
+  SmallVector<std::string, 4> ExtraTemps(result.generatedObjects.begin(),
+                                          result.generatedObjects.end());
+  std::string VersionScript = writeVersionScript(result, ExtraTemps);
   push("ld.lld");
   push("-shared");
   push("-o");
   push(outputPath);
   push(TmpPath);
+  if (!VersionScript.empty()) {
+    push("--version-script=" + VersionScript);
+    push("--undefined-version");
+  }
   // Native part of the module (agents/31), then native inputs (agents/30 §5)
   // in original order, right after the wrap object.
   for (const std::string &Obj : result.generatedObjects)
@@ -566,7 +592,7 @@ bool emitSharedWrap(StringRef outputPath, const CBCLinkResult &result,
   SmallVector<const char *, 32> Argv;
   for (const std::string &S : Storage)
     Argv.push_back(S.c_str());
-  setDeferredNativeLink(Argv, joinTemps(TmpPath, result.generatedObjects));
+  setDeferredNativeLink(Argv, joinTemps(TmpPath, ExtraTemps));
   return true;
 }
 
@@ -600,12 +626,19 @@ bool emitExecutableWrap(StringRef outputPath, const CBCLinkResult &result,
 
   SmallVector<std::string, 48> Storage;
   auto push = [&](Twine S) { Storage.emplace_back(S.str()); };
+  SmallVector<std::string, 4> ExtraTemps(result.generatedObjects.begin(),
+                                          result.generatedObjects.end());
+  std::string VersionScript = writeVersionScript(result, ExtraTemps);
   push(Clang);
   push("-pie");
   push("-rdynamic");
   push("-o");
   push(outputPath);
   push(TmpPath);
+  if (!VersionScript.empty()) {
+    push("-Wl,--version-script=" + VersionScript);
+    push("-Wl,--undefined-version");
+  }
   for (const std::string &Obj : result.generatedObjects)
     push(Obj);
   for (const std::string &Item : result.nativeForward) {
@@ -632,7 +665,7 @@ bool emitExecutableWrap(StringRef outputPath, const CBCLinkResult &result,
   SmallVector<const char *, 48> Argv;
   for (const std::string &S : Storage)
     Argv.push_back(S.c_str());
-  setDeferredExternalLink(Argv, joinTemps(TmpPath, result.generatedObjects));
+  setDeferredExternalLink(Argv, joinTemps(TmpPath, ExtraTemps));
   return true;
 }
 

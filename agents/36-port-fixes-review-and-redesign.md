@@ -122,14 +122,15 @@ added to the first `global:` node of a generated copy of the script. Do not do t
 
 ### 2.3a Status: implemented (2026-12-02)
 
-Steps 1–3 are done; step 4 (pass the script to the deferred link) is not.
+Steps 1–4 are done (step 4 on 2026-12-03).
 
 * **Step 1:** `lld/ELF/VersionScriptMatcher.{h,cpp}` holds `buildVersionWildcards`, `findFirstMatch`, `demangleForVersion` and `VersionScriptMatcher::classify` (exact names, `extern "C++"` exact names, then the ordered wildcards). `SymbolTable::scanVersionScript` uses the same wildcard builder and matcher.
 * **Step 2:** `CBCLinkRequest::restrictExports`/`exportPatterns` are replaced by `isLocalByVersionScript`; `Driver.cpp` builds the matcher and `CBCLink.cpp` hides a default-visibility definition when `classify(name) == VER_NDX_LOCAL`. No demangling unless an `extern "C++"` exact pattern exists.
 * **Step 3:** `-soname`, `--dynamic-list`, `-Bsymbolic*` and `--exclude-libs` give a warning with `--cbc` ("is ignored"). The table `cbcIgnoredOptions` of the design is a short list of `if`s in `Driver.cpp`. `--export-dynamic-symbol` and `--no-dependent-libraries` are not covered.
 * **Tests:** `native/vs_diff.sh` links `vs_diff.cpp` natively and as CBC under ten scripts (the four rows of §2.1, a named-node `local: *` in the last node, `extern "C++"` exact, wildcard and `local:`, an empty script) and compares the exported symbols; all ten agree. `native/run.sh` runs it and tests the warnings. The `extern "C++"` rows needed the syntax `extern "C++" { "ns::f(int)"; }`.
 * **Lit:** `lld/test/ELF/cbc-version-script.ll` (five scripts, checked on `--cbc-print-exports`) and `cbc-ignored-options.ll`.
-* **Behaviour change:** the old demangled-name-without-parameters fallback is gone with the old matcher, so an `extern "C++"` pattern without parameters now names one signature, as in lld. Not done: step 4 (the script for the deferred link).
+* **Behaviour change:** the old demangled-name-without-parameters fallback is gone with the old matcher, so an `extern "C++"` pattern without parameters now names one signature, as in lld.
+* **Step 4:** `emitVersionScript` (`lld/ELF/VersionScriptMatcher.cpp`) writes the parsed script back as text with the same node structure (anonymous or named, `local:` per node, `extern "C++"` blocks, exact names quoted) and adds `__cbc_host` and `__cbc_lib_start` to the first global list, because the engine finds both with `dlsym`. The wrap writes it to a temporary file and passes `--version-script=` and `--undefined-version` to the deferred link (`ld.lld`, or `-Wl,` through clang for the executable wrap), so the script now governs the native inputs' symbols, the partition's natives and the stubs, and the product has the `.gnu.version_d` entries of named nodes. Tests: `native/run.sh` `vs4-*` (a native input's `local:` symbol is not exported, the host symbols are, `V1` is in `llvm-readelf -V`, the library loads and runs, an executable with a script runs). `--exclude-libs`, `--dynamic-list`, `-Bsymbolic` and `-soname` are still reported as ignored.
 
 ### 2.4 Tests
 
@@ -242,7 +243,7 @@ Both fixes are correct only because the CBC link has no GC. They remove informat
 Today both are dropped in `CBCLowerGlobals` (`:383`, `:390`), after merging and after partitioning. The moment a GlobalDCE is added (X1: needed to get rid of the 17 `dead_stubs.c` definitions and
 to shrink 89.6 MB towards 24.8 MB), the order matters.
 
-Design (to be done together with X1, not before):
+Design (implemented together with X1, see §4.1; step 2 and step 4 needed a correction there):
 
 1. Run GlobalDCE *before* `partitionComposite`, with these roots: definitions that match the export predicate of D1 (or all default-visibility definitions
    when there is no script), `main`, `llvm.used`/`llvm.compiler.used` members, all non-associated ctor/dtor entries, symbols named by `-u`, `__cbc*`, and anything native inputs reference
@@ -256,6 +257,17 @@ Also note for T1: `used` + `section("name")` loses its section in a CBC image (t
 `-Wcbc-section-ignored` is cheap and avoids the next silent failure.
 
 ---
+
+### 4.1 Status: implemented (2026-12-03)
+
+D3 is X1: `--gc-sections` now works in the CBC link (`lld/CBC/CBCGC.{h,cpp}`, called from `CBCLink.cpp` after the version script has hidden what it makes local and before the native C++ check; off unless `--gc-sections` is given, as in a native link).
+
+* **Algorithm.** A mark and sweep of the composite, not LLVM's `GlobalDCE` (which treats every external definition as live and does not know tied constructors). Roots: `main`; every default-visibility definition (it is exported; an executable wrap passes `-rdynamic`); the names that the backend or the entry synthesizer introduces (`__cbc*`, `__emutls*`, `__gcc_*`, `__gxx_*`, `__cxa_*`, `_Unwind_*`, and everything `TargetLibraryInfo` or `RuntimeLibcallsInfo` knows, which is what LTO keeps too); functions marked `cbc-export`; `llvm.used` and `llvm.compiler.used`; the constructors and destructors of `llvm.global_ctors` and `llvm.global_dtors`; `-u` symbols; the symbols native inputs reference (the undefined symbols of the objects and of the archive members that would be extracted: `collectNativeUndefs`). Unused declarations go too, so a `_Z` declaration only dead code used no longer fails the link. `--print-gc-sections=<file>` lists the removed definitions.
+* **Correction of step 2 and of the test of step 4.** The design said a constructor tied to a variable is live iff the variable is, and expected the constructor of an unreferenced `weak_odr` template static member not to run. That is not what a native link does. clang puts explicit instantiations in `llvm.used`, and for a variable in a comdat the ELF lowering puts the constructor into the comdat group, where `.init_array` is a root: the constructor always runs (`gc_a.cpp`, GNU ld and `--gc-sections`: `unused=1 used=1 both=1`). Only a tied variable *without* a comdat gets `SHF_LINK_ORDER`, i.e. dies with the variable. `CBCGC.cpp` does exactly that; `native/gc_a.cpp` compares the CBC result with the native one, and `lld/test/ELF/cbc-gc.ll` covers a tied non-comdat variable (removed with its constructor when unreferenced, kept when referenced), a comdat one (kept), `llvm.used`, `-u`, native references, libcall names and a version script.
+* **`CBCLowerGlobals`.** Its comments at the `removeFromUsedLists` and constructor-nulling code now say that the link has used the information before; nothing else changed there.
+* **`-Wcbc-section-ignored`.** A declaration named `__start_<x>` or `__stop_<x>` that is used makes the link warn that a CBC image has no sections (a native link defines those symbols). The `used` + `section("name")` loss of the section itself is not reported: it is invisible unless something enumerates the section.
+* **Validation.** The full suite (`run.sh`, 6599 programs), `native`, `standalone` and `abi-parity` pass with `-Wl,--gc-sections` added to every link (a wrapper prefix, so GC runs on all of them), and the phone run too. On a libc++ program GC removed only a few kilobytes (the engine's gain comes from hidden definitions that nothing reaches, which that test does not have); the size the engine port needs has not been measured because its objects are not on this machine.
+* **Not done.** Roots from `--dynamic-list` and `--export-dynamic-symbol`; `--gc-sections` for the native part's own functions (the native link does its own).
 
 ## 5. D4 — Tests that would catch regressions of T1–T13
 

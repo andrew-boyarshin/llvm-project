@@ -9,6 +9,7 @@
 #include "VersionScriptMatcher.h"
 #include "lld/Common/ErrorHandler.h"
 #include "llvm/Demangle/Demangle.h"
+#include "llvm/Support/raw_ostream.h"
 #include <optional>
 
 using namespace llvm;
@@ -108,6 +109,72 @@ uint16_t VersionScriptMatcher::classify(StringRef name) const {
   if (const WildcardPattern *p = findFirstMatch(wildcards, name))
     return p->versionId;
   return VER_NDX_GLOBAL;
+}
+
+// One section of a node ("global:" or "local:"): the patterns in their original order; consecutive `extern "C++"`
+// patterns share a block. Exact names are quoted; a wildcard of an `extern "C++"` block stays unquoted (a quoted one
+// would be taken literally there).
+static void emitPatterns(raw_ostream &OS, ArrayRef<SymbolVersion> pats) {
+  bool inCpp = false;
+  auto close = [&] {
+    if (inCpp)
+      OS << "    };\n";
+    inCpp = false;
+  };
+  for (const SymbolVersion &sv : pats) {
+    if (sv.isExternCpp != inCpp) {
+      close();
+      if (sv.isExternCpp) {
+        OS << "    extern \"C++\" {\n";
+        inCpp = true;
+      }
+    }
+    OS << "    ";
+    if (sv.isExternCpp && sv.hasWildcard)
+      OS << sv.name;
+    else
+      OS << '"' << sv.name << '"';
+    OS << ";\n";
+  }
+  close();
+}
+
+std::string emitVersionScript(ArrayRef<VersionDefinition> defs,
+                              ArrayRef<StringRef> extraGlobals) {
+  bool any = false;
+  for (const VersionDefinition &d : defs)
+    any |= !d.nonLocalPatterns.empty() || !d.localPatterns.empty();
+  if (!any)
+    return {};
+  std::string text;
+  raw_string_ostream OS(text);
+  auto extras = [&] {
+    for (StringRef g : extraGlobals)
+      OS << "    \"" << g << "\";\n";
+  };
+  if (defs.size() <= 2) {
+    // Anonymous node: defs[VER_NDX_GLOBAL] holds its global patterns, defs[VER_NDX_LOCAL] its local ones.
+    OS << "{\n  global:\n";
+    extras();
+    emitPatterns(OS, defs[VER_NDX_GLOBAL].nonLocalPatterns);
+    OS << "  local:\n";
+    emitPatterns(OS, defs[VER_NDX_LOCAL].localPatterns);
+    OS << "};\n";
+  } else {
+    bool first = true;
+    for (size_t i = 2; i != defs.size(); ++i) {
+      const VersionDefinition &d = defs[i];
+      OS << d.name << " {\n  global:\n";
+      if (first)
+        extras();
+      first = false;
+      emitPatterns(OS, d.nonLocalPatterns);
+      OS << "  local:\n";
+      emitPatterns(OS, d.localPatterns);
+      OS << "};\n";
+    }
+  }
+  return text;
 }
 
 } // namespace lld::elf
