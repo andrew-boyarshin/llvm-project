@@ -651,6 +651,13 @@ public:
     }
     CBCFileBuildResult Built =
         buildCBCFile(Methods, Image, AotDeps, Wrap);
+    CBCImageMap Map;
+    for (const CBCCompiledMethod &Meth : Methods)
+      Map.Methods.emplace_back(Meth.Name, static_cast<uint32_t>(Meth.Code.size()));
+    Map.FileBytes = Built.Bytes.size();
+    Map.DataImageBytes = Image.SizeBytes;
+    Map.Natives = Image.Natives.size();
+    CBCStoreMapOnTargetMachine(TM, std::move(Map));
     CBCStoreExportsOnTargetMachine(TM, std::move(Built.Exports));
     OutStreamer->switchSection(getObjFileLowering().getTextSection());
     OutStreamer->emitBytes(Built.Bytes);

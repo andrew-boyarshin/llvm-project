@@ -79,7 +79,20 @@ CBCFileBuildResult buildCBCFile(ArrayRef<CBCCompiledMethod> Methods,
                                 StringRef AotDeps = {},
                                 bool RequireLibStart = false);
 
+/// What the image consists of, for a link map (agents/37 §4.6, `-Map`).
+struct CBCImageMap {
+  /// Every method: name and the bytes of its code.
+  SmallVector<std::pair<std::string, uint32_t>, 0> Methods;
+  uint64_t FileBytes = 0;      // the whole .cbc image
+  uint64_t DataImageBytes = 0; // the data image that the globals were laid out in
+  uint32_t Natives = 0;        // entries of the native table
+};
+
 class TargetMachine;
+
+/// Store / take the link map data of the image the AsmPrinter built.
+void CBCStoreMapOnTargetMachine(TargetMachine &TM, CBCImageMap Map);
+CBCImageMap CBCTakeMapFromTargetMachine(TargetMachine &TM);
 
 /// Store / take the export table produced by CBCAsmPrinter on CBCTargetMachine.
 void CBCStoreExportsOnTargetMachine(TargetMachine &TM,

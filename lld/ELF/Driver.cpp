@@ -60,6 +60,8 @@
 #include "llvm/Config/llvm-config.h"
 #include "llvm/LTO/LTO.h"
 #include "llvm/Object/Archive.h"
+#include "llvm/Demangle/Demangle.h"
+#include "llvm/Object/ELFObjectFile.h"
 #include "llvm/Object/IRObjectFile.h"
 #include "llvm/Remarks/HotnessThresholdParser.h"
 #include "llvm/Support/CommandLine.h"
@@ -124,6 +126,43 @@ static StringRef cbcOmitStem(StringRef soName, SmallString<64> &storage) {
     return {};
   storage = stem;
   return storage;
+}
+
+// The symbols that the host libraries of a CBC product define (agents/37 §4.8): what `--no-undefined` is checked against.
+// A linker script such as glibc's libc.so is followed to the files it names.
+static void addDynamicSymbols(StringRef path, StringSet<> &out, unsigned depth = 0) {
+  ErrorOr<std::unique_ptr<MemoryBuffer>> buf = MemoryBuffer::getFile(path);
+  if (!buf)
+    return;
+  StringRef data = (*buf)->getBuffer();
+  if (data.starts_with("\x7f" "ELF")) {
+    Expected<std::unique_ptr<object::ObjectFile>> obj = object::ObjectFile::createObjectFile((*buf)->getMemBufferRef());
+    if (!obj) {
+      consumeError(obj.takeError());
+      return;
+    }
+    if (auto *elf = dyn_cast<object::ELFObjectFileBase>(obj->get()))
+      for (const object::ELFSymbolRef s : elf->getDynamicSymbolIterators()) {
+        Expected<uint32_t> flags = s.getFlags();
+        Expected<StringRef> name = s.getName();
+        if (!flags || !name) {
+          consumeError(flags.takeError());
+          consumeError(name.takeError());
+          continue;
+        }
+        if (!(*flags & object::SymbolRef::SF_Undefined) && !name->empty())
+          out.insert(*name);
+      }
+    return;
+  }
+  if (depth >= 3 || data.size() > (1 << 16))
+    return;
+  SmallVector<StringRef, 16> toks;
+  data.split(toks, ' ', -1, false);
+  for (StringRef t : toks)
+    for (StringRef w : llvm::split(t, '\n'))
+      if (w.starts_with("/") && !w.starts_with("/*"))
+        addDynamicSymbols(w, out, depth + 1);
 }
 
 static void makeCBCRequest(Ctx &ctx, SmallVectorImpl<MemoryBufferRef> &wholeMods,
@@ -821,6 +860,20 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       !args.hasArg(OPT_no_warnings);
   ctx.e.suppressWarnings = args.hasArg(OPT_no_warnings);
   ctx.arg.noinhibitExec = args.hasArg(OPT_noinhibit_exec);
+
+  // --cbc-check-options: every option of lld must have a verdict in a CBC link (agents/37 §3.1).
+  if (args.hasArg(OPT_cbc_check_options)) {
+    for (unsigned id = 1, n = parser.getNumOptions(); id <= n; ++id) {
+      const opt::Option o = parser.getOption(id).getUnaliasedOption();
+      if (o.getKind() == opt::Option::InputClass || o.getKind() == opt::Option::UnknownClass)
+        continue;
+      StringRef name = o.getName();
+      name.consume_back("=");
+      if (!cbcOptionListed(name))
+        Msg(ctx) << "cbc-option-unlisted: " << name;
+    }
+    return;
+  }
 
   // Handle -help
   if (args.hasArg(OPT_help)) {
@@ -3642,6 +3695,44 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
       defsyms.push_back(a->getValue());
     req.wrapNames = wrapNames;
     req.defsyms = defsyms;
+    // --no-undefined / -z defs: CBC code's undefined symbols must exist in the libraries of the product.
+    bool noUndefined = false, warnUndefined = false, ignoreUndefined = false;
+    for (opt::Arg *a : args) {
+      StringRef n = a->getOption().getUnaliasedOption().getName();
+      n.consume_back("=");
+      if (n == "no-undefined")
+        noUndefined = true;
+      else if (n == "z" && StringRef(a->getValue()) == "defs")
+        noUndefined = true;
+      else if (n == "z" && StringRef(a->getValue()) == "undefs")
+        noUndefined = false;
+      else if (n == "warn-unresolved-symbols")
+        warnUndefined = true;
+      else if (n == "unresolved-symbols" && StringRef(a->getValue()) == "ignore-all")
+        ignoreUndefined = true;
+    }
+    StringSet<> hostSymbols;
+    if (noUndefined && !ignoreUndefined) {
+      bool complete = true;
+      for (StringRef lib : {"c", "m", "dl", "pthread", "rt", "gcc_s", "resolv", "cbcengine"}) {
+        if (std::optional<std::string> p = searchLibrary(ctx, lib))
+          addDynamicSymbols(*p, hostSymbols);
+        else if (lib == "c" || lib == "cbcengine")
+          complete = false;
+      }
+      if (!complete) {
+        Warn(ctx) << "--cbc: --no-undefined cannot be checked for the CBC code: libc or libcbcengine was not found "
+                     "in the library search paths";
+      } else {
+        req.isKnownExternal = [&](StringRef name) {
+          if (hostSymbols.contains(name))
+            return true;
+          Symbol *s = ctx.symtab->find(name);
+          return s && s->isShared();
+        };
+        req.undefinedIsWarning = warnUndefined;
+      }
+    }
     req.bsymbolic = ctx.arg.bsymbolic != BsymbolicKind::None;
     req.deferredArgs = deferredArgs;
     req.printDeferredLink = ctx.arg.cbcPrintDeferredLink;
@@ -3690,6 +3781,28 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
         Msg(ctx) << "cbc-export: " << E.name
                  << (E.defaultVis ? " default" : " hidden")
                  << (E.addressTaken ? " address-taken" : "");
+    // -Map: the map of the native link is the deferred link's; the CBC image gets one of its own (agents/37 Q4).
+    if (!ctx.arg.mapFile.empty() && ctx.arg.mapFile != "-") {
+      std::vector<std::pair<std::string, uint32_t>> methods = Result.map.methods;
+      llvm::sort(methods, [](const auto &a, const auto &b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
+      std::error_code mapEc;
+      raw_fd_ostream mapOut((ctx.arg.mapFile + ".cbc").str(), mapEc, sys::fs::OF_Text);
+      if (mapEc) {
+        Err(ctx) << "CBC: cannot write " << ctx.arg.mapFile << ".cbc: " << mapEc.message();
+      } else {
+        mapOut << "# CBC image of " << ctx.arg.outputFile << "\n"
+               << "# image file: " << Result.map.fileBytes << " bytes; data image: " << Result.map.dataImageBytes
+               << " bytes; native table: " << Result.map.natives << " entries; methods: " << methods.size() << "\n"
+               << "# code bytes  method\n";
+        for (const auto &m : methods) {
+          mapOut << format("%11u", m.second) << "  " << m.first;
+          std::string dm = llvm::demangle(m.first);
+          if (dm != m.first)
+            mapOut << "  # " << dm;
+          mapOut << "\n";
+        }
+      }
+    }
     if (ctx.arg.cbcPrintNatives)
       for (const auto &It : llvm::enumerate(Result.natives))
         Msg(ctx) << "cbc-native: #" << It.index() << " " << It.value();

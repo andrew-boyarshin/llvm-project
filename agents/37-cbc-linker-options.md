@@ -308,8 +308,8 @@ P1 and P2 are independent of the rest and remove the "build succeeds, product is
 |---|---|---|
 | Q1 | Executable wrap: drop the unconditional `-rdynamic` (P6)? | yes, behind `--export-dynamic`; it is the only way `--export-dynamic` and `--dynamic-list` can mean anything for an executable |
 | Q2 | `-Bsymbolic` for the native table entries by default (removes the interposition caveat of `34`)? | no: it changes the native part's semantics for everyone; document it as the remedy |
-| Q3 | Implement `--no-undefined` in the CBC link from `ctx.sharedFiles`? | later; needs the same set of "known to the engine" names as the unresolved-symbol diagnostic |
-| Q4 | `-Map`: also write the CBC image's contents (functions with sizes) to `<map>.cbc`? | yes, cheap and useful for the 89.6 MB problem; separate item |
+| Q3 | Implement `--no-undefined` in the CBC link from `ctx.sharedFiles`? | **done** (§11.1): shared files of the link plus the host libraries' dynamic symbols |
+| Q4 | `-Map`: also write the CBC image's contents (functions with sizes) to `<map>.cbc`? | **done** (§11.1) |
 | Q5 | Per-option verdict table as a generated `.inc` or a hand table with a build-time check? | hand table with a check: the reasons are prose |
 | Q6 | `-soname` for the executable wrap: warn or ignore? | warn once (it is almost always a build-system mistake) |
 
@@ -344,4 +344,16 @@ Things the tests found that the design did not say:
 * `--no-undefined` (the NDK default) failed on Android: the wrap calls `abort` and `dprintf`, and the deferred link did not link libc there. `-lc` is always linked now.
 * `--export-dynamic-symbol` printed "--dynamic-list is ignored"; there is no such message any more.
 
-Not done: `--no-undefined` checked in the CBC link itself (Q3), `-Map` of the CBC image (Q4), the build-time check that every option of `Options.td` is in the table (an unknown option is a warning instead), `-pie`/`-nostdlib` handling in the clang driver, `--wrap` of data symbols that native objects reference through a different spelling.
+### 11.1 The remaining items (2026-12-03)
+
+| Item | What was done |
+|---|---|
+| `--no-undefined` / `-z defs` in the CBC link (Q3) | `Driver.cpp` reads the dynamic symbols of the host libraries (`c m dl pthread rt gcc_s resolv cbcengine`, found in the search paths; glibc's `libc.so` linker script is followed to the files it names) and `CBCLink.cpp` reports every used declaration that no CBC code, native input, shared library of the link or host library defines: `error: CBC: undefined symbol: <name>`. `--warn-unresolved-symbols` makes it a warning, `--unresolved-symbols=ignore-all` or `-z undefs` switch it off; if libc or libcbcengine cannot be found the check is skipped with a warning. Only with the option, as in a native link (the engine still resolves everything else at run time). |
+| `-Map` of the CBC image (Q4) | `-Map=<file>` also writes `<file>.cbc`: the size of the image, the data image, the native table and every method with its code bytes, largest first (demangled in a comment). The AsmPrinter hands the sizes to the link through the target machine (`CBCImageMap`). |
+| Every option has a verdict, checked | `--cbc-check-options` lists the options of lld that the table does not know; `cbc-options.ll` requires the list to be empty. 22 options were missing and are classified now. A new lld option without a verdict fails that test. |
+| clang `-pie` / `-no-pie` | For an executable `-pie` is accepted silently and `-no-pie` is `unsupported option` (the wrap is always PIE); for a shared library both keep clang's "argument unused" warning. `-nostdlib` needs no change: the driver already leaves out libc++ and libc++abi and the toolchain still adds the crt and the builtins it must have. |
+| `--wrap` of data symbols | Already worked (`applyWrap` and the native-undefined mapping do not depend on the kind of symbol); now tested against a native link (`wrap-data-symbol`). |
+
+Tests added: `flags.sh` (`wrap-data-symbol`, `no-undefined-*`, `map-of-the-cbc-image`, `clang-pie-and-no-pie`, 30 checks in all), the table-completeness and `--no-undefined` lines of `cbc-options.ll`. Unchanged: `run.sh` 6599, `native/run.sh` 76 checks, `standalone`, `abi-parity`, 10 lit tests, `run-android.sh` (including the NDK link line, which has `--no-undefined`).
+
+Nothing of doc 37 is open. Known limits: the `--no-undefined` check trusts the dynamic symbols of the host libraries found at link time (a symbol that exists only on an older device is not noticed), and a symbol that only the Cangjie runtime or the application provides must be given on the link line or the check switched off.

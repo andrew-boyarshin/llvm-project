@@ -150,6 +150,56 @@ $CC -fno-cbc -O1 -fno-inline wm.c wn.o wf.c -Wl,--wrap=foo -o wrapn_nat > err 2>
 $CC -fcbc -O1 -fno-inline wm.c wn.o wf.c -Wl,--wrap=foo -o wrapn_cbc > err2 2>&1
 if [[ "$(./wrapn_nat)" == 41 && "$(./wrapn_cbc)" == 41 ]]; then ok wrap-native-input; else bad wrap-native-input err err2; fi
 
+# ---- --wrap of a data symbol -----------------------------------------------------------------------------------------------
+cat > wda.c <<'EOT'
+#include <stdio.h>
+extern int wv;
+extern int real_wv(void);
+int main(void) { printf("%d %d\n", wv, real_wv()); return 0; }
+EOT
+cat > wdb.c <<'EOT'
+int wv = 1;
+int __wrap_wv = 100;
+extern int __real_wv;
+int real_wv(void) { return __real_wv; }
+EOT
+$CC -fno-cbc -O1 wda.c wdb.c -Wl,--wrap=wv -o wd_nat > err 2>&1
+$CC -fcbc -O1 wda.c wdb.c -Wl,--wrap=wv -o wd_cbc > err2 2>&1
+if [[ "$(./wd_nat)" == "100 1" && "$(./wd_cbc)" == "100 1" ]]; then ok wrap-data-symbol; else bad wrap-data-symbol err err2; fi
+
+# ---- --no-undefined / -z defs checked in the CBC link ---------------------------------------------------------------------------
+cat > un.c <<'EOT'
+#include <stdio.h>
+#include <math.h>
+extern int no_such_function(int);
+int un_use(int x) { printf("%f\n", sin(x)); return no_such_function(x); }
+EOT
+cat > unz.c <<'EOT'
+#include <stdio.h>
+#include <math.h>
+extern unsigned long crc32(unsigned long, const unsigned char *, unsigned);
+int unz_use(int x) { printf("%f %lu\n", sin(x), crc32(0, (const unsigned char *)"ab", 2)); return x; }
+EOT
+$CC -fcbc -O1 -fPIC -shared un.c -o un0.so > err 2>&1; rc0=$?
+$CC -fcbc -O1 -fPIC -shared un.c -Wl,--no-undefined -o un1.so > err1 2>&1; rc1=$?
+$CC -fcbc -O1 -fPIC -shared un.c -Wl,-z,defs -o un2.so > err2 2>&1; rc2=$?
+if [[ $rc0 -eq 0 && $rc1 -ne 0 && $rc2 -ne 0 ]] && grep -q "undefined symbol: no_such_function" err1 err2; then ok no-undefined-cbc-symbol; else bad no-undefined-cbc-symbol err1 err2; fi
+$CC -fcbc -O1 -fPIC -shared un.c -Wl,--no-undefined -Wl,--warn-unresolved-symbols -o un3.so > err 2>&1; rc3=$?
+$CC -fcbc -O1 -fPIC -shared un.c -Wl,--no-undefined -Wl,--unresolved-symbols=ignore-all -o un4.so > err2 2>&1; rc4=$?
+if [[ $rc3 -eq 0 && $rc4 -eq 0 ]] && grep -q "warning: CBC: undefined symbol" err && ! grep -q "undefined symbol" err2; then ok no-undefined-policies; else bad no-undefined-policies err err2; fi
+$CC -fcbc -O1 -fPIC -shared unz.c -Wl,--no-undefined -o un5.so > err 2>&1; rc5=$?
+$CC -fcbc -O1 -fPIC -shared unz.c -lz -Wl,--no-undefined -o un6.so > err2 2>&1; rc6=$?
+if [[ $rc5 -ne 0 && $rc6 -eq 0 ]] && grep -q "undefined symbol: crc32" err; then ok no-undefined-libraries-of-the-link; else bad no-undefined-libraries-of-the-link err err2; fi
+
+# ---- -Map: the native link's map, and one of the CBC image -----------------------------------------------------------------------
+$CC -fcbc -O1 -fPIC -fvisibility=default -shared exmain.c libexa.a libexn.a -Wl,-Map=ex.map -o exm.so > err 2>&1
+if [[ -s ex.map && -s ex.map.cbc ]] && grep -q "^# CBC image of exm.so" ex.map.cbc && grep -q " exa_fn" ex.map.cbc && grep -q "native table: " ex.map.cbc; then ok map-of-the-cbc-image; else bad map-of-the-cbc-image err; fi
+
+# ---- clang: -pie is accepted for an executable, -no-pie is refused ------------------------------------------------------------------
+$CC -fcbc -O1 dl.c -pie -o pie_exe > err 2>&1; rc1=$?
+$CC -fcbc -O1 dl.c -no-pie -o nopie_exe > err2 2>&1; rc2=$?
+if [[ $rc1 -eq 0 && "$(./pie_exe)" == 5 ]] && ! grep -q "unused" err && [[ $rc2 -ne 0 ]] && grep -q "unsupported option '-no-pie'" err2; then ok clang-pie-and-no-pie; else bad clang-pie-and-no-pie err err2; fi
+
 # ---- --defsym of a CBC symbol is refused ------------------------------------------------------------------------------------
 $CC -fcbc -O1 -fPIC -fvisibility=default -shared exmain.c libexa.a -Wl,--defsym=ex_alias=exa_fn -o ds.so > err 2>&1
 if [[ $? -ne 0 ]] && ! [[ -f ds.so ]] && grep -q "defined by CBC code" err; then ok defsym-cbc-symbol-refused; else bad defsym-cbc-symbol-refused err; fi

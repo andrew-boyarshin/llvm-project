@@ -178,6 +178,14 @@ void llvm::CBCStoreExportsOnTargetMachine(TargetMachine &TM,
   static_cast<CBCTargetMachine &>(TM).Exports = std::move(Exports);
 }
 
+void llvm::CBCStoreMapOnTargetMachine(TargetMachine &TM, CBCImageMap Map) {
+  static_cast<CBCTargetMachine &>(TM).Map = std::move(Map);
+}
+
+CBCImageMap llvm::CBCTakeMapFromTargetMachine(TargetMachine &TM) {
+  return std::move(static_cast<CBCTargetMachine &>(TM).Map);
+}
+
 SmallVector<CBCExport, 0>
 llvm::CBCTakeExportsFromTargetMachine(TargetMachine &TM) {
   return std::move(static_cast<CBCTargetMachine &>(TM).Exports);

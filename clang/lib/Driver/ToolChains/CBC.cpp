@@ -201,6 +201,15 @@ void cbc::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     CmdArgs.push_back("-u");
     CmdArgs.push_back(A->getValue());
   }
+  // A CBC executable is always position independent (a PIE wrap); for a shared library -pie means nothing.
+  if (!Args.hasArg(options::OPT_shared)) {
+    if (const Arg *A = Args.getLastArg(options::OPT_pie, options::OPT_no_pie)) {
+      if (A->getOption().matches(options::OPT_pie))
+        A->claim();
+      else
+        getToolChain().getDriver().Diag(diag::err_drv_unsupported_opt) << A->getAsString(Args);
+    }
+  }
   // A CBC executable is dynamic (the engine is a shared library), and the CBC link is ld.lld.
   if (const Arg *A = Args.getLastArg(options::OPT_static, options::OPT_static_pie))
     getToolChain().getDriver().Diag(diag::err_drv_unsupported_opt) << A->getAsString(Args);

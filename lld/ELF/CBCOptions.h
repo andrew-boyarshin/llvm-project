@@ -35,6 +35,10 @@ struct CBCOptionInfo {
 /// option that is not in the table is a Warn.
 CBCOptionInfo cbcOptionVerdict(llvm::StringRef name);
 
+/// Does the table (or one of its families) give \p name a verdict? A new option of lld without one is found by
+/// `--cbc-check-options`, which a lit test runs.
+bool cbcOptionListed(llvm::StringRef name);
+
 } // namespace lld::elf
 
 #endif

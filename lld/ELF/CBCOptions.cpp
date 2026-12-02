@@ -42,7 +42,8 @@ const Entry table[] = {
     {"check-dynamic-relocations", F, ""}, {"no-check-dynamic-relocations", F, ""}, {"init", F, ""}, {"fini", F, ""},
     {"filter", F, ""}, {"auxiliary", F, ""}, {"pic-veneer", F, ""}, {"icf=all", F, ""}, {"icf=none", F, ""},
     {"icf=safe", F, ""}, {"discard-all", F, ""}, {"discard-locals", F, ""}, {"discard-none", F, ""},
-    {"retain-symbols-file", F, ""}, {"ignore-function-address-equality", F, ""},
+    {"retain-symbols-file", F, ""}, {"rpath-link", F, ""}, {"warn-execstack", F, ""}, {"warn-shared-textrel", F, ""},
+    {"ignore-function-address-equality", F, ""},
     {"ignore-data-address-equality", F, ""}, {"keep-unique", F, ""},
     // diagnostics policy of the native link
     {"fatal-warnings", F, ""}, {"no-fatal-warnings", F, ""}, {"no-warnings", F, ""}, {"warn-common", F, ""},
@@ -80,6 +81,9 @@ const Entry table[] = {
     {"EL", N, ""}, {"m", N, ""}, {"merge-exidx-entries", N, ""}, {"no-merge-exidx-entries", N, ""},
     {"relax-gp", N, ""}, {"no-relax-gp", N, ""}, {"split-stack-adjust-size", N, ""},
     // diagnostics and tooling of the CBC link itself
+    {"d", N, ""}, {"g", N, ""}, {"G", N, ""}, {"long-plt", N, ""}, {"secure-plt", N, ""}, {"no-add-needed", N, ""},
+    {"no-copy-dt-needed-entries", N, ""}, {"no-ctors-in-init-array", N, ""}, {"no-keep-memory", N, ""},
+    {"sort-common", N, ""}, {"stats", N, ""}, {"warn-once", N, ""},
     {"version", N, ""}, {"help", N, ""}, {"v", N, ""}, {"verbose", N, ""}, {"threads", N, ""},
     {"color-diagnostics", N, ""}, {"error-limit", N, ""}, {"error-handling-script", N, ""}, {"reproduce", N, ""},
     {"rsp-quoting", N, ""}, {"vs-diagnostics", N, ""}, {"package-metadata", N, ""}, {"dependency-file", N, ""},
@@ -114,19 +118,30 @@ const Entry table[] = {
 
 } // namespace
 
-CBCOptionInfo lld::elf::cbcOptionVerdict(StringRef name) {
+static const StringMap<Entry> &entries() {
   static const StringMap<Entry> map = [] {
     StringMap<Entry> m;
     for (const Entry &e : table)
       m.try_emplace(e.name, e);
     return m;
   }();
-  // The families whose members are many and all alike.
-  if (name.starts_with("cbc-") || name == "cbc" || name.starts_with("lto") || name.starts_with("thinlto") ||
-      name.starts_with("plugin") || name.starts_with("opt-remarks") || name.starts_with("bp-"))
+  return map;
+}
+
+// The families whose members are many and all alike.
+static bool inFamily(StringRef name) {
+  return name.starts_with("cbc-") || name.starts_with("no-cbc-") || name == "cbc" || name.starts_with("lto") ||
+         name.starts_with("no-lto") || name.starts_with("no-bp-") || name.starts_with("thinlto") ||
+         name.starts_with("plugin") || name.starts_with("opt-remarks") || name.starts_with("bp-");
+}
+
+bool lld::elf::cbcOptionListed(StringRef name) { return inFamily(name) || entries().contains(name); }
+
+CBCOptionInfo lld::elf::cbcOptionVerdict(StringRef name) {
+  if (inFamily(name))
     return {CBCVerdict::NA, ""};
-  auto it = map.find(name);
-  if (it == map.end())
+  auto it = entries().find(name);
+  if (it == entries().end())
     return {CBCVerdict::Warn, "it has no effect in a CBC link"};
   return {it->second.verdict, it->second.reason};
 }

@@ -23,6 +23,8 @@ class CBCTargetMachine : public CodeGenTargetMachineImpl {
 public:
   /// Filled by CBCAsmPrinter::emitEndOfAsmFile for native shared-library wrap.
   SmallVector<CBCExport, 0> Exports;
+  /// Filled by CBCAsmPrinter::emitEndOfAsmFile for a link map.
+  CBCImageMap Map;
 
   CBCTargetMachine(const Target &T, const Triple &TT, StringRef CPU,
                    StringRef FS, const TargetOptions &Options,

@@ -33,6 +33,15 @@
 ; RUN: not ld.lld --cbc a.bc -shared --emit-relocs --fatal-warnings -o w2.so 2>&1 | FileCheck %s --check-prefix=FATAL
 ; FATAL: error: --cbc: --emit-relocs is not supported
 
+;; Every option of lld has a verdict in the table (a new option without one is found here).
+; RUN: ld.lld --cbc-check-options 2>&1 | FileCheck %s --check-prefix=TABLE --allow-empty --implicit-check-not=cbc-option-unlisted
+; TABLE-NOT: cbc-option-unlisted
+
+;; --no-undefined cannot be checked without the host libraries: said, not silently skipped.
+; RUN: ld.lld --cbc a.bc -shared --no-undefined -o u.so > u.log 2>&1 || true
+; RUN: FileCheck %s --check-prefix=NOUNDEF < u.log
+; NOUNDEF: warning: --cbc: --no-undefined cannot be checked for the CBC code: libc or libcbcengine was not found
+
 ;; An option that would make the product wrong is an error.
 ; RUN: not ld.lld --cbc a.bc -r -o r.o 2>&1 | FileCheck %s --check-prefix=ERR
 ; ERR: error: --cbc: -r cannot be used

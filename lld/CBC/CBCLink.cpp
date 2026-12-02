@@ -450,6 +450,37 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
                                 ExpectedTriple, out, WrapSet))
     return false;
 
+  // --no-undefined / -z defs: what CBC code uses and nothing defines (the engine would look it up at run time).
+  if (request.isKnownExternal) {
+    StringSet<> Native;
+    for (const std::string &N : out.nativeSymbols)
+      Native.insert(N);
+    bool Failed = false;
+    for (GlobalValue &GV : Composite->global_values()) {
+      if (!GV.isDeclaration() || GV.use_empty() || GV.hasExternalWeakLinkage())
+        continue;
+      StringRef N = GV.getName();
+      if (N.starts_with("llvm.") || N.starts_with("__cbc") || Native.contains(N) || request.isKnownExternal(N))
+        continue;
+      if (auto *F = dyn_cast<Function>(&GV)) {
+        if (F->isIntrinsic() || F->hasFnAttribute("cbc-native-slot"))
+          continue;
+      } else if (auto *V = dyn_cast<GlobalVariable>(&GV)) {
+        if (V->hasAttribute("cbc-native-slot"))
+          continue;
+      }
+      std::string Msg = "CBC: undefined symbol: " + demangle(N.str());
+      if (request.undefinedIsWarning)
+        warn(Msg);
+      else {
+        error(Msg);
+        Failed = true;
+      }
+    }
+    if (Failed)
+      return false;
+  }
+
   Composite->setTargetTriple(ExpectedTriple);
   if (SawCBC && !Composite->getModuleFlag(CBCModuleFlagKey))
     Composite->addModuleFlag(Module::Error, CBCModuleFlagKey, uint32_t(1));
@@ -587,6 +618,14 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
     OutE.defaultVis = E.DefaultVis;
     OutE.addressTaken = E.AddressTaken;
     out.exports.push_back(std::move(OutE));
+  }
+  {
+    CBCImageMap M = CBCTakeMapFromTargetMachine(*TM);
+    out.map.fileBytes = M.FileBytes;
+    out.map.dataImageBytes = M.DataImageBytes;
+    out.map.natives = M.Natives;
+    for (auto &P : M.Methods)
+      out.map.methods.emplace_back(P.first, P.second);
   }
   out.natives.clear();
   if (NamedMDNode *Nat = Composite->getNamedMetadata("cbc.natives"))

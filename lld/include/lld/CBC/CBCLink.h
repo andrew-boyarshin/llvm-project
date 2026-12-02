@@ -69,6 +69,10 @@ struct CBCLinkRequest {
   llvm::ArrayRef<llvm::StringRef> wrapNames;
   /// --defsym=<sym>=<expr>: refused if it names a CBC definition.
   llvm::ArrayRef<llvm::StringRef> defsyms;
+  /// --no-undefined / -z defs (agents/37 §4.8): when set, every symbol CBC code uses and nothing defines must be known to
+  /// the host libraries or the shared libraries of the link; the others are errors (warnings if undefinedIsWarning).
+  std::function<bool(llvm::StringRef)> isKnownExternal;
+  bool undefinedIsWarning = false;
   /// -Bsymbolic*: a CBC definition is always bound symbolically; a listed one cannot be interposed (warning).
   bool bsymbolic = false;
   /// The product is a shared object (`-soname`, `--export-dynamic` have different meanings).
@@ -107,6 +111,14 @@ struct CBCExport {
   bool addressTaken = false;
 };
 
+/// What the image consists of (CBCImageMap), for `-Map`.
+struct CBCMapInfo {
+  std::vector<std::pair<std::string, uint32_t>> methods; // name, code bytes
+  uint64_t fileBytes = 0;
+  uint64_t dataImageBytes = 0;
+  uint32_t natives = 0;
+};
+
 struct CBCLinkResult {
   llvm::SmallVector<char, 0> bytes;
   llvm::Triple triple;
@@ -114,6 +126,7 @@ struct CBCLinkResult {
   llvm::SmallVector<std::string, 0> aotDepPaths;
   /// N2C stub candidates only; index 0 == __cbc_lib_start.
   llvm::SmallVector<CBCExport, 0> exports;
+  CBCMapInfo map;
   bool hasMain = false;
   bool wrap = false;
   /// Ordered argv items (paths, --whole-archive/--no-whole-archive) for the
