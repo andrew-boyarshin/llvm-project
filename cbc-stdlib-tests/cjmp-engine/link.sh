@@ -33,4 +33,4 @@ export CANGJIE_HOME=$S/cjhome
 time "$P/bin/clang++" --target=aarch64-linux-android26 --sysroot="$TC/sysroot" -fcbc -shared -fPIC @link.rsp \
   -o libkeels_cbc.so -lm -ldl -llog -landroid -lEGL -lGLESv2 -lnativewindow "$@" > link.log 2>&1
 echo "link rc=$?"
-grep -c 'error:' link.log
+grep -c 'error:' link.log || true   # the count; grep exits 1 when it is 0

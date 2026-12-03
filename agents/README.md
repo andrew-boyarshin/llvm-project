@@ -172,3 +172,5 @@ directory was checked against the source and against bytes in `sandbox/default.c
 The full list of discrepancies is in `[02-isa-encoding.md](02-isa-encoding.md)` §9.
 
 - `29-c2-calls.md`: C2 calls (LLVM places arguments, calls name only the callee), the host ELF, tests, and the list of obsolete passages of older notes.
+
+- `38-building-cjmp-engine-with-cbc.md`: how to build the CJMP engine as a CBC image with the C++ CBC toolchain from scratch (scripts in `cbc-stdlib-tests/cjmp-engine/`).
