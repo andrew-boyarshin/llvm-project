@@ -216,10 +216,11 @@ static std::string imagePrologue(uint32_t BlobOff, StringRef Blob, uint32_t Relo
 static std::string codeBlock(const CBCCompiledMethod &M) {
   std::string Live;
   // These records are empty (no registers, no slots, no derived pairs). The engine
-  // accepts a zero-length map: a state point with no record logs an error and scans
-  // no roots (gc_support.cpp). It scans always-live typed-slot references only when
-  // a record exists, so a method that has typed slots keeps one empty record per
-  // point. Every other method omits the map.
+  // accepts a zero-length map and, for a method that has no typed slots, treats it as
+  // an empty record at every state point (CalculatePositionalGCInfo in
+  // isa_rewriter.cpp, agents/42-cbc-safepoint-map-absence.md). It scans always-live
+  // typed-slot references only when a record exists, so a method that has typed
+  // slots keeps one empty record per point. Every other method omits the map.
   if (!M.TypedSlots.empty()) {
     for (uint32_t Pos : M.StatePoints) {
       appendULEB(Live, Pos);

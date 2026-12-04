@@ -174,3 +174,11 @@ The full list of discrepancies is in `[02-isa-encoding.md](02-isa-encoding.md)` 
 - `29-c2-calls.md`: C2 calls (LLVM places arguments, calls name only the callee), the host ELF, tests, and the list of obsolete passages of older notes.
 
 - `38-building-cjmp-engine-with-cbc.md`: how to build the CJMP engine as a CBC image with the C++ CBC toolchain from scratch (scripts in `cbc-stdlib-tests/cjmp-engine/`).
+- `39-cjmp-engine-size.md`: why that CBC image is larger than the native `libkeels_android.so`, measured section by section, and what would have to shrink to match.  Reviewed 2026-12-04: several conclusions corrected, revised budget and options in §5, §7, §8.
+- `40-cbc-compact-method-names.md`: why the method names cannot just be dropped (calls name their callee), and the writer-only short-token scheme that removes 14.3 MiB; call by definition index as phase B.
+- `41-cbc-method-index-v2.md`: image format v2: no type name per method, a compact code header, a flat table of 4-byte method records (index 4.98 → 1.19 MiB).
+- `42-cbc-safepoint-map-absence.md`: the engine does not treat a missing safepoint record as empty (the register-location update is skipped); the fix and the reproducing test.
+- `43-cbc-trampoline-table.md`: why `.cbc.tramp` is 1 MiB (64 312 stubs of address-taken functions, not visibility), 8-byte stubs, and the start-up cost of 66 275 handles.
+- `44-cbc-image-function-pointer-relocations.md`: 1.39 MiB of generated start-up code that stores function pointers into the data image, as a REL-style table with a helper in the wrap.
+- `45-cbc-identical-code-folding.md`: `--icf=all` is ignored by the CBC link; 23 % of the methods are byte-identical (1.98 MiB), a dozen lines in the writer.
+

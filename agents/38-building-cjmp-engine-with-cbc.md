@@ -3,7 +3,7 @@
 Status 2026-12-03. The scripts below were written from the commands that produced the image that runs on the phone (`35-cjmp-engine-port.md`); every stage except `native` was run in a clean work directory (§9). `native` (the GN build) and `install` were not re-run by the script: the native tree and the SDK already existed.
 Why each step exists, and the history of every workaround, is in doc 35; this document is the procedure.
 
-Result: `libkeels_android.so` (the engine as one CBC image, 66 MB) and `libcbcengine.so` (the interpreter, 14 MB) in a CJMP SDK, and the test app showing the same screen as with the native engine.
+Result: `libkeels_android.so` (the engine as one CBC image) and `libcbcengine.so` (the interpreter) in a CJMP SDK, and the test app showing the same screen as with the native engine. The first installed image was 63.26 MiB unstripped. After `llvm-strip --strip-all` in the install stage and omitting empty safepoint maps it is 49.94 MiB; the native original is 21.90 MiB. The breakdown is `39-cjmp-engine-size.md`.
 
 ## 1. What is built, and with what
 
