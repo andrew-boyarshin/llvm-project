@@ -1,6 +1,6 @@
 # 43 — The trampoline table: why it is 1 MiB, why visibility does not shrink it, and what does
 
-Status 2026-12-04: **design, not implemented.** It follows from the review of `39-cjmp-engine-size.md` (section 7). Doc 39 measured the section correctly (`.cbc.tramp`, 1.01 MiB, 16-byte stubs) but attributed it to default visibility and expected hidden visibility to cut it to 0.04 MiB. The stubs are not there because of visibility: 64 312 of the 66 275 are stubs of **address-taken** functions, which the doc's own final row says must keep a stub and then does not count. This document gives the evidence, the options that do reduce the section, and the runtime cost next to it. Paths are relative to `llvm-project-upstream`; `cbc-engine/` marks the engine repository.
+Status 2026-12-04: **T1 implemented** (T2 and the lazy handles are not). Measured on the keels image: `.cbc.tramp` 1 060 400 → 530 200 bytes (66 275 stubs of 8 bytes); the whole image 33.18 MiB with docs 40 and 45. It follows from the review of `39-cjmp-engine-size.md` (section 7). Doc 39 measured the section correctly (`.cbc.tramp`, 1.01 MiB, 16-byte stubs) but attributed it to default visibility and expected hidden visibility to cut it to 0.04 MiB. The stubs are not there because of visibility: 64 312 of the 66 275 are stubs of **address-taken** functions, which the doc's own final row says must keep a stub and then does not count. This document gives the evidence, the options that do reduce the section, and the runtime cost next to it. Paths are relative to `llvm-project-upstream`; `cbc-engine/` marks the engine repository.
 
 Contents: 1 What a stub is for · 2 Evidence · 3 What visibility does and does not do · 4 Options · 5 The runtime cost · 6 Tests · 7 Size · 8 Open questions.
 
@@ -102,3 +102,13 @@ A lazy handle (create it when `__cbc_universal_c2i` first reaches slot *i*, or w
 
 1. Which address-taken functions are address-taken only through a vtable or a table of a type that no native function can see? A prototype of the escape analysis of T2 on the composite module, counting what it can prove, decides whether T2 is worth more than T1. The `cbc-addr-taken` attribute (`CBCAsmPrinter.cpp`) is the existing way to force a stub; T2 would need its opposite.
 2. Is a product ever BTI-guarded? `-z force-bti` is what the warning tells the user to pass; whether any shipped configuration does is a product decision.
+
+## 9. Implementation of T1
+
+* `lld/CBC/CBCNative.cpp`, `analyzeNativeInputs`: records `unmarkedBTI` when an extracted native input lacks BTI (the case the existing warning reports).
+* `lld/CBC/CBCLink.cpp`: `stubsNeedBti = !unmarkedBTI || request.forceBti` (`-z force-bti` comes from `ctx.arg.zForceBti`). With no native input at all the answer stays "needs BTI": the wrap's own marking would make the product guarded, so 16 bytes are kept.
+* `lld/CBC/CBCWrap.cpp`: `buildTableAsm(…, StrideLog2)`: stride 8 on AArch64 without `bti c`, 16 otherwise. The stub is `adr x9, .` + `b __cbc_universal_c2i`, the universal stub shifts by 3 instead of 4, and the host descriptor's `stride` field says 8. The engine needed no change (`trampolines.cpp` accepts any power of two).
+* The rule is sound in one direction only: an unmarked input makes the product unguarded, whatever else is linked; so 8-byte stubs are used exactly when the link cannot produce a guarded product. A product whose inputs are all marked, or one linked with `-z force-bti`, keeps `bti c`.
+* Test: `lld/test/ELF/cbc-tramp-stride.s` (AArch64 only): an unmarked input gives 8-byte stubs, a shift of 3 and no `bti`; `-z force-bti` gives 16-byte stubs with `bti c` and a shift of 4.
+* Not done: a run on a BTI-enforcing or ordinary device with 8-byte stubs (the keels image was linked, not run), the lazy handles of §5, T2.
+

@@ -306,6 +306,20 @@ In compressed terms the bytecode is nearly equal to the machine code (instructio
 4. Doc 44 and doc 43 T1: 1.24 and 0.50 MiB raw, wrap and pass changes.
 5. E2, E5, E6, E7, then Tier 2 (docs 41, 40 phase B), which needs the engine.
 
+## 9. Implemented: Tier 1 without doc 44 (2026-12-04)
+
+Docs 40 phase A, 43 T1 and 45 level 1 are implemented and were measured on the keels image (a scratch relink with `-Wl,--gc-sections -Wl,--cbc-short-names -Wl,--icf=all`, stripped with `llvm-strip --strip-all`):
+
+| Step | Stripped file (MiB) | Deflate-6 (MiB) |
+|---|---:|---:|
+| Before (§5 "Now") | 49.94 | 13.03 |
+| After docs 40 A, 43 T1, 45 L1 | **33.18** | **10.91** |
+| §5 estimate for the same three steps | 33.19 | about 11.8 |
+
+The raw figure agrees with the arithmetic of §5 (49.94 − 14.27 − 0.50 − 1.98 = 33.19). The deflated figure is 0.9 MiB better than estimated: the tokens and the folded code compress better than the simulation assumed. Measured components: `.cbc.tramp` 1 060 400 → 530 200 bytes; 34 278 methods folded, 2 076 431 bytes; code objects 23.45 MiB; the strings category 4.92 MiB with no mangled name. Remaining in Tier 1: doc 44 (−1.24 MiB raw). Then the file would be about 31.9 MiB, and about 27.7 MiB after Tier 2.
+
+Verified: `lld/test/ELF` (2 071 tests, none failed), `cbc-stdlib-tests/run.sh` with `CBC_FLAGS="-fcbc -Wl,--cbc-short-names -Wl,--icf=all"` (6 600 passed, 0 failed, x86-64), the AArch64 stub layout in `lld/test/ELF/cbc-tramp-stride.s`. Then the aarch64 toolchain and `libcbcengine.so` (Android release, with the engine fix of doc 42) were rebuilt, the image was relinked by `build-keels-cbc.sh check engine link install` and installed in the CJMP SDK (`libkeels_android.so` 34 793 216 bytes = 33.18 MiB, `libcbcengine.so` 930 872 bytes), and the test app was run on the phone (PLR-L29, arm64): it shows the blue "Hello Keels" button, a tap logs `Hello Keels` from the Cangjie handler, `logcat -b crash` is empty and there is no `cannot find info` or `gc info not found` line. That covers 8-byte stubs, tokens, folded code and the GC fix on a real device for this one screen; start-up time, memory and a collection under load were not measured.
+
 ## Appendix A — reproducing the numbers
 
 Paths are the machine this was measured on. Doc 38 is the build. The CBC library must be the one installed after commit `5ed89f3bf63c`; an older image still has the 2.95 MiB of empty safepoint records.

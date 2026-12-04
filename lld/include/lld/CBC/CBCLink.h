@@ -83,6 +83,12 @@ struct CBCLinkRequest {
   /// --print-gc-sections=<file>: write the names of the removed definitions there.
   llvm::StringRef printGcSections;
   bool printPartition = false;
+  /// --cbc-short-names (agents/40): local methods are named by short tokens in the image.
+  bool shortNames = false;
+  /// --icf=all|safe (agents/45 level 1): identical code objects of the image are stored once.
+  bool icf = false;
+  /// -z force-bti: the product is BTI-guarded whatever its inputs say, so the trampolines keep `bti c`.
+  bool forceBti = false;
   /// --cbc-save-native: prefix for <prefix>.ll / <prefix>.o of the native part (debugging).
   llvm::StringRef saveNative;
   bool warnNativeHot = true;
@@ -106,6 +112,8 @@ struct CBCLinkRequest {
 /// Index 0 is always `__cbc_lib_start` when wrap is set.
 struct CBCExport {
   std::string name;
+  /// What the image holds as the method's name (agents/40): the engine hashes this; `name` is the ELF stub symbol.
+  std::string imageName;
   uint32_t offset = 0; // pool Offset<MethodDefinition>
   bool defaultVis = false;
   bool addressTaken = false;
@@ -114,6 +122,11 @@ struct CBCExport {
 /// What the image consists of (CBCImageMap), for `-Map`.
 struct CBCMapInfo {
   std::vector<std::pair<std::string, uint32_t>> methods; // name, code bytes
+  /// Parallel to methods with --cbc-short-names: the token of a method, empty for a kept name.
+  std::vector<std::string> imageNames;
+  /// --icf: methods whose code object was shared with an identical one, and the bytes that saved.
+  uint32_t foldedMethods = 0;
+  uint64_t foldedBytes = 0;
   uint64_t fileBytes = 0;
   uint64_t dataImageBytes = 0;
   uint32_t natives = 0;
@@ -129,6 +142,11 @@ struct CBCLinkResult {
   CBCMapInfo map;
   bool hasMain = false;
   bool wrap = false;
+  /// An extracted native input has no BTI marking (see analyzeNativeInputs).
+  bool unmarkedBTI = false;
+  /// The trampolines must start with `bti c` (agents/43 T1): the product may be BTI-guarded. False when an input
+  /// lacks BTI and -z force-bti is not given: the link then does not mark the product, and 8-byte stubs suffice.
+  bool stubsNeedBti = true;
   /// Ordered argv items (paths, --whole-archive/--no-whole-archive) for the
   /// deferred native link.
   llvm::SmallVector<std::string, 0> nativeForward;

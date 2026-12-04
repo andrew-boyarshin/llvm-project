@@ -40,8 +40,8 @@ const Entry table[] = {
     {"execute-only", F, ""}, {"no-execute-only", F, ""}, {"android-memtag-note", F, ""},
     {"no-android-memtag-note", F, ""}, {"check-sections", F, ""}, {"no-check-sections", F, ""},
     {"check-dynamic-relocations", F, ""}, {"no-check-dynamic-relocations", F, ""}, {"init", F, ""}, {"fini", F, ""},
-    {"filter", F, ""}, {"auxiliary", F, ""}, {"pic-veneer", F, ""}, {"icf=all", F, ""}, {"icf=none", F, ""},
-    {"icf=safe", F, ""}, {"discard-all", F, ""}, {"discard-locals", F, ""}, {"discard-none", F, ""},
+    {"filter", F, ""}, {"auxiliary", F, ""}, {"pic-veneer", F, ""}, {"icf=none", F, ""},
+    {"discard-all", F, ""}, {"discard-locals", F, ""}, {"discard-none", F, ""},
     {"retain-symbols-file", F, ""}, {"rpath-link", F, ""}, {"warn-execstack", F, ""}, {"warn-shared-textrel", F, ""},
     {"ignore-function-address-equality", F, ""},
     {"ignore-data-address-equality", F, ""}, {"keep-unique", F, ""},
@@ -62,7 +62,7 @@ const Entry table[] = {
     {"soname", F, ""}, {"z", F, ""},
     // consumed by the CBC link and forwarded
     {"exclude-libs", B, ""}, {"dynamic-list", B, ""}, {"export-dynamic-symbol", B, ""},
-    {"export-dynamic-symbol-list", B, ""}, {"wrap", B, ""}, {"gc-sections", B, ""}, {"no-gc-sections", B, ""},
+    {"export-dynamic-symbol-list", B, ""}, {"wrap", B, ""}, {"gc-sections", B, ""}, {"no-gc-sections", B, ""}, {"icf=all", B, ""}, {"icf=safe", B, ""},
     {"defsym", B, ""},
     // consumed by the CBC link
     {"undefined", I, ""}, {"export-dynamic", I, ""}, {"no-export-dynamic", I, ""}, {"version-script", I, ""},

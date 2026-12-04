@@ -649,9 +649,15 @@ public:
             AotDeps = S->getString().str();
       }
     }
+    // Set by the CBC link (--cbc-short-names, --icf=all|safe): agents/40, agents/45.
+    Image.ShortNames = M.getModuleFlag("cbc-short-names") != nullptr;
+    Image.FoldIdentical = M.getModuleFlag("cbc-icf") != nullptr;
     CBCFileBuildResult Built =
         buildCBCFile(Methods, Image, AotDeps, Wrap);
     CBCImageMap Map;
+    Map.ImageNames = std::move(Built.ImageNames);
+    Map.FoldedMethods = Built.FoldedMethods;
+    Map.FoldedBytes = Built.FoldedBytes;
     for (const CBCCompiledMethod &Meth : Methods)
       Map.Methods.emplace_back(Meth.Name, static_cast<uint32_t>(Meth.Code.size()));
     Map.FileBytes = Built.Bytes.size();

@@ -117,12 +117,12 @@ StringRef elfStubName(StringRef ExportName, bool ForExecutable) {
   return ExportName;
 }
 
-/// FNV-1a over the ordered export names, each followed by a NUL. Must match HashExports in the engine
+/// FNV-1a over the ordered export names as the image holds them (agents/40), each followed by a NUL. Must match HashExports in the engine
 /// (src/runtimesupport/impl/entrypoint.cpp).
 uint64_t hashExports(ArrayRef<const cbc::CBCExport *> Exports) {
   uint64_t H = 0xcbf29ce484222325ull;
   for (const cbc::CBCExport *E : Exports) {
-    for (unsigned char C : E->name)
+    for (unsigned char C : E->imageName)
       H = (H ^ C) * 0x100000001b3ull;
     H = (H ^ 0) * 0x100000001b3ull;
   }
@@ -140,16 +140,18 @@ uint64_t hashNatives(ArrayRef<std::string> Names) {
   return H;
 }
 
-/// The trampoline table and the universal C2I stub (agents/c2_calls.md §6.3 of cbc-engine). Entry i is 16 bytes on
-/// both architectures; it captures an address inside itself and jumps to the universal stub, which turns it into the
+/// The trampoline table and the universal C2I stub (agents/c2_calls.md §6.3 of cbc-engine). Entry i is 16 bytes, or
+/// 8 on AArch64 without `bti c` (agents/43 T1: the product is not BTI-guarded); it captures an address inside itself and jumps to the universal stub, which turns it into the
 /// index of the export, loads the function handle the engine stored in __cbc_exported_handles[i] and jumps to its
 /// C2I entry (FuH + 8). No runtime stub is involved.
 std::string buildTableAsm(const Triple &Host,
                           ArrayRef<const cbc::CBCExport *> Exports,
-                          bool ForExecutable) {
+                          bool ForExecutable, unsigned StrideLog2) {
   std::string Asm;
   raw_string_ostream OS(Asm);
   bool IsAArch64 = Host.isAArch64();
+  const unsigned Stride = 1u << StrideLog2;
+  const bool StubBti = Stride == 16;
 
   OS << "  .text\n  .p2align 4\n  .hidden __cbc_universal_c2i\n"
         "  .type __cbc_universal_c2i,@function\n__cbc_universal_c2i:\n";
@@ -158,7 +160,7 @@ std::string buildTableAsm(const Triple &Host,
           "  adrp x10, __cbc_tramp_begin\n"
           "  add x10, x10, :lo12:__cbc_tramp_begin\n"
           "  sub x9, x9, x10\n"
-          "  lsr x9, x9, #4\n"
+          "  lsr x9, x9, #" + std::to_string(StrideLog2) + "\n"
           "  adrp x10, __cbc_exported_handles\n"
           "  add x10, x10, :lo12:__cbc_exported_handles\n"
           "  ldr x9, [x10, x9, lsl #3]\n"
@@ -176,7 +178,7 @@ std::string buildTableAsm(const Triple &Host,
   OS << "  .size __cbc_universal_c2i, .-__cbc_universal_c2i\n";
 
   // Own section: --icf cannot merge entries, and the table is contiguous.
-  OS << "  .section .cbc.tramp,\"ax\",@progbits\n  .p2align 4\n"
+  OS << "  .section .cbc.tramp,\"ax\",@progbits\n  .p2align " << StrideLog2 << "\n"
         "  .globl __cbc_tramp_begin\n  .hidden __cbc_tramp_begin\n"
         "__cbc_tramp_begin:\n";
   for (unsigned I = 0, E = Exports.size(); I != E; ++I) {
@@ -187,24 +189,28 @@ std::string buildTableAsm(const Triple &Host,
     // system library that has a same-named libc++ symbol bind to the stub; only default-visibility definitions
     // are exported.
     bool Hidden = isAlwaysHiddenExport(Ex.name) || !Ex.defaultVis;
-    OS << "  .p2align 4, 0xcc\n";
+    OS << "  .p2align " << StrideLog2 << ", 0xcc\n";
     OS << "  .globl " << Sym << "\n";
     if (Hidden)
       OS << "  .hidden " << Sym << "\n";
-    OS << "  .type " << Sym << ",@function\n  .size " << Sym << ", 16\n";
+    OS << "  .type " << Sym << ",@function\n  .size " << Sym << ", " << Stride << "\n";
     OS << Sym << ":\n";
     if (IsAArch64) {
-      OS << "  bti c\n"
-            "  adr x9, .\n"
-            "  b __cbc_universal_c2i\n"
-            "  nop\n";
+      if (StubBti)
+        OS << "  bti c\n"
+              "  adr x9, .\n"
+              "  b __cbc_universal_c2i\n"
+              "  nop\n";
+      else
+        OS << "  adr x9, .\n"
+              "  b __cbc_universal_c2i\n";
     } else {
       OS << "  endbr64\n"
             "  leaq 0(%rip), %rax\n"
             "  jmp __cbc_universal_c2i\n";
     }
   }
-  OS << "  .p2align 4, 0xcc\n  .globl __cbc_tramp_end\n  .hidden __cbc_tramp_end\n"
+  OS << "  .p2align " << StrideLog2 << ", 0xcc\n  .globl __cbc_tramp_end\n  .hidden __cbc_tramp_end\n"
         "__cbc_tramp_end:\n  .text\n";
   OS.flush();
   return Asm;
@@ -257,7 +263,9 @@ std::unique_ptr<Module> buildWrapModule(LLVMContext &Ctx,
       *M, Type::getInt8Ty(Ctx), /*isConstant=*/true,
       GlobalValue::ExternalLinkage, nullptr, "__cbc_tramp_begin");
   TrampBegin->setVisibility(GlobalValue::HiddenVisibility);
-  M->appendModuleInlineAsm(buildTableAsm(Host, Exports, ForExecutable));
+  // 8-byte stubs when no `bti c` is needed (agents/43 T1); the host descriptor says which.
+  const unsigned StrideLog2 = Host.isAArch64() && !Result.stubsNeedBti ? 3 : 4;
+  M->appendModuleInlineAsm(buildTableAsm(Host, Exports, ForExecutable, StrideLog2));
 
   // The product's native symbols (agents/34): entry i is what `ld.native #i` loads. Every entry is a strong reference
   // to a symbol the product defines, so a missing one is a link error and an archive member that defines one is
@@ -290,7 +298,7 @@ std::unique_ptr<Module> buildWrapModule(LLVMContext &Ctx,
       *M, HostTy, /*isConstant=*/false, GlobalValue::ExternalLinkage,
       ConstantStruct::get(
           HostTy,
-          {ConstantInt::get(I32, HostMagic), ConstantInt::get(I32, 16),
+          {ConstantInt::get(I32, HostMagic), ConstantInt::get(I32, 1u << StrideLog2),
            TrampBegin, Handles, NativesPtr, ConstantInt::get(I32, N),
            ConstantInt::get(I32, Result.natives.size()),
            ConstantInt::get(I64, hashExports(Exports)),

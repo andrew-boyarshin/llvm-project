@@ -1,8 +1,8 @@
 # 45 — Identical code folding in the CBC writer (`--icf`)
 
-Status 2026-12-04: **design, not implemented.** Found while reviewing `39-cjmp-engine-size.md` (section 7). The native `libkeels_android.so` is linked with `-Wl,--icf=all`; the CBC link accepts the flag and ignores it without a warning (`37-cbc-linker-options.md` §1 table; `lld/ELF/CBCOptions.cpp` lists `icf=all`/`icf=safe`/`icf=none` among the accepted-and-dropped options). The CBC image contains 34 278 method code objects that are byte-for-byte copies of another one. Paths are relative to `llvm-project-upstream`; `cbc-engine/` marks the engine repository.
+Status 2026-12-04: **level 1 implemented** (`--icf=all|safe`; level 2 is still a design). Measured on the keels image: 34 278 methods folded, 2 076 431 bytes (1.98 MiB), exactly the figure of §1; the code objects total 23.45 MiB. Found while reviewing `39-cjmp-engine-size.md` (section 7). The native `libkeels_android.so` is linked with `-Wl,--icf=all`; the CBC link accepts the flag and ignores it without a warning (`37-cbc-linker-options.md` §1 table; `lld/ELF/CBCOptions.cpp` lists `icf=all`/`icf=safe`/`icf=none` among the accepted-and-dropped options). The CBC image contains 34 278 method code objects that are byte-for-byte copies of another one. Paths are relative to `llvm-project-upstream`; `cbc-engine/` marks the engine repository.
 
-Contents: 1 Evidence · 2 Why folding bytes is safe · 3 Design: level 1, byte folding · 4 Level 2, folding through calls · 5 Engine and tool changes · 6 Tests · 7 Size · 8 Open questions.
+Contents: 1 Evidence · 2 Why folding bytes is safe · 3 Design: level 1, byte folding · 4 Level 2, folding through calls · 5 Engine and tool changes · 6 Tests · 7 Size · 8 Open questions · 9 Implementation of level 1.
 
 ---
 
@@ -93,3 +93,12 @@ Raw it is the largest single item among the instruction-side changes; compressed
 1. The per-name pairing of doc 39 §3.2 counted every native alias at the full size of the function; with ICF taken into account, the native `.text` is 1.88 MiB smaller than that sum and the CBC image after level 1 is 1.98 MiB smaller than today. The two folds are of the same size, so folding is a precondition for any comparison of "instructions against native text", not an extra.
 2. Does something key on the code offset being unique, such as a debugger table of the Cangjie tooling? The engine does not. Search `cbc-engine/tools` and the Cangjie side before the first run on a shared image.
 3. Level 2 and `--icf=safe`: in native lld `safe` excludes address-taken functions because they would share an address. Here they do not (§2), so one level covers both; if a stricter product wants distinct *code* for address-taken functions, `safe` can skip them at level 2 only.
+
+## 9. Implementation of level 1
+
+* `CBCFileWriter.cpp` `buildCBCFile`: with `CBCImageInfo::FoldIdentical`, the code block of every method is hashed (`xxh3_64bits`) and compared byte by byte with the objects already in the pool that have the same hash (`DenseMap<uint64_t, SmallVector<uint32_t,1>>`, so no second copy of the 25 MiB is kept). The method definition points at the shared object. `CBCFileBuildResult::FoldedMethods/FoldedBytes` are printed by `-Map` as `# icf: N methods folded, B bytes`.
+* `lld`: `--icf=all` and `--icf=safe` set `CBCLinkRequest::icf` and the module flag `cbc-icf`. The options are now `Both` in `CBCOptions.cpp` (they were `Forward`): they are also forwarded to the deferred native link as before, so a host whose default linker has no `--icf` (GNU ld on this machine) rejects the link; put `ld.lld` first in `PATH` or use `-fuse-ld=lld` there. That is not new, the flag was forwarded before.
+* `cbc-engine/tools/cbc_stats.py`: `parse_method_code_at` queues a shared code object once (`pending_code_nodes`), so the overlap check does not fire.
+* Tests: `lld/test/ELF/cbc-short-names.ll` (the map line and a smaller image), `cbc-stdlib-tests/run.sh` with `--icf=all` (6 600 passed, 0 failed), the keels image links and `size_review.py image` decodes it. Two identical functions whose addresses are compared were not added as a run-time test.
+* Not done: level 2, an engine-side cache of rewritten code by identity, the stack-trace note of §6.
+

@@ -1,8 +1,8 @@
 # 40 — Compact method names: short tokens for local methods, then call-by-definition
 
-Status 2026-12-04: **design, not implemented.** It follows from the review of `39-cjmp-engine-size.md` (section 7), which confirmed that the 149 060 mangled method names are the largest single item that can leave the image (about 14.3 MiB of 49.94, 29 %), and refuted the way doc 39 proposed to remove them ("calls inside the image do not need the characters"). They do need them: a call names its callee. This document is the mechanism that works, in two phases that can ship separately. Paths are relative to `llvm-project-upstream` unless a `cbc-engine/` prefix says otherwise.
+Status 2026-12-04: **phase A implemented** (`--cbc-short-names`; phase B is still a design). Measured on the keels image (scratch relink, x86 flavor of the toolchain, AArch64 Android image, `-Wl,--gc-sections -Wl,--cbc-short-names -Wl,--icf=all`): stripped 49.94 → **33.18 MiB**, deflate-6 13.03 → **10.91 MiB**. Phase A alone is 14.27 MiB of that (§9). It follows from the review of `39-cjmp-engine-size.md` (section 7), which confirmed that the 149 060 mangled method names are the largest single item that can leave the image (about 14.3 MiB of 49.94, 29 %), and refuted the way doc 39 proposed to remove them ("calls inside the image do not need the characters"). They do need them: a call names its callee. This document is the mechanism that works, in two phases that can ship separately. Paths are relative to `llvm-project-upstream` unless a `cbc-engine/` prefix says otherwise.
 
-Contents: 1 What the names are used for · 2 Measurements · 3 Phase A: short tokens (writer only) · 4 Phase B: call by definition (ISA change) · 5 Symbolization · 6 Tests · 7 Size and risk · 8 Open questions.
+Contents: 1 What the names are used for · 2 Measurements · 3 Phase A: short tokens (writer only) · 4 Phase B: call by definition (ISA change) · 5 Symbolization · 6 Tests · 7 Size and risk · 8 Open questions · 9 Implementation of phase A.
 
 ---
 
@@ -145,3 +145,24 @@ Risks, in order of likelihood:
 1. Should `-s` / `--strip-all` of the CBC link imply `--cbc-short-names`? Doc 37 lists `-s` as ignored for CBC; making it mean "no symbol names in the image" would fit its meaning, and `llvm-strip` cannot do it after the link because the names are inside the pool.
 2. Is a token of four characters for every image better than the shortest one that fits (`.` + 3 digits up to 238 328 methods)? The fixed rule above gives 5 bytes per token for this image. Using a variable length (index order, so early indices are shorter) is about 0.05 MiB smaller and not worth a second rule.
 3. Phase B needs the call-site count (§4). Do that measurement first; the doc 41 table layout does not depend on it.
+
+## 9. Implementation of phase A
+
+| Where | What |
+|---|---|
+| `llvm/lib/Target/CBC/CBCFileWriter.{h,cpp}` | `CBCImageInfo::ShortNames`; `buildCBCFile` computes `PoolNames` (`shortToken(I)` = `.` + 3 base-62 digits, 4 from 238 328 methods on; kept: `__cbc_lib_start`, `main`, `__cbc_main`, `DefaultVis`, `ForceExport`); the method hash, the definitions, `NameRelocs` and the prologue's `memcpy`/`__cbc_apply_image_relocs` go through `poolNameOf`; `CBCExport::ImageName`; `CBCFileBuildResult::ImageNames` (in the caller's method order). A real name that begins with `.` is a fatal error of the writer |
+| `llvm/lib/Target/CBC/CBCAsmPrinter.cpp` | reads the module flag `cbc-short-names`, and `cbc-icf` of doc 45 |
+| `lld/CBC/CBCLink.cpp`, `lld/include/lld/CBC/CBCLink.h` | `CBCLinkRequest::shortNames` sets the module flag on the composite; exports carry `imageName`; the map carries the tokens |
+| `lld/CBC/CBCWrap.cpp` | `hashExports` hashes `imageName` (the engine hashes what the image holds); stub symbols keep the linkage name |
+| `lld/ELF/{Options.td,Config.h,Driver.cpp}` | `--cbc-short-names`; `-Map=F` writes `F.cbc` with `name = token` per method |
+| `cbc-stdlib-tests/cjmp-engine/build-keels-cbc.sh` | stage `link` passes `-Wl,--cbc-short-names` |
+
+Differences from §3.2: the option is a plain lld flag (`--cbc-short-names`), not a clang driver option (pass it as `-Wl,--cbc-short-names`); `EntryHash` still hashes the real names.
+
+Verification:
+
+* `lld/test/ELF/cbc-short-names.ll`: tokens in the map, names of local methods absent from the emitted image, exported name present, the `.` error.
+* `cbc-stdlib-tests/run.sh` with `CBC_FLAGS="-fcbc -Wl,--cbc-short-names -Wl,--icf=all"`: 6 600 passed, 0 failed (x86-64).
+* The keels image links: 149 060 methods, 146 750 of them with tokens; `size_review.py image` decodes it; the `strings` category is 4.92 MiB (4.13 MiB of it the data blobs), with no mangled name left, where the method names alone were 15.05 MiB. The whole file fell by 16.76 MiB with docs 43 and 45 (§ doc 39 9), which is consistent with the 14.27 MiB of this phase.
+* Not done: the image has not been run on a device, `cbc_symbolize.py` (§5.3) is not written, and the call-site counter of §4 (`name relocs`/`fnptr relocs` in `-Map`) is not added.
+

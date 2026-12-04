@@ -1,11 +1,13 @@
 #include "CBCFileWriter.h"
 #include "MCTargetDesc/CBCOpcodes.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/LEB128.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/xxhash.h"
 #include <cstdint>
 #include <utility>
 
@@ -213,6 +215,22 @@ static std::string imagePrologue(uint32_t BlobOff, StringRef Blob, uint32_t Relo
   return O;
 }
 
+/// The image name of the local method with the given index (agents/40): `.` and three base-62 digits (four from
+/// 62^3 methods on). No front end produces a symbol that begins with `.`, and a real name that does is an error
+/// (the caller checks), so a token never equals a name.
+static std::string shortToken(size_t Index) {
+  static const char Digits[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  const unsigned N = Index < 62u * 62u * 62u ? 3 : 4;
+  if (Index >= 62u * 62u * 62u * 62u)
+    report_fatal_error("CBC short names: too many methods");
+  std::string T(N + 1, '.');
+  for (unsigned I = N; I > 0; --I) {
+    T[I] = Digits[Index % 62];
+    Index /= 62;
+  }
+  return T;
+}
+
 static std::string codeBlock(const CBCCompiledMethod &M) {
   std::string Live;
   // These records are empty (no registers, no slots, no derived pairs). The engine
@@ -264,6 +282,7 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
                                       bool RequireLibStart) {
   // Reorder so __cbc_lib_start is first when present / required.
   SmallVector<CBCCompiledMethod, 8> Ordered(MethodsIn.begin(), MethodsIn.end());
+  size_t LibStartIndex = 0; // where __cbc_lib_start was in the caller's list, to undo the swap for per-method results
   {
     size_t LibStart = Ordered.size();
     for (size_t I = 0; I < Ordered.size(); ++I) {
@@ -274,10 +293,38 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
     }
     if (RequireLibStart && LibStart == Ordered.size())
       report_fatal_error("CBC wrap requires a method named __cbc_lib_start");
-    if (LibStart != Ordered.size() && LibStart != 0)
+    if (LibStart != Ordered.size() && LibStart != 0) {
       std::swap(Ordered[0], Ordered[LibStart]);
+      LibStartIndex = LibStart;
+    }
   }
   ArrayRef<CBCCompiledMethod> Methods = Ordered;
+
+  // The name each method has in the image. Short names (agents/40): a method that nothing outside the image can
+  // name is `.` and its index in base 62. Every reader inside the image (the method hash, call.c, ld.fnptr) uses
+  // the same string, so the lookups are unchanged. Kept: the entry points, default-visibility definitions (the
+  // dynamic symbols of the product) and functions that native code references.
+  SmallVector<std::string, 0> PoolNames;
+  PoolNames.reserve(Methods.size());
+  StringMap<std::string> LocalToken;
+  for (size_t I = 0; I < Methods.size(); ++I) {
+    const CBCCompiledMethod &M = Methods[I];
+    bool Keep = !Image.ShortNames || M.Name == "__cbc_lib_start" || M.Name == "main" || M.Name == "__cbc_main" ||
+                M.DefaultVis || M.ForceExport;
+    if (Image.ShortNames && !M.Name.empty() && M.Name[0] == '.')
+      report_fatal_error("CBC short names: method name begins with '.': " + Twine(M.Name));
+    if (Keep) {
+      PoolNames.push_back(M.Name);
+    } else {
+      PoolNames.push_back(shortToken(I));
+      LocalToken.try_emplace(M.Name, PoolNames.back());
+    }
+  }
+  // A callee named by `call.c` / `ld.fnptr`, or by the prologue: a local method of the image goes by its token.
+  auto poolNameOf = [&](StringRef Name) -> StringRef {
+    auto It = LocalToken.find(Name);
+    return It == LocalToken.end() ? Name : StringRef(It->second);
+  };
 
   // The entry type is looked up by name across every loaded image, so each image needs its own: two images that
   // both defined `$cbc.ex:Entry` would resolve each other's methods in the first one. The suffix hashes the method
@@ -318,9 +365,9 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
   }
   uint32_t MemcpyName = 0, ApplyName = 0;
   if (NeedBlob)
-    MemcpyName = addString("memcpy");
+    MemcpyName = addString(poolNameOf("memcpy"));
   if (NeedRelocs)
-    ApplyName = addString("__cbc_apply_image_relocs");
+    ApplyName = addString(poolNameOf("__cbc_apply_image_relocs"));
 
   uint32_t SEntry = addString(EntryName);
   uint32_t SAotDeps = UINT32_MAX;
@@ -337,8 +384,8 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
     SNatives = addString(All);
   }
   SmallVector<uint32_t, 8> NameOffs;
-  for (const CBCCompiledMethod &M : Methods)
-    NameOffs.push_back(addString(M.Name));
+  for (size_t I = 0; I < Methods.size(); ++I)
+    NameOffs.push_back(addString(PoolNames[I]));
 
   // Pool term 0: FUNCTIONAL(0 params, I64). Pool term 1: REF entry.
   uint32_t TSig = add(std::string("\x0C\x00\x0C", 3));
@@ -385,12 +432,15 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
     RelocOff = addString(Image.Relocs);
 
   SmallVector<uint32_t, 8> Codes, MDefs, MethodSigs;
+  DenseMap<uint64_t, SmallVector<uint32_t, 1>> CodeByHash;
+  uint32_t FoldedMethods = 0;
+  uint64_t FoldedBytes = 0;
   for (const CBCCompiledMethod &M : Methods) {
     CBCCompiledMethod Patched = M;
     // Function names that `call.c` / `ld.fnptr` refer to: the 5 placeholder bytes become a padded ULEB of the
     // string-pool offset.
     for (const CBCCompiledMethod::NameReloc &R : Patched.NameRelocs) {
-      uint32_t V = addString(R.Name);
+      uint32_t V = addString(poolNameOf(R.Name));
       uint8_t *P = Patched.Code.data() + R.Offset;
       for (int I = 0; I < 4; ++I)
         P[I] = static_cast<uint8_t>(0x80 | ((V >> (7 * I)) & 0x7F));
@@ -421,7 +471,30 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
                           reinterpret_cast<const uint8_t *>(Pro.data()) + Pro.size());
       Patched.TypedSlots.assign(Slots.begin(), Slots.end());
     }
-    Codes.push_back(add(codeBlock(Patched)));
+    std::string Block = codeBlock(Patched);
+    if (Image.FoldIdentical) {
+      // agents/45 level 1: one object for methods whose code objects are byte-identical. Every method keeps its own
+      // definition (name, export, stub, handle), so addresses and identities do not change. Hash, then compare
+      // the bytes already in the pool.
+      uint64_t H = xxh3_64bits(Block);
+      auto &Bucket = CodeByHash[H];
+      uint32_t Found = UINT32_MAX;
+      for (uint32_t Off : Bucket)
+        if (Pool.compare(Off, Block.size(), Block) == 0) {
+          Found = Off;
+          break;
+        }
+      if (Found == UINT32_MAX) {
+        Found = add(Block);
+        Bucket.push_back(Found);
+      } else {
+        ++FoldedMethods;
+        FoldedBytes += Block.size();
+      }
+      Codes.push_back(Found);
+    } else {
+      Codes.push_back(add(Block));
+    }
     MethodSigs.push_back(FirstTermId); // FUNCTIONAL(0 params, I64): the engine does not read C signatures
   }
   SmallVector<CBCExport, 0> Exports;
@@ -443,7 +516,7 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
     uint32_t Off = add(Def);
     MDefs.push_back(Off);
     if (IsExport)
-      Exports.push_back({M.Name, Off, M.DefaultVis, M.AddressTaken});
+      Exports.push_back({M.Name, Off, M.DefaultVis, M.AddressTaken, PoolNames[I]});
   }
 
   std::string Type;
@@ -452,8 +525,8 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
   appendU16(Type, 0x0001); // PUBLIC class
   appendULEB(Type, 0);     // no super
   SmallVector<StringRef, 0> MNames;
-  for (const CBCCompiledMethod &M : Methods)
-    MNames.push_back(M.Name);
+  for (const std::string &N : PoolNames)
+    MNames.push_back(N);
   Type += hashTable(MDefs, MNames);
   appendULEB(Type, 0); // virtual methods
   Type += hashTable({});
@@ -612,5 +685,14 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
   Result.Bytes =
       Header + Pool + TypeIndex + Aot + MRefArr + FRefArr + TermArr + Ext + Region;
   Result.Exports = std::move(Exports);
+  Result.FoldedMethods = FoldedMethods;
+  Result.FoldedBytes = FoldedBytes;
+  if (Image.ShortNames) {
+    // The image name of each method in the order of the caller's list (undo the swap of __cbc_lib_start).
+    for (size_t I = 0; I < PoolNames.size(); ++I)
+      Result.ImageNames.push_back(PoolNames[I] == Methods[I].Name ? std::string() : PoolNames[I]);
+    if (LibStartIndex)
+      std::swap(Result.ImageNames[0], Result.ImageNames[LibStartIndex]);
+  }
   return Result;
 }

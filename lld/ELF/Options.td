@@ -107,6 +107,8 @@ def no_cbc_warn_native_hot: FF<"no-cbc-warn-native-hot">,
   HelpText<"With --cbc: do not warn about native loops that call bytecode">;
 def cbc_native_remarks: FF<"cbc-native-remarks">,
   HelpText<"With --cbc: report native functions, clones and native-to-bytecode calls (-Rcbc-native)">;
+def cbc_short_names: FF<"cbc-short-names">,
+  HelpText<"With --cbc: local methods get short tokens as their names in the image; exported names are kept (agents/40)">;
 def cbc_print_exports: FF<"cbc-print-exports">,
   HelpText<"With --cbc: print the CBC functions that get a native-to-CBC stub">;
 def cbc_check_options: FF<"cbc-check-options">,

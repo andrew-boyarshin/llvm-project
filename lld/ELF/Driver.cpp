@@ -77,6 +77,7 @@
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cstdlib>
+#include <numeric>
 #include <tuple>
 #include <utility>
 
@@ -1661,6 +1662,7 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
   ctx.arg.cbcEmit = args.getLastArgValue(OPT_cbc_emit);
   ctx.arg.cbcSaveNative = args.getLastArgValue(OPT_cbc_save_native);
   ctx.arg.cbcPrintExports = args.hasArg(OPT_cbc_print_exports);
+  ctx.arg.cbcShortNames = args.hasArg(OPT_cbc_short_names);
   ctx.arg.cbcPrintNatives = args.hasArg(OPT_cbc_print_natives);
   ctx.arg.cbcPrintDeferredLink = args.hasArg(OPT_cbc_print_deferred_link);
   ctx.arg.cbcPrintPartition = args.hasArg(OPT_cbc_print_partition);
@@ -3738,6 +3740,9 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
     req.printDeferredLink = ctx.arg.cbcPrintDeferredLink;
     req.exportDynamic = ctx.arg.exportDynamic;
     req.gcSections = ctx.arg.gcSections;
+    req.shortNames = ctx.arg.cbcShortNames;
+    req.icf = ctx.arg.icf != ICFLevel::None;
+    req.forceBti = ctx.arg.zForceBti;
     req.gcRoots = ctx.arg.undefined;
     req.printGcSections = ctx.arg.printGcSections;
     req.printPartition = ctx.arg.cbcPrintPartition;
@@ -3783,8 +3788,13 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
                  << (E.addressTaken ? " address-taken" : "");
     // -Map: the map of the native link is the deferred link's; the CBC image gets one of its own (agents/37 Q4).
     if (!ctx.arg.mapFile.empty() && ctx.arg.mapFile != "-") {
-      std::vector<std::pair<std::string, uint32_t>> methods = Result.map.methods;
-      llvm::sort(methods, [](const auto &a, const auto &b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
+      const auto &methods = Result.map.methods;
+      std::vector<size_t> order(methods.size());
+      std::iota(order.begin(), order.end(), size_t(0));
+      llvm::sort(order, [&](size_t x, size_t y) {
+        const auto &a = methods[x], &b = methods[y];
+        return a.second != b.second ? a.second > b.second : a.first < b.first;
+      });
       std::error_code mapEc;
       raw_fd_ostream mapOut((ctx.arg.mapFile + ".cbc").str(), mapEc, sys::fs::OF_Text);
       if (mapEc) {
@@ -3794,8 +3804,16 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
                << "# image file: " << Result.map.fileBytes << " bytes; data image: " << Result.map.dataImageBytes
                << " bytes; native table: " << Result.map.natives << " entries; methods: " << methods.size() << "\n"
                << "# code bytes  method\n";
-        for (const auto &m : methods) {
+        if (!Result.map.imageNames.empty())
+          mapOut << "# short names: a method's token follows its name as '= token'\n";
+        if (ctx.arg.icf != ICFLevel::None)
+          mapOut << "# icf: " << Result.map.foldedMethods << " methods folded, " << Result.map.foldedBytes
+                 << " bytes\n";
+        for (size_t idx : order) {
+          const auto &m = methods[idx];
           mapOut << format("%11u", m.second) << "  " << m.first;
+          if (idx < Result.map.imageNames.size() && !Result.map.imageNames[idx].empty())
+            mapOut << " = " << Result.map.imageNames[idx];
           std::string dm = llvm::demangle(m.first);
           if (dm != m.first)
             mapOut << "  # " << dm;

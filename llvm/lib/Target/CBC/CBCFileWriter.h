@@ -52,6 +52,9 @@ struct CBCExport {
   uint32_t Offset = 0; // pool Offset<MethodDefinition>
   bool DefaultVis = false;
   bool AddressTaken = false;
+  /// The name the image holds for the method (agents/40): equal to Name unless short names are on and the method is
+  /// local. The engine hashes this one; the ELF stub symbol keeps Name.
+  std::string ImageName;
 };
 
 struct CBCImageInfo {
@@ -63,10 +66,20 @@ struct CBCImageInfo {
   /// The product's native symbols in `ld.native #i` order (agents/34): stored in the header as one
   /// NUL-separated string and a count.
   SmallVector<std::string, 0> Natives;
+  /// agents/40 phase A: local methods get a short token as their name in the image. Methods that are
+  /// `__cbc_lib_start`, `main`/`__cbc_main`, default-visibility or `cbc-export` keep their names.
+  bool ShortNames = false;
+  /// agents/45 level 1: methods whose code objects are byte-identical share one object in the image.
+  bool FoldIdentical = false;
 };
 
 struct CBCFileBuildResult {
   std::string Bytes;
+  /// Per input method, the name the image holds (empty when no short names were requested).
+  SmallVector<std::string, 0> ImageNames;
+  /// Methods whose code object was folded into an earlier identical one, and the bytes that saved.
+  uint32_t FoldedMethods = 0;
+  uint64_t FoldedBytes = 0;
   /// N2C stub candidates only; index 0 == __cbc_lib_start when present.
   SmallVector<CBCExport, 0> Exports;
 };
@@ -83,6 +96,10 @@ CBCFileBuildResult buildCBCFile(ArrayRef<CBCCompiledMethod> Methods,
 struct CBCImageMap {
   /// Every method: name and the bytes of its code.
   SmallVector<std::pair<std::string, uint32_t>, 0> Methods;
+  /// Parallel to Methods when short names are on: the token of each method (empty for a kept name).
+  SmallVector<std::string, 0> ImageNames;
+  uint32_t FoldedMethods = 0;
+  uint64_t FoldedBytes = 0;
   uint64_t FileBytes = 0;      // the whole .cbc image
   uint64_t DataImageBytes = 0; // the data image that the globals were laid out in
   uint32_t Natives = 0;        // entries of the native table

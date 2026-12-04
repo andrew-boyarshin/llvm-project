@@ -113,7 +113,8 @@ stage_link() {
   say "link the CBC image (about 5 minutes, 5 GB of memory)"
   export CANGJIE_HOME="$KEELS_WORK/cjhome" KEELS_LINKSET="$KEELS_WORK/linkset.json"
   [[ -f "$KEELS_LINKSET" ]] || KEELS_LINKSET="$HERE/linkset.json"
-  bash "$HERE/link.sh" -L"$KEELS_WORK/stublibs" -Wl,--version-script="$MAP" -fcbc-mode-list="$HERE/variadic-exports.modelist" -Wl,--gc-sections
+  bash "$HERE/link.sh" -L"$KEELS_WORK/stublibs" -Wl,--version-script="$MAP" -fcbc-mode-list="$HERE/variadic-exports.modelist" -Wl,--gc-sections \
+    -Wl,--cbc-short-names -Wl,--icf=all   # agents/40 phase A, agents/45 level 1
   [[ -f "$W/libkeels_cbc.so" ]] || { tail -20 "$W/link.log"; die "link failed (see $W/link.log)"; }
   ls -l "$W/libkeels_cbc.so"
 }

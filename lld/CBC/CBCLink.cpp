@@ -449,6 +449,8 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
   if (!cbc::analyzeNativeInputs(*Composite, request.nativeInputs,
                                 ExpectedTriple, out, WrapSet))
     return false;
+  // An input without BTI marking leaves the product unmarked unless -z force-bti is given (agents/43 T1).
+  out.stubsNeedBti = !out.unmarkedBTI || request.forceBti;
 
   // --no-undefined / -z defs: what CBC code uses and nothing defines (the engine would look it up at run time).
   if (request.isKnownExternal) {
@@ -488,6 +490,10 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
   // All clang/lld CBC products are wrap (DSO or host PIE). N2C stubs make
   // CBC callbacks legal for qsort/pthread_create/etc.
   Composite->addModuleFlag(Module::Warning, "cbc-wrap", uint32_t(1));
+  if (request.shortNames)
+    Composite->addModuleFlag(Module::Warning, "cbc-short-names", uint32_t(1));
+  if (request.icf)
+    Composite->addModuleFlag(Module::Warning, "cbc-icf", uint32_t(1));
   if (!request.aotDeps.empty()) {
     std::string Deps = request.aotDeps[0].str();
     for (size_t I = 1; I < request.aotDeps.size(); ++I) {
@@ -614,6 +620,7 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
   for (const llvm::CBCExport &E : CodegenExports) {
     cbc::CBCExport OutE;
     OutE.name = E.Name;
+    OutE.imageName = E.ImageName.empty() ? E.Name : E.ImageName;
     OutE.offset = E.Offset;
     OutE.defaultVis = E.DefaultVis;
     OutE.addressTaken = E.AddressTaken;
@@ -626,6 +633,9 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
     out.map.natives = M.Natives;
     for (auto &P : M.Methods)
       out.map.methods.emplace_back(P.first, P.second);
+    out.map.imageNames.assign(M.ImageNames.begin(), M.ImageNames.end());
+    out.map.foldedMethods = M.FoldedMethods;
+    out.map.foldedBytes = M.FoldedBytes;
   }
   out.natives.clear();
   if (NamedMDNode *Nat = Composite->getNamedMetadata("cbc.natives"))

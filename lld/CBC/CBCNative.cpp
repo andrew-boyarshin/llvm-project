@@ -368,10 +368,12 @@ bool cbc::analyzeNativeInputs(Module &Composite,
   // BTI (AArch64): one unmarked input drops the whole product's marking.
   if (T.isAArch64())
     for (auto &M : Members)
-      if (M->extracted && !M->hasBTI)
+      if (M->extracted && !M->hasBTI) {
+        Out.unmarkedBTI = true;
         warn("CBC: native input '" + M->name +
              "' lacks BTI; the product will not be BTI-guarded (pass "
              "-Wl,-z,force-bti to force it)");
+      }
 
   llvm::sort(Out.nativeSymbols);
   return Ok;
