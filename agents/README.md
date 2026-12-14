@@ -181,4 +181,5 @@ The full list of discrepancies is in `[02-isa-encoding.md](02-isa-encoding.md)` 
 - `43-cbc-trampoline-table.md`: why `.cbc.tramp` is 1 MiB (64 312 stubs of address-taken functions, not visibility), 8-byte stubs, and the start-up cost of 66 275 handles.
 - `44-cbc-image-function-pointer-relocations.md`: 1.39 MiB of generated start-up code that stores function pointers into the data image, as a REL-style table with a helper in the wrap.
 - `45-cbc-identical-code-folding.md`: `--icf=all` is ignored by the CBC link; 23 % of the methods are byte-identical (1.98 MiB), a dozen lines in the writer.
+- `46-cbc-selective-native.md`: compiling functions natively when that is smaller: 0.27 MiB measured on C functions, what blocks C++.
 

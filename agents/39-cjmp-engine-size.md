@@ -320,6 +320,43 @@ The raw figure agrees with the arithmetic of §5 (49.94 − 14.27 − 0.50 − 1
 
 Verified: `lld/test/ELF` (2 071 tests, none failed), `cbc-stdlib-tests/run.sh` with `CBC_FLAGS="-fcbc -Wl,--cbc-short-names -Wl,--icf=all"` (6 600 passed, 0 failed, x86-64), the AArch64 stub layout in `lld/test/ELF/cbc-tramp-stride.s`. Then the aarch64 toolchain and `libcbcengine.so` (Android release, with the engine fix of doc 42) were rebuilt, the image was relinked by `build-keels-cbc.sh check engine link install` and installed in the CJMP SDK (`libkeels_android.so` 34 793 216 bytes = 33.18 MiB, `libcbcengine.so` 930 872 bytes), and the test app was run on the phone (PLR-L29, arm64): it shows the blue "Hello Keels" button, a tap logs `Hello Keels` from the Cangjie handler, `logcat -b crash` is empty and there is no `cannot find info` or `gc info not found` line. That covers 8-byte stubs, tokens, folded code and the GC fix on a real device for this one screen; start-up time, memory and a collection under load were not measured.
 
+## 10. Current figures and what remains (2026-12-14)
+
+This section replaces the budget of §5 and the "remaining" statements of §8 and §9. Measured on the installed libraries after the cbc-engine rebase and the toolchain rebuild; the image is unchanged from §9, the interpreter is smaller.
+
+| | CBC | original | gap |
+|---|---:|---:|---:|
+| `libkeels_android.so`, MiB | 33.18 | 21.90 | +11.28 |
+| deflate-6, MiB | 10.91 | 9.47 | +1.44 |
+| `libcbcengine.so`, MiB | 0.67 (was 0.89) | none | +0.67 |
+
+| Part of the CBC library | MiB | deflate-6 |
+|---|---:|---:|
+| instructions | 22.00 | 8.16 |
+| data blobs | 4.13 | 0.73 |
+| method definitions | 2.56 | 0.69 |
+| code-object headers ("prologue") | 0.99 | 0.13 |
+| type definition (method hash) | 0.85 | 0.33 |
+| strings (names and tokens) | 0.78 | 0.33 |
+| `.cbc.tramp` | 0.51 | 0.09 |
+| exceptions, GC maps, stack maps | 0.47 | 0.02 |
+
+Done: stripping, empty safepoint maps, short names (40 A), 8-byte stubs (43 T1), identical code folding level 1 (45).
+
+What remains:
+
+| Opportunity | MiB (raw) | Kind of number |
+|---|---:|---|
+| 41 V2-B with 40 B: flat method table, calls by definition index (includes V2-A and the tokens) | about 3.5 | estimate from measured parts; engine and format change |
+| 44: function-pointer relocations as a table (`__cbc_image_init*`, still 161 methods, 1.39 MiB of code) | about 1.2 | estimate; writer and wrap only |
+| 41 V2-C: compact code header | about 0.8 | estimate; format change |
+| 46: functions compiled natively when smaller | 0.27 for C functions; perhaps 0.5–1 more for C++ | **measured** for C; C++ is a guess, blocked today |
+| 43 T2: no stub for functions native code cannot reach | at most 0.5 | research |
+| 45 level 2: folding through calls | unknown | not measured |
+| denser instruction encoding | unknown | experiments E1–E7 of §8.3; overlaps with 46 |
+
+Doc 44, format v2 and native C functions together give about 27.4 MiB, 25 % above the original. Closing more needs the instruction side (22.00 MiB against 17.10 MiB of native `.text`).
+
 ## Appendix A — reproducing the numbers
 
 Paths are the machine this was measured on. Doc 38 is the build. The CBC library must be the one installed after commit `5ed89f3bf63c`; an older image still has the 2.95 MiB of empty safepoint records.
