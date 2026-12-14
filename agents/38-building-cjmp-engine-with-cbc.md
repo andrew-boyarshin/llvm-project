@@ -10,7 +10,7 @@ Result: `libkeels_android.so` (the engine as one CBC image) and `libcbcengine.so
 | Artifact | Built from | With |
 |---|---|---|
 | `libkeels_android.so` | the 5 303 Android arm64 translation units of the CJMP-Engine (keels) GN build | `clang -fcbc` (C++ CBC) and `ld.lld --cbc`; 14 assembly files and a few helper objects stay native |
-| `libcbcengine.so` | the `cbc-engine` repository (the bytecode interpreter, interface v4 with `ld.native`) | the Android NDK's ordinary clang (it is not CBC code) |
+| `libcbcengine.so` | the `cbc-engine` repository (the bytecode interpreter, runtime interface v6, with `ld.native`) | the Android NDK's ordinary clang (it is not CBC code) |
 | the CBC toolchain | this repository | `./build.sh release x86_64` and `./build.sh release aarch64` (see `~/dev/AGENTS.md`) |
 
 The engine's own GN build is run **once natively** only to get the compilation database (every compile command, flags and include paths of every unit) and the list of objects that make up the library. Nothing in GN is changed for CBC.
