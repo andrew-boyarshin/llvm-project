@@ -182,4 +182,5 @@ The full list of discrepancies is in `[02-isa-encoding.md](02-isa-encoding.md)` 
 - `44-cbc-image-function-pointer-relocations.md`: 1.39 MiB of generated start-up code that stores function pointers into the data image, as a REL-style table with a helper in the wrap.
 - `45-cbc-identical-code-folding.md`: `--icf=all` is ignored by the CBC link; 23 % of the methods are byte-identical (1.98 MiB), a dozen lines in the writer.
 - `46-cbc-selective-native.md`: compiling functions natively when that is smaller: 0.35 MiB measured on C functions; the data rule and exception interop that block C++.
+- `47-cbc-unpaired-methods.md`: why only 76 % of the CBC methods have a native counterpart; every unpaired method and symbol explained; the internalization experiment (−3.64 MiB).
 

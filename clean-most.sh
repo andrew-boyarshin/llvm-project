@@ -5,3 +5,5 @@ rm -rf build-cbc-runtimes/
 rm -rf build-cbc-runtimes-release/
 rm -rf build-cbc-runtimes-*-release/
 rm -rf build-cbc-runtimes-*-debug/
+rm -rf build-native-runtimes-*-release/
+rm -rf build-native-runtimes-*-debug/

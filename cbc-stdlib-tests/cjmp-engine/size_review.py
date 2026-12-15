@@ -177,11 +177,13 @@ def cmd_tokens(lib):
 
 
 # ---------------------------------------------------------------- pairs
-ABI_TAG = re.compile(r"B\d+n\d{6}[a-z]n\d+")
+# libc++ ABI tags: the NDK 28 libc++ (LLVM 19) writes B8nn190000 / B8ne190000, the CBC libc++ (LLVM 24) B11n240000qn17,
+# B11n240000qe17, B11n240000qe26. The length that follows the B is checked, so an identifier is not cut.
+ABI_TAG = re.compile(r"B(\d+)((?:nn|ne)190000|n\d{6}q[ne]\d+)")
 
 
 def norm(n):
-    n = ABI_TAG.sub("", n)
+    n = ABI_TAG.sub(lambda m: "" if len(m.group(2)) == int(m.group(1)) else m.group(0), n)
     n = n.replace("6__ndk1", "3__1")  # NDK libc++ inline namespace against the CBC libc++
     return re.sub(r"\.llvm\.\d+", "", n)
 

@@ -19,7 +19,7 @@ Both libraries are the keels UI engine for Android arm64, built from the same tr
 | `libcbcengine.so` | 0.67 | |
 | Ship set CBC (both libraries) | 33.85 | |
 
-Gap of the library: +11.28 MiB raw (1.51 ×), +1.44 MiB deflated (1.15 ×). A same-source native build of this tree (`CJMP-Engine/out/keels/...`, 21.96 MiB without its `.gnu_debugdata`) agrees with the original.
+Gap of the library: +11.28 MiB raw (1.51 ×), +1.44 MiB deflated (1.15 ×). A same-source native build of this tree (`CJMP-Engine/out/keels/...`) agrees with the original: 21.88 MiB without its `.gnu_debugdata` when built with NDK 30 (clang 21, libc++ 21), 21.96 with NDK 28 (clang 17, libc++ 19). The pairing figures below use the NDK 28 build. Built with this tree's clang and libc++ (same ABI tags as the CBC image, doc 47 §9) the native `.text` is 17.86 MiB and the pairing is 79.0 % for the installed image and 97.7 % for the internalized one.
 
 CBC sections, loadable, 4 KiB and up (`.bss` is not in the file):
 
@@ -75,10 +75,11 @@ The +11.28 MiB of the library, by component:
 
 Facts that explain the instructions and that remain true:
 
-* Per function the bytecode is not larger than AArch64 on the whole: over the 85 065 methods that pair by name with the native build, the weighted ratio is 0.985. Small functions are larger (under 32 bytes of native: 20.6 against 10.8 bytes on average, ratio 1.9; accessors and thunks), functions of 64–256 bytes and over 1 KiB are smaller (0.87–0.96). The remainder of the gap is in what does not pair: 63 995 methods with 8.33 MiB of code.
+* Pairing by name (doc 47): 113 048 of 149 060 CBC methods (75.8 %) have a counterpart in the native build, 82 326 of its 107 388 function addresses. For the paired functions the bytecode is not larger (16.54 MiB against 15.94 before folding). The whole instruction gap is in functions that exist on one side only: 36 012 CBC methods with 6.70 MiB against 25 062 native addresses with 1.17 MiB.
+* Of the 6.70 MiB, 4.69 MiB (29 072 methods) are out-of-line copies that the native ThinLTO link internalizes and removes and the CBC link keeps, because the version script only hides definitions and nothing internalizes them before `O2`. An experiment that internalizes them gives 29.54 MiB (−3.64) and 10.20 deflated (−0.71), not run on a device. 1.40 MiB are the image initialization functions below, 0.61 MiB libc++ and application functions that differ between the two libc++ versions (LLVM 19 against 24) or are inlined differently.
+* Small functions are larger as bytecode (under 32 bytes of native: 20.6 against 10.8 bytes on average), larger ones are smaller or equal.
 * `__cbc_image_init.N`: 161 methods, 1.39 MiB, generated start-up code that stores about 159 500 function pointers into the data image one by one. The native library does the same with packed relocations (0.41 MiB). Doc 44.
-* The remaining 3 MiB beyond that and beyond folding is spread evenly over the families (Keels, libc++, other C++, C: CBC is 15–22 % larger in each). It has no explanation yet (§7).
-* Names do not pair by exact text for libc++: the CBC libc++ is `std::__1` with the ABI tag `B11n240000qn17`, the NDK's is `std::__ndk1`. Normalised, 85 065 pair instead of 70 354.
+* Names do not pair by exact text: the CBC libc++ is LLVM 24 (`std::__1`, tag `B11n240000qn17`), the native build's NDK 28 libc++ is LLVM 19 (`std::__ndk1`, tag `B8nn190000`), and some of its templates differ (`__func` has an allocator argument). Normalised, 113 048 pair instead of 70 354 by exact name.
 
 Facts about structure:
 
@@ -97,11 +98,12 @@ Facts about structure:
 | Compact code header (doc 41 V2-C) | about 0.8 | estimate | format change |
 | Selectively native functions (doc 46) | 0.35 for 1 920 C functions (with packed relocations); selecting all languages by the static estimate **adds** 0.76 | measured | a selection that accounts for cloned callees (done in the linker) |
 | No stub for functions native code cannot reach (doc 43 T2) | at most 0.5 | research | writer and engine |
+| **Internalize hidden definitions before `O2` (doc 47)** | **3.64 measured in a scratch link (deflate −0.71)** | measured link, not run | `--cbc-internalize` link option, preserve set, device test |
 | Folding through calls (doc 45 level 2) | unknown | not measured | writer |
 | Denser instruction encoding for small functions | unknown | experiments §7 | ISA change |
 | Compression of code objects in the file | upper bound 13.8 (22.00 deflates to 8.16) | design only | engine; memory and start-up cost; a product decision |
 
-Doc 44, format v2 and native C functions together reach about 27.4 MiB, 25 % above the original. Closing more needs the instruction side.
+Internalization, doc 44, format v2 and native C functions together reach about 25 MiB, 15 % above the original (estimate: the format v2 and header savings scaled by the 99 825 methods left after internalization, native C functions 0.3). The instruction side (21.0 MiB of code bytes after internalization against 17.1 MiB of native text) is what remains.
 
 ## 6. What "match" means
 
@@ -111,7 +113,7 @@ The raw size counts when the library is stored uncompressed in the APK; the comp
 |---|---:|---:|---:|
 | raw | 33.18 | 21.90 | 1.51 |
 | deflate-6 | 10.91 | 9.47 | 1.15 |
-| after docs 44, 41 and 46 (estimate), raw / deflated | about 27.4 / 10.3 | | about 1.25 / 1.09 |
+| after internalization, docs 44, 41 and 46 (estimate), raw | about 25 | | about 1.15 |
 
 The deflated gap of 1.44 MiB is names and per-method records (definitions 0.69, hash 0.33, strings 0.33, headers 0.13) against instructions that are slightly smaller than `.text` compressed. With "download size" as the goal the case is nearly closed by format v2; with "installed size" it cannot be without the last row of §5.
 

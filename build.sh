@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build and install the CBC compiler, then the CBC libc++ / libc++abi /
-# compiler-rt runtimes. configure.sh configures the compiler;
+# compiler-rt runtimes (for the aarch64 flavor also the native Android AArch64
+# libc++ / libc++abi / libunwind / compiler-rt, configure-native-runtimes.sh). configure.sh configures the compiler;
 # configure-runtimes.sh configures the runtimes. The compiler install
 # includes crt-cbc.bc.
 # Must be executed, not sourced (it sets shell options and calls exit).
@@ -67,8 +68,10 @@ fi
 # Native per-target runtimes may legitimately share this prefix, but this CBC
 # build must never install into the native locations (lib/ or lib/<triple>/):
 # that would mean the install-dir overrides in configure-runtimes.sh were lost.
-for d in "$PREFIX/lib" "$PREFIX/lib/$CBC_TRIPLE" "$PREFIX/lib/$CBC_COMPILE_TARGET" \
-         "$PREFIX/lib/$CBC_TRIPLE${CBC_ANDROID_API}"; do
+# (For aarch64, lib/<triple><API> is where the native runtimes below install, so it is not checked there.)
+guard_dirs=("$PREFIX/lib" "$PREFIX/lib/$CBC_TRIPLE" "$PREFIX/lib/$CBC_COMPILE_TARGET")
+[[ "$FLAVOR" == aarch64 ]] || guard_dirs+=("$PREFIX/lib/$CBC_TRIPLE${CBC_ANDROID_API}")
+for d in "${guard_dirs[@]}"; do
   for f in libc++.a libc++abi.a; do
     if [[ -e "$d/$f" ]]; then
       echo "build.sh: CBC build installed $d/$f (native location); expected lib/$P" >&2
@@ -76,6 +79,29 @@ for d in "$PREFIX/lib" "$PREFIX/lib/$CBC_TRIPLE" "$PREFIX/lib/$CBC_COMPILE_TARGE
     fi
   done
 done
+
+# Android AArch64: also build the native runtimes (compiler-rt builtins, libunwind, libc++abi, libc++) from this
+# tree with the freshly installed clang, so that native products use the same compiler and library sources as the
+# CBC runtimes. Done after the guard rails above, because it installs into the native locations they check.
+if [[ "$FLAVOR" == aarch64 ]]; then
+  NATIVE_BUILD="${RUNTIME_BUILD/build-cbc-runtimes-/build-native-runtimes-}"
+  if [[ ! -f "$NATIVE_BUILD/build.ninja" ]]; then
+    "$ROOT/configure-native-runtimes.sh" "$PREFIX" "$NATIVE_BUILD"
+  fi
+  cmake --build "$NATIVE_BUILD"
+  cmake --install "$NATIVE_BUILD"
+  N="$PREFIX/lib/$CBC_TRIPLE$CBC_ANDROID_API"
+  for path in "$N/libc++.a" "$N/libc++abi.a" "$N/libunwind.a" \
+              "$PREFIX/include/$CBC_TRIPLE$CBC_ANDROID_API/c++/v1/__config_site"; do
+    [[ -e "$path" ]] || { echo "build.sh: native runtimes are missing $path" >&2; exit 1; }
+  done
+  if ! cmp -s "$PREFIX/include/c++/v1/__assertion_handler" \
+              "$ROOT/libcxx/vendor/llvm/default_assertion_handler.in"; then
+    echo "build.sh: the native libc++ build changed include/c++/v1/__assertion_handler" >&2
+    exit 1
+  fi
+  echo "installed native Android AArch64 runtimes in $N (libc++ namespace $(sed -n 's/^#define _LIBCPP_ABI_NAMESPACE //p' "$PREFIX/include/$CBC_TRIPLE$CBC_ANDROID_API/c++/v1/__config_site"))"
+fi
 
 echo "installed CBC toolchain in $PREFIX ($FLAVOR flavor: $P)"
 echo "stdlib examples: $ROOT/cbc-stdlib-tests/run.sh"
