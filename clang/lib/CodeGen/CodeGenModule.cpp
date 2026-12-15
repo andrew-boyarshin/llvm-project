@@ -2978,8 +2978,8 @@ void CodeGenModule::setCBCModeAttr(GlobalDecl GD, llvm::Function *F) {
   const FunctionDecl *Def = R.Def;
   bool HasBody = Def != nullptr;
   Mode M = R.Mode;
-  if (M == Mode::None || M == Mode::Auto)
-    return;
+  if (M == Mode::None || M == Mode::Auto || M == Mode::NativeHint)
+    return; // a hint is the linker's business
   if (M == Mode::Native && FD->isMain())
     return; // main is the CBC entry; the attribute diagnoses, lists are ignored
   if (M == Mode::Native && HasBody)

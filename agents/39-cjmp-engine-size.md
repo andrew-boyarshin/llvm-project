@@ -95,7 +95,7 @@ Facts about structure:
 | Format v2: flat method table, calls by definition index, names only for the 2 310 exports (docs 41 V2-B, V2-A, 40 B) | about 3.5 | estimate from measured parts | engine and format change |
 | Function-pointer relocations as a table (doc 44) | about 1.2 | estimate | writer and wrap |
 | Compact code header (doc 41 V2-C) | about 0.8 | estimate | format change |
-| Selectively native functions (doc 46) | 0.35 for 1 920 C functions (with packed relocations) | measured for C | toolchain; C++ needs the data rule and, for a small part, exception interop |
+| Selectively native functions (doc 46) | 0.35 for 1 920 C functions (with packed relocations); selecting all languages by the static estimate **adds** 0.76 | measured | a selection that accounts for cloned callees (done in the linker) |
 | No stub for functions native code cannot reach (doc 43 T2) | at most 0.5 | research | writer and engine |
 | Folding through calls (doc 45 level 2) | unknown | not measured | writer |
 | Denser instruction encoding for small functions | unknown | experiments §7 | ISA change |

@@ -11,6 +11,7 @@
 #include "lld/Common/ErrorHandler.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -34,6 +35,7 @@
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Demangle/Demangle.h"
+#include <optional>
 
 using namespace llvm;
 using namespace lld;
@@ -48,7 +50,17 @@ void cbc::applyModeList(Module &M, const CBCModeList &List) {
                    Demangled == F.getName() ? StringRef() : StringRef(Demangled));
     if (Hit.M == CBCModeList::Mode::None)
       continue;
+    if (Hit.M == CBCModeList::Mode::NativeHint) {
+      // A hint never overrides what the source or an earlier list decided.
+      if (F.hasFnAttribute("cbc-mode"))
+        continue;
+      F.addFnAttr("cbc-mode", "native");
+      F.addFnAttr("cbc-native-hint", "1");
+      F.addFnAttr("cbc-mode-origin", "mode list " + List.describe(Hit));
+      continue;
+    }
     F.removeFnAttr("cbc-mode");
+    F.removeFnAttr("cbc-native-hint");
     if (Hit.M != CBCModeList::Mode::Auto)
       F.addFnAttr("cbc-mode", CBCModeList::modeName(Hit.M));
     F.addFnAttr("cbc-mode-origin", "mode list " + List.describe(Hit));
@@ -87,12 +99,75 @@ struct Partitioner {
   /// Clones whose original is still used by bytecode (it stays in C).
   SetVector<Function *> LiveClones;
   bool Failed = false;
+  /// Native-hint functions the partition cannot honour (reason by function);
+  /// the driver makes them bytecode and partitions again.
+  MapVector<Function *, std::string> Demote;
 
   Partitioner(Module &C, const cbc::PartitionOptions &O) : C(C), Opts(O) {}
 
   void err(const Twine &T) {
     error("CBC: " + T);
     Failed = true;
+  }
+
+  static bool isHint(const Function &F) {
+    return F.hasFnAttribute("cbc-native-hint");
+  }
+
+  /// The seed (mode-list or attribute) function that made \p F native, by
+  /// following ForcedBy.
+  Function *rootOf(Function *F) const {
+    SmallPtrSet<Function *, 8> Seen;
+    while (Seen.insert(F).second) {
+      auto It = ForcedBy.find(F);
+      if (It == ForcedBy.end())
+        break;
+      F = It->second;
+    }
+    return F;
+  }
+
+  /// Report a conflict caused by native function \p N. When it is a hint, the
+  /// hint is withdrawn instead (the driver partitions again); otherwise it is
+  /// an error.
+  void conflict(Function *N, const Twine &Msg) {
+    Function *Root = N ? rootOf(N) : nullptr;
+    if (Root && isHint(*Root)) {
+      Demote.insert({Root, Msg.str()});
+      return;
+    }
+    err(Msg);
+  }
+
+  /// A conflict about \p F, which is native or a clone: blame the hints that
+  /// can reach it (a clone is blamed on the native functions that call it).
+  void conflictAt(Function *F, const Twine &Msg) {
+    SmallVector<Function *, 8> Work{F};
+    SmallPtrSet<Function *, 8> Seen;
+    SmallVector<Function *, 4> Hints;
+    bool Other = false;
+    while (!Work.empty()) {
+      Function *X = Work.pop_back_val();
+      if (!Seen.insert(X).second)
+        continue;
+      if (Native.count(X)) {
+        Function *R = rootOf(X);
+        if (isHint(*R))
+          Hints.push_back(R);
+        else
+          Other = true;
+        continue;
+      }
+      for (User *U : X->users())
+        if (auto *I = dyn_cast<Instruction>(U))
+          Work.push_back(const_cast<Function *>(I->getFunction()));
+    }
+    if (Other || Hints.empty()) {
+      err(Msg);
+      return;
+    }
+    for (Function *H : Hints)
+      Demote.insert({H, Msg.str()});
   }
 
   /// A function whose body lives in the bytecode module.
@@ -169,6 +244,19 @@ struct Partitioner {
     for (Function &F : C) {
       if (F.isDeclaration() || !isNativeMode(F))
         continue;
+      if (isHint(F)) {
+        std::string Why;
+        if (isForbiddenName(F.getName()))
+          Why = "is part of the CBC runtime or entry";
+        else if (hasEH(F))
+          Why = "contains C++ exception handling";
+        else if (!sigLegal(F.getFunctionType()))
+          Why = "has a signature that cannot cross the boundary";
+        if (!Why.empty()) {
+          Demote.insert({&F, Why});
+          continue;
+        }
+      }
       if (isForbiddenName(F.getName())) {
         Attribute Auto = F.getFnAttribute("cbc-auto");
         err("'" + F.getName() +
@@ -216,13 +304,13 @@ struct Partitioner {
           return;
         if (Caller->getFnAttribute("cbc-mode").getValueAsString() ==
             "bytecode") {
-          err(describeFn(*Caller) + " is 'cbc(bytecode)' but would have to be "
+          conflict(N, describeFn(*Caller) + " is 'cbc(bytecode)' but would have to be "
               "native because it uses " + describeFn(*N) +
               ", whose signature cannot cross the bytecode/native boundary");
           return;
         }
         if (isForbiddenName(Caller->getName())) {
-          err("'" + demangle(Caller->getName()) +
+          conflict(N, "'" + demangle(Caller->getName()) +
               "' would have to be native because it calls " + describeFn(*N) +
               "; " + describeFn(*N) + " is native and its signature cannot "
               "cross the bytecode/native boundary: wrap the vector code in a "
@@ -230,11 +318,12 @@ struct Partitioner {
           return;
         }
         if (hasEH(*Caller)) {
-          err(describeFn(*Caller) + " would have to be native because it uses " +
+          conflict(N, describeFn(*Caller) + " would have to be native because it uses " +
               describeFn(*N) + " but contains C++ exception handling");
           return;
         }
         Native.insert(Caller);
+        ForcedBy[Caller] = N;
         Reason[Caller] = "calls " + demangle(N->getName()) +
                          " whose signature cannot cross the boundary";
         Work.push_back(Caller);
@@ -345,7 +434,8 @@ struct Partitioner {
   }
 
   /// Data placement for N1: constants are cloned, variables used only by native
-  /// code move to N, variables used by both sides are an error.
+  /// code move to N, variables used by both sides stay in the image and are
+  /// reached by a slot (N2).
   void classifyData() {
     SetVector<GlobalVariable *> Wanted;
     auto scan = [&](Function *F) {
@@ -383,41 +473,65 @@ struct Partitioner {
     }
     // Variables used by both sides stay in the image; native code reaches
     // them through a pointer slot the bytecode side fills at startup (N2).
-    for (bool Changed = true; Changed;) {
-      Changed = false;
-      for (GlobalVariable *G : NativeData) {
-        const Function *UserFn = nullptr;
-        if (!usedFromBytecode(G, UserFn))
-          continue;
-        if (G->isThreadLocal()) {
-          err("thread-local '" + demangle(G->getName()) +
-              "' is used by native and bytecode code; CBC TLS is emulated and "
-              "native TLS is not, so it cannot be shared");
-        }
-        Shared.insert(G);
-        NativeData.remove(G);
-        Changed = true;
-        break;
-      }
-    }
-    // Static data cannot hold the address of a shared variable.
-    auto checkInit = [&](GlobalVariable *G) {
+    // Static native data cannot hold the address of such a variable, because
+    // the address only exists at run time: a variable (or a constant that
+    // would be cloned) whose initializer names a shared variable is shared
+    // itself, which is what the variable it names would have forced anyway
+    // when its initializer is read by bytecode. Both rules feed each other.
+    auto refsShared = [&](GlobalVariable *G) {
       if (!G->hasInitializer())
-        return;
+        return false;
       SmallVector<GlobalValue *, 8> Refs;
       SmallPtrSet<const Constant *, 16> Seen;
       collectRefs(G->getInitializer(), Seen, Refs);
       for (GlobalValue *R : Refs)
         if (auto *V = dyn_cast<GlobalVariable>(R))
           if (Shared.count(V))
-            err("the initializer of native data '" + demangle(G->getName()) +
-                "' takes the address of '" + demangle(V->getName()) +
-                "', which is shared with bytecode code");
+            return true;
+      return false;
     };
-    for (GlobalVariable *G : NativeData)
-      checkInit(G);
-    for (GlobalVariable *G : CloneConst)
-      checkInit(G);
+    auto share = [&](GlobalVariable *G, const char *Why) {
+      if (G->isThreadLocal()) {
+        std::string Msg = "thread-local '" + demangle(G->getName()) + "' is " +
+                          Why + "; CBC TLS is emulated and native TLS is not, "
+                          "so it cannot be shared";
+        // Withdraw the hints whose native code uses it; otherwise an error.
+        SmallVector<Function *, 4> Users;
+        for (const User *U : G->users())
+          if (auto *I = dyn_cast<Instruction>(U))
+            if (inN(I->getFunction()))
+              Users.push_back(const_cast<Function *>(I->getFunction()));
+        if (Users.empty())
+          err(Msg);
+        for (Function *U : Users)
+          conflictAt(U, Msg);
+      }
+      Shared.insert(G);
+      NativeData.remove(G);
+      CloneConst.remove(G);
+    };
+    for (bool Changed = true; Changed;) {
+      Changed = false;
+      for (GlobalVariable *G : NativeData) {
+        const Function *UserFn = nullptr;
+        if (usedFromBytecode(G, UserFn))
+          share(G, "used by native and bytecode code");
+        else if (refsShared(G))
+          share(G, "initialized with the address of a shared variable");
+        else
+          continue;
+        Changed = true;
+        break;
+      }
+      if (Changed)
+        continue;
+      for (GlobalVariable *G : CloneConst)
+        if (refsShared(G)) {
+          share(G, "initialized with the address of a shared variable");
+          Changed = true;
+          break;
+        }
+    }
   }
 
   /// Bytecode-side functions called or address-taken from N.
@@ -555,25 +669,62 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
     if (auto *F = dyn_cast<Function>(GA.getAliasee()->stripPointerCasts()))
       if (!GA.use_empty() && !F->isInterposable())
         GA.replaceAllUsesWith(F);
-  Partitioner P(C, Opts);
-  if (!P.seed())
-    return false;
-  if (P.Native.empty() && C.getModuleInlineAsm().empty())
-    return true;
-  for (GlobalIFunc &GI : C.ifuncs())
-    if (Triple(C.getTargetTriple()).isAndroid()) {
-      error("CBC: ifunc '" + demangle(GI.getName()) +
-            "' is not supported on Android CBC");
-      return false;
+  // Native hints (mode list section [native-hint]) are honoured when the
+  // partition allows it. A hint that causes a conflict is withdrawn (it stays
+  // bytecode) and the partition is computed again; anything else that fails is
+  // an error as before.
+  std::vector<std::pair<std::string, std::string>> Withdrawn;
+  auto withdraw = [&](Partitioner &Part) {
+    for (auto &[F, Why] : Part.Demote) {
+      Withdrawn.emplace_back(describeFn(*F), Why);
+      F->removeFnAttr("cbc-mode");
+      F->removeFnAttr("cbc-native-hint");
     }
-  P.forceUpward();
-  if (P.Failed)
-    return false;
-  P.closure();
-  P.computeLiveClones();
-  P.classifyData();
-  if (P.Failed)
-    return false;
+  };
+  std::optional<Partitioner> PO;
+  for (;;) {
+    PO.emplace(C, Opts);
+    Partitioner &Cur = *PO;
+    if (!Cur.seed())
+      return false;
+    if (!Cur.Demote.empty()) {
+      withdraw(Cur);
+      continue;
+    }
+    if (Cur.Native.empty() && C.getModuleInlineAsm().empty())
+      return true;
+    for (GlobalIFunc &GI : C.ifuncs())
+      if (Triple(C.getTargetTriple()).isAndroid()) {
+        error("CBC: ifunc '" + demangle(GI.getName()) +
+              "' is not supported on Android CBC");
+        return false;
+      }
+    Cur.forceUpward();
+    if (Cur.Failed)
+      return false;
+    if (Cur.Demote.empty()) {
+      Cur.closure();
+      Cur.computeLiveClones();
+      Cur.classifyData();
+      if (Cur.Failed)
+        return false;
+    }
+    if (Cur.Demote.empty())
+      break;
+    withdraw(Cur);
+  }
+  Partitioner &P = *PO;
+  // A native function has no exception handling (checked above), so a
+  // personality routine it still names is dead and would drag a bytecode
+  // function into the native module.
+  for (Function *F : P.Native)
+    F->setPersonalityFn(nullptr);
+  for (Function *F : P.Clones)
+    F->setPersonalityFn(nullptr);
+  if (Opts.print || Opts.remarks)
+    for (auto &[Name, Why] : Withdrawn)
+      message("remark: " + Name + " stays bytecode (native hint withdrawn: " +
+              Why + ") [-Rcbc-native]");
   if (Opts.print)
     P.print();
 

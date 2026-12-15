@@ -1,6 +1,6 @@
 # 46 — Selectively compiling functions to native code when that is smaller
 
-Status 2026-12-15: **measured for C functions, not implemented as a feature, not run on a device; exception interop and the data rule designed (§5).** Toolchain at `51101aaacd42`, keels work tree `~/work/keels`, the image installed in the CJMP SDK as the baseline (33.18 MiB stripped). Sizes follow `39-cjmp-engine-size.md` §10.
+Status 2026-12-15: **measured for C functions, not implemented as a feature, not run on a device; the data rule and demotion are implemented (§5.1, §6); exception interop is designed (§5.2).** Toolchain at `51101aaacd42`, keels work tree `~/work/keels`, the image installed in the CJMP SDK as the baseline (33.18 MiB stripped). Sizes follow `39-cjmp-engine-size.md` §10.
 
 Contents: 1 Mechanism · 2 Where the two forms cost bytes · 3 Estimate over all paired functions · 4 Experiment · 5 What blocks C++ · 6 Design · 7 Risks and tests.
 
@@ -57,9 +57,9 @@ Trying the margin > 256 set over all languages (2 303 functions, 1.57 MiB predic
 
 Of the three, only the data rule limits the size result. Exception handling is a small part of the saving; do not expect more than about 0.1 MiB from interop at this threshold. It matters more for correctness of automatic selection (§6): without it the partitioner has to know which functions to skip.
 
-### 5.1 The data rule (a few lines in the partitioner)
+### 5.1 The data rule (implemented 2026-12-15)
 
-`classifyData` (`lld/CBC/CBCPartition.cpp`) puts variables used by native code in N (native data) or clones constants into N, and keeps variables used by both sides in the image, reached by a pointer slot. Then `checkInit` reports an error if the initializer of a variable in N or of a cloned constant contains the address of a Shared variable, because native static data cannot hold an address that only exists at run time. Instead of the error, the variable should become Shared itself: remove it from `NativeData` or `CloneConst`, add it to `Shared`, and repeat until nothing changes (the same loop as the one that moves variables used from both sides). Native code then reaches the vtable or typeinfo through a slot like any other shared variable. The price is one slot (8 bytes plus a fill at start-up) per promoted variable; the native code that loads a vtable address gets one indirection. Thread-local variables stay an error.
+`classifyData` (`lld/CBC/CBCPartition.cpp`) puts variables used by native code in N (native data) or clones constants into N, and keeps variables used by both sides in the image, reached by a pointer slot. It used to report an error when the initializer of a variable in N, or of a cloned constant, contained the address of a Shared variable, because native static data cannot hold an address that only exists at run time. Now such a variable becomes Shared itself, in the same fixpoint as the variables used from both sides: native code reaches the vtable or typeinfo through a slot. The price is one slot (8 bytes and a fill at start-up) and one indirection per promoted variable. Thread-local variables used on both sides stay an error, except for a native hint, which is withdrawn (§6). Test: `lld/test/ELF/cbc-native-hint.ll` (`d.ll`: `@vt` names `@shared`, which bytecode uses; `@vt` is reported as shared).
 
 ### 5.2 Exception interop
 
@@ -86,13 +86,20 @@ Size effect: the pass turns each `invoke` into a compare and a branch, a few ins
 
 Tests needed: an all-bytecode and a mixed image where a bytecode `throw` crosses a native function with a destructor, a native `catch` of a bytecode throw, a native `throw` caught in bytecode, `noexcept` in native, rethrow through two native frames, nested `std::exception_ptr`; each at the three thresholds of the partitioner. Estimated work: the data rule half a day; Option 0 half a day; Option 1 is a medium project that touches the engine (two places) and the partitioner and needs the verification first.
 
-## 6. Design, if adopted
+## 6. Demotion and the all-language experiment (implemented 2026-12-15)
 
-1. The list is an input of the link, not of the source: a script (`hybrid.py` of the experiment, to be moved next to `size_review.py`) reads the `-Map` of a CBC link and the symbol sizes of a native build and writes a mode list with a margin (start at 256 bytes).
-2. The linker reports rejected candidates and demotes them instead of failing (`--cbc-mode-list` entries marked as hints), which removes the iteration.
-3. Better later: the linker decides itself, compiling a candidate both ways. It needs no native reference build but costs link time.
+**`[native-hint]`** is a new section of the mode list (`31-native-functions.md` §2.2). A function in it is made native when the partition allows it and stays bytecode otherwise, with a remark under `--cbc-native-remarks` (`stays bytecode (native hint withdrawn: …)`). The link withdraws a hint and partitions again for these causes: C++ exception handling in the function, a runtime or entry name, a signature that cannot cross the boundary, a caller it would force native that cannot be (`cbc(bytecode)`, runtime name, exception handling), a thread-local variable used on both sides. A hint never overrides a source attribute or an earlier `[native]`/`[bytecode]` entry, and the compiler ignores it. A native function or clone also loses a personality routine it still named (it has no exception handling), which otherwise dragged `__gxx_personality_v0` into the native module and failed the link ("has no stub").
+
+**Experiment.** All 2 308 candidates of the margin > 256 set, all languages, as hints, with `--pack-dyn-relocs=android`. The link succeeds without any iteration: 307 hints withdrawn (172 signatures, 134 exception handling, 1 thread-local), 2 453 functions compiled natively with their clones. Result: the stripped file is **33.93 MiB, deflate 11.38, larger than the all-bytecode 33.17 / 10.91**. The image shrank by 2.1 MiB (31.81 → about 29.7) but `.text` grew to 3.39 MiB, `.data.rel.ro` to 0.25 MiB and the native table to 2 869 entries. The native text is 0.8 MiB over the 2.55 MiB the static estimate of §3 gave for the same functions; the difference is the clones (callees duplicated into the native module) and functions whose AArch64 body is larger than the bytecode estimate. So the estimate of §3 does not hold for C++ with cloning: **do not select by that estimate**. `--cbc-native-clone=none` does not help: a native function that calls an internal NEON helper then fails ("native code uses bytecode function 'vdup_n_u8' whose signature cannot cross the boundary").
+
+What this means: the C-only selection (§4) is a real gain, 0.35 MiB for 1 920 functions; the all-language selection by static estimate is a loss. A useful selection has to account for clones, which only the linker knows. Next step: the linker chooses (§6 item 3 below), or the tool selects only functions without cloneable callees (leaf functions, or functions whose callees are already native).
+
+Design points that remain:
+
+1. A script reads the `-Map` of a CBC link and the symbol sizes of a native build and writes a `[native-hint]` list (the experiment's `hybrid.py` still lives in the scratchpad and is not in the repository).
+2. Done: the linker demotes what it cannot honour.
+3. The linker decides itself by compiling a candidate both ways and counting the clones. It needs no native reference build but costs link time.
 4. Exclude functions on hot native↔bytecode edges (`-Wcbc-native-hot`).
-5. Order of work: the data rule (§5.1) and demotion (step 2) first, which turn the experiment into a repeatable link of C and of most C++ functions; then the verification of §5.2 and, if the numbers justify it, option 1 of §5.2.
 
 ## 7. Risks and tests
 

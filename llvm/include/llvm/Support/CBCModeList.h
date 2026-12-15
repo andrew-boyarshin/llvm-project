@@ -7,7 +7,7 @@
 //===----------------------------------------------------------------------===//
 //
 // A mode list (agents/31 §2.2) assigns the CBC mode of functions from outside
-// the source: sections [native], [bytecode], [auto]; entries use the prefixes
+// the source: sections [native], [native-hint], [bytecode], [auto]; entries use the prefixes
 // src:, mainfile:, fun: (IR name) and name: (demangled name). Shared by clang
 // (-fcbc-mode-list=) and lld (--cbc-mode-list=). Later entries win.
 //
@@ -30,7 +30,10 @@ class FileSystem;
 
 class CBCModeList {
 public:
-  enum class Mode { None, Bytecode, Native, Auto };
+  /// NativeHint: the link makes the function native when it can and leaves it
+  /// bytecode, without an error, when it cannot (exception handling, a
+  /// signature that cannot cross the boundary, ...). The compiler ignores it.
+  enum class Mode { None, Bytecode, Native, Auto, NativeHint };
 
   struct Match {
     Mode M = Mode::None;

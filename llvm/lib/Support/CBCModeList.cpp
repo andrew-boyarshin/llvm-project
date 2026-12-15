@@ -35,6 +35,7 @@ CBCModeList::Match CBCModeList::query(StringRef SourceFile, StringRef MainFile,
     StringRef Name;
     Mode M;
   } Secs[] = {{"native", Mode::Native},
+              {"native-hint", Mode::NativeHint},
               {"bytecode", Mode::Bytecode},
               {"auto", Mode::Auto}};
   Match Best;
@@ -74,6 +75,8 @@ const char *CBCModeList::modeName(Mode M) {
     return "bytecode";
   case Mode::Auto:
     return "auto";
+  case Mode::NativeHint:
+    return "native-hint";
   case Mode::None:
     return "none";
   }

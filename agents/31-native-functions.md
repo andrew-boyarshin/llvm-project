@@ -114,6 +114,22 @@ Implementation: `class CBCModeList : SpecialCaseList` in `llvm/include/llvm/Supp
 greatest (file index, line) wins, exactly the `NoSanitizeList::containsPrefix` rule. A list entry in
 `[native]` for a function containing no unsupported construct is legal (it just runs natively).
 
+**`[native-hint]`.** A function listed here is made native when the partition allows it and stays
+bytecode, without an error, when it does not. The link withdraws the hint and partitions again for a
+function that contains C++ exception handling (`err_cbc_native_eh` in `[native]`), is part of the CBC
+runtime or entry, has a signature that cannot cross the boundary, forces a caller that cannot be native
+(`cbc(bytecode)`, runtime name, exception handling) or uses a thread-local variable that bytecode
+shares. A hint never overrides a source attribute or an earlier `[native]`/`[bytecode]` decision, and
+the compiler ignores it (it is applied by the link only). `--cbc-native-remarks` reports each
+withdrawal (`stays bytecode (native hint withdrawn: …)`). It exists for lists made by a tool, for
+instance one that chooses functions by size (`46-cbc-selective-native.md`).
+
+**Data.** A variable that native code uses and bytecode also uses stays in the image and native code
+reaches it through a slot (N2). Static data cannot hold the address of such a variable, so a variable
+or constant whose initializer names a shared variable (vtables, `typeinfo`, VTT) is shared itself;
+the rule repeats until nothing changes. Only a thread-local variable used on both sides remains an
+error (for a hint: the hint is withdrawn).
+
 **Precedence (highest first):** mode list > `[[clang::cbc(…)]]` > Level 2 classification > TU
 default `-fcbc-default-mode={bytecode|native|auto}` (default `auto`). Rationale: the list exists to
 override code you cannot patch, including a wrong annotation. When the list overrides a conflicting
