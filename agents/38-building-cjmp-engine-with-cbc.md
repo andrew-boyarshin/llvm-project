@@ -103,6 +103,16 @@ Functions the compiler cannot make bytecode (NEON intrinsics, `long double`, inl
 * X8 (`pthread`), E5 (pre-includes instead of fixing the sources) and the `.hidden`→`.protected` rewrite are workarounds with known better solutions (doc 35 §3).
 * Only arm64 Android was built. x86-64 Android and the host (Linux) flavour of the engine were not tried.
 
+## 8a. After rebasing `cbc-engine` onto a new master (checklist, learned on the v6 rebase)
+
+1. Rebase in a throwaway branch (`git config rerere.enabled true`); keep the old tip as a backup branch. Squash the early C1 commits if they conflict with code master has since deleted. Expect conflicts in `engine.cpp` (per-file dependencies of `AddFile`d images, resolver also when `cbc_only`), the frame layout (`MakeFrameLayout` takes `savedRegCount`, `cKind`; `MethodAbiKind::C` in `ForEachManagedArg`, `ManagedArgCount`), CMake (master's `cbcengine_static`/`cbcengine_shared` layout; `CBC_PROFILER`; `log` on Android) and `cmake/cbcengine.exports`.
+2. Anything master adds that calls the Cangjie runtime must be checked for standalone mode (no runtime): after the rebase `InitString` built string type info through `g_CJNativeInterfaceInstance` and every standalone binary segfaulted. `MetaInfo::HasCangjieRuntime()` guards it; the stubs in `test/mock`, `tools/dis`, `tools/isa-scan` need it too.
+3. Regenerate `CBCOpcodes.h` from `isa_opcodes.h` and diff against the LLVM copy (it was identical on the v6 rebase).
+4. Debug unit tests (≈2137, 337 skipped without the Cangjie assembler; the SDK assembler writes the old 57-byte header, so `cbc` cannot load Cangjie-assembled CBC: known, predates the rebase), then `cbc-stdlib-tests/run.sh` (6600 expected, torture 6532/6532). Run the stdlib tests right after the rebase: "all tests fail" means a standalone regression like item 2.
+5. `./build.sh release x86_64 && ./build.sh release aarch64` here, then `build-keels-cbc.sh check compdb compile helpers engine link install` (the full compile is 5303 units). `install` copies `libkeels_android.so` and `libcbcengine.so` into `<sdk>/ui-engine/android/arm64-v8a/`; save the old ones first.
+6. Device check (§4). Verify the APK carries the same hashes as the SDK (`unzip -p app-debug.apk lib/arm64-v8a/<lib> | sha256sum`), the phone is awake and unlocked (a locked phone gives a black screenshot), tap at the button and look for `Hello Keels` under tag `CJApp`.
+7. The Cangjie runtime is not needed for C++-only CBC: the engine only looks up `CJ_CJThreadStackAddrGet` and `CJ_CJThreadStackBaseAddrGet` with `dlsym`, which the stock SDK runtime exports. The demo works with the stock `libcangjie-runtime.so`. Runtime interface v6 (`InitCJInterpreter` with `interpreter_bridge_init`) is only exercised when Cangjie-compiled CBC runs; nothing in the demo calls it.
+
 ## 9. Validation of the scripts
 
 Run on 2026-12-03 in an empty work directory (`KEELS_WORK=/tmp/kw JOBS=20`), against the already built native tree of the engine (stage `native` itself was not repeated):
