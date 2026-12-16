@@ -1663,6 +1663,7 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
   ctx.arg.cbcSaveNative = args.getLastArgValue(OPT_cbc_save_native);
   ctx.arg.cbcPrintExports = args.hasArg(OPT_cbc_print_exports);
   ctx.arg.cbcShortNames = args.hasArg(OPT_cbc_short_names);
+  ctx.arg.cbcInternalize = args.hasArg(OPT_cbc_internalize);
   ctx.arg.cbcPrintNatives = args.hasArg(OPT_cbc_print_natives);
   ctx.arg.cbcPrintDeferredLink = args.hasArg(OPT_cbc_print_deferred_link);
   ctx.arg.cbcPrintPartition = args.hasArg(OPT_cbc_print_partition);
@@ -3741,6 +3742,7 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
     req.exportDynamic = ctx.arg.exportDynamic;
     req.gcSections = ctx.arg.gcSections;
     req.shortNames = ctx.arg.cbcShortNames;
+    req.internalize = ctx.arg.cbcInternalize;
     req.icf = ctx.arg.icf != ICFLevel::None;
     req.forceBti = ctx.arg.zForceBti;
     req.gcRoots = ctx.arg.undefined;

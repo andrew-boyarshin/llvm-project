@@ -85,6 +85,7 @@ struct CBCLinkRequest {
   bool printPartition = false;
   /// --cbc-short-names (agents/40): local methods are named by short tokens in the image.
   bool shortNames = false;
+  bool internalize = false;
   /// --icf=all|safe (agents/45 level 1): identical code objects of the image are stored once.
   bool icf = false;
   /// -z force-bti: the product is BTI-guarded whatever its inputs say, so the trampolines keep `bti c`.

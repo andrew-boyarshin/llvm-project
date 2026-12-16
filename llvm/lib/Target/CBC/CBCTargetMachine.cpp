@@ -140,11 +140,32 @@ char CBCStripThreadLocalAddress::ID = 0;
 } // namespace
 
 namespace {
+/// A CBC call and `ld.fnptr` name their target, so every function needs a name. Optimisations create unnamed private
+/// functions (MergeFunctions moves the body of an interposable function into one), and IR may contain them as is.
+class CBCNameAnonFunctions : public ModulePass {
+public:
+  static char ID;
+  CBCNameAnonFunctions() : ModulePass(ID) {}
+  bool runOnModule(Module &M) override {
+    bool Changed = false;
+    for (Function &F : M)
+      if (!F.hasName()) {
+        F.setName("__unnamed_fn"); // the symbol table makes it unique
+        Changed = true;
+      }
+    return Changed;
+  }
+};
+char CBCNameAnonFunctions::ID = 0;
+} // namespace
+
+namespace {
 class CBCPassConfig : public TargetPassConfig {
 public:
   CBCPassConfig(CBCTargetMachine &TM, PassManagerBase &PM)
       : TargetPassConfig(TM, PM) {}
   void addIRPasses() override {
+    addPass(new CBCNameAnonFunctions());
     // Before LowerGlobals so fp80 globals get a clean error, not image layout.
     addPass(createCBCRejectUnsupportedIRPass());
     addPass(createExpandVariadicsPass(ExpandVariadicsMode::Lowering));

@@ -47,5 +47,35 @@ define %struct.H @mkh(double %x) {
   ret %struct.H %d
 }
 
+; An HFA of floats that does not fit in the remaining registers goes on the stack in its memory layout, like the host
+; ABI says: %p at 0 and 4, %q at 8, 12 and 16 (rounded up to 24), %last in the slot at 24.
+define float @take_hfa(float %a0, float %a1, float %a2, float %a3, float %a4, float %a5, float %a6, [2 x float] %p, [3 x float] %q, float %last) {
+; CHECK-LABEL: take_hfa:
+; CHECK: ld.raw.mem.64 {{ir[0-9]+}}, ir10, 0
+; CHECK: lsri.w64 {{ir[0-9]+}}, {{ir[0-9]+}}, 32
+; CHECK: ld.raw.mem.64 {{ir[0-9]+}}, ir10, 16
+; CHECK: ld.raw.mem.64 {{ir[0-9]+}}, ir10, 24
+; CHECK: fret
+  %p1 = extractvalue [2 x float] %p, 1
+  %q2 = extractvalue [3 x float] %q, 2
+  %s = fadd float %p1, %q2
+  %t = fadd float %s, %last
+  ret float %t
+}
+
+declare float @ext_hfa(float, float, float, float, float, float, float, [2 x float], [3 x float], float)
+define float @give_hfa(float %x, [2 x float] %p, [3 x float] %q) {
+; CHECK-LABEL: give_hfa:
+; CHECK: or.w64
+; CHECK: or.w64
+; CHECK-DAG: st.frame {{ir[0-9]+}}, 0
+; CHECK-DAG: st.frame {{ir[0-9]+}}, 1
+; CHECK-DAG: st.frame {{ir[0-9]+}}, 2
+; CHECK-DAG: st.frame {{ir[0-9]+}}, 3
+; CHECK: //call.c ext_hfa
+  %r = call float @ext_hfa(float %x, float %x, float %x, float %x, float %x, float %x, float %x, [2 x float] %p, [3 x float] %q, float %x)
+  ret float %r
+}
+
 !llvm.module.flags = !{!0}
 !0 = !{i32 1, !"CBC", i32 1}

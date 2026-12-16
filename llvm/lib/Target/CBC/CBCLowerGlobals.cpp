@@ -16,6 +16,8 @@
 #include "llvm/Pass.h"
 #include "llvm/IR/ReplaceConstant.h"
 #include "llvm/Support/Alignment.h"
+#include "llvm/Support/CommandLine.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include <algorithm>
@@ -24,6 +26,24 @@
 #include <string>
 
 using namespace llvm;
+
+static cl::opt<std::string> PrintGlobals(
+    "cbc-print-globals",
+    cl::desc("Write one line per global placed in the data image (offset, size, "
+             "alignment, initialized, constant, linkage, name) to this file"),
+    cl::init(""), cl::Hidden);
+
+static cl::opt<bool> FoldConstants(
+    "cbc-fold-constants",
+    cl::desc("Give unnamed_addr constants with identical initializers one copy in the data image. ConstantMerge "
+             "skips globals that carry !guid or !type metadata, which is nearly all of them at this point"),
+    cl::init(false), cl::Hidden);
+
+static cl::opt<bool> GroupInitTargets(
+    "cbc-init-group-targets",
+    cl::desc("Order the stores of __cbc_image_init by target function, so that one ld.fnptr serves every slot "
+             "that holds the same function"),
+    cl::init(false), cl::Hidden);
 
 #define DEBUG_TYPE "cbc-lower-globals"
 #define PASS_NAME "CBC lower globals into one data image"
@@ -130,6 +150,8 @@ static void writeConstant(uint8_t *Image, uint64_t At, Constant *C,
                           const DataLayout &DL,
                           const DenseMap<const GlobalVariable *, uint64_t> &Off,
                           SmallVectorImpl<ImageReloc> &Relocs) {
+  if (isa<UndefValue>(C) || isa<PoisonValue>(C))
+    return; // the image is zero-filled
   if (C->getType()->isPointerTy()) {
     writePointer(Image, At, C, DL, Off, Relocs);
     return;
@@ -468,6 +490,34 @@ bool CBCLowerGlobalsLegacy::runOnModule(Module &M) {
       GVList->setInitializer(ConstantArray::get(Arr->getType(), NewEntries));
   }
 
+  if (FoldConstants) {
+    // A replaced vtable can make the tables that point at it identical, so repeat until nothing changes.
+    for (bool Changed = true; Changed;) {
+      Changed = false;
+      DenseMap<Constant *, GlobalVariable *> Canonical;
+      SmallVector<std::pair<GlobalVariable *, GlobalVariable *>, 0> Folds;
+      for (GlobalVariable &GV : M.globals()) {
+        if (GV.isDeclaration() || !GV.isConstant() || !GV.hasDefinitiveInitializer() || GV.isThreadLocal() ||
+            GV.hasSection() || !GV.hasGlobalUnnamedAddr() || GV.getName().starts_with("llvm.") ||
+            !(GV.hasLocalLinkage() || GV.hasHiddenVisibility()))
+          continue;
+        auto [It, New] = Canonical.try_emplace(GV.getInitializer(), &GV);
+        if (!New)
+          Folds.push_back({&GV, It->second});
+      }
+      // Replacing rebuilds the initializers that mention a folded global, so it waits until the scan is over.
+      for (auto [Dup, Keep] : Folds) {
+        GlobalVariable &GV = *Dup;
+        Align A = std::max(DL.getValueOrABITypeAlignment(Keep->getAlign(), Keep->getValueType()),
+                           DL.getValueOrABITypeAlignment(GV.getAlign(), GV.getValueType()));
+        Keep->setAlignment(A);
+        GV.replaceAllUsesWith(Keep);
+        GV.eraseFromParent();
+        Changed = true;
+      }
+    }
+  }
+
   SmallVector<Placed, 8> Items;
   for (GlobalVariable &GV : M.globals()) {
     if (GV.isDeclaration() || GV.getName().starts_with("llvm."))
@@ -507,6 +557,15 @@ bool CBCLowerGlobalsLegacy::runOnModule(Module &M) {
     if (P.Initialized)
       InitEnd = Cursor;
   }
+  if (!PrintGlobals.empty()) {
+    std::error_code EC;
+    raw_fd_ostream OS(PrintGlobals, EC, sys::fs::OF_Text);
+    if (!EC)
+      for (const Placed &P : Items)
+        OS << P.Offset << '\t' << P.Size << '\t' << P.Alignment.value() << '\t'
+           << int(P.Initialized) << '\t' << int(P.GV->isConstant()) << '\t'
+           << int(P.GV->getLinkage()) << '\t' << P.GV->getName() << '\n';
+  }
   uint64_t ImageSize = std::max<uint64_t>(alignTo(Cursor, Align(8)), 8);
   uint64_t BlobBytes = alignTo(InitEnd, Align(8));
   std::vector<uint8_t> Blob(BlobBytes, 0);
@@ -515,6 +574,19 @@ bool CBCLowerGlobalsLegacy::runOnModule(Module &M) {
     if (!P.Initialized)
       continue;
     writeConstant(Blob.data(), P.Offset, P.GV->getInitializer(), DL, Off, Relocs);
+  }
+  if (!PrintGlobals.empty()) {
+    std::error_code EC;
+    raw_fd_ostream OS(PrintGlobals + ".relocs", EC, sys::fs::OF_Text);
+    if (!EC)
+      for (const ImageReloc &R : Relocs) {
+        uint64_t Word = 0;
+        if (R.Kind == RelocKind::ImageAbs)
+          memcpy(&Word, Blob.data() + R.Slot, 8);
+        OS << (R.Kind == RelocKind::ImageAbs ? "image" : R.Kind == RelocKind::FnPtr ? "fnptr" : "native") << '\t'
+           << R.Slot << '\t' << (R.Target ? R.Target->getName() : StringRef()) << '\t'
+           << (R.Kind == RelocKind::ImageAbs ? static_cast<int64_t>(Word) : R.Addend) << '\n';
+      }
   }
 
   Type *I8 = Type::getInt8Ty(Ctx);
@@ -541,6 +613,14 @@ bool CBCLowerGlobalsLegacy::runOnModule(Module &M) {
       continue;
     }
     PtrRelocs.push_back(R);
+  }
+  if (GroupInitTargets) {
+    DenseMap<const GlobalValue *, unsigned> FirstUse;
+    for (const ImageReloc &R : PtrRelocs)
+      FirstUse.try_emplace(R.Target, FirstUse.size());
+    llvm::stable_sort(PtrRelocs, [&](const ImageReloc &A, const ImageReloc &B) {
+      return FirstUse.lookup(A.Target) < FirstUse.lookup(B.Target);
+    });
   }
   auto emitPointerStores = [&](Function *Fn, ArrayRef<ImageReloc> Rs) {
     BasicBlock *BB = BasicBlock::Create(Ctx, "entry", Fn);

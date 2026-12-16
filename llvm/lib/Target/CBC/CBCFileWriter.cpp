@@ -11,7 +11,12 @@
 #include <cstdint>
 #include <utility>
 
+#include "llvm/Support/CommandLine.h"
 using namespace llvm;
+
+namespace llvm {
+extern cl::opt<unsigned> CBCNameOperandBytes;
+}
 
 namespace {
 /// Ids 0..20 are the predefined terms (builtin types and the variadic label);
@@ -386,6 +391,11 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
   SmallVector<uint32_t, 8> NameOffs;
   for (size_t I = 0; I < Methods.size(); ++I)
     NameOffs.push_back(addString(PoolNames[I]));
+  // With narrow name operands every referenced name has to sit at the front of the pool, ahead of the data image.
+  if (CBCNameOperandBytes < 5)
+    for (const CBCCompiledMethod &M : Methods)
+      for (const CBCCompiledMethod::NameReloc &R : M.NameRelocs)
+        addString(poolNameOf(R.Name));
 
   // Pool term 0: FUNCTIONAL(0 params, I64). Pool term 1: REF entry.
   uint32_t TSig = add(std::string("\x0C\x00\x0C", 3));
@@ -441,10 +451,13 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
     // string-pool offset.
     for (const CBCCompiledMethod::NameReloc &R : Patched.NameRelocs) {
       uint32_t V = addString(poolNameOf(R.Name));
+      unsigned W = CBCNameOperandBytes;
+      if (W < 5 && (V >> (7 * W)))
+        report_fatal_error("CBC: a name offset does not fit in -cbc-name-operand-bytes");
       uint8_t *P = Patched.Code.data() + R.Offset;
-      for (int I = 0; I < 4; ++I)
+      for (unsigned I = 0; I + 1 < W; ++I)
         P[I] = static_cast<uint8_t>(0x80 | ((V >> (7 * I)) & 0x7F));
-      P[4] = static_cast<uint8_t>((V >> 28) & 0x0F);
+      P[W - 1] = static_cast<uint8_t>((V >> (7 * (W - 1))) & 0x7F);
     }
     if (M.NeedsImagePrologue && (NeedBlob || NeedRelocs)) {
       SmallVector<uint32_t, 4> CallEnds;

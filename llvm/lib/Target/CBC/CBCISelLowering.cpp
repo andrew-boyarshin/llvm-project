@@ -13,7 +13,12 @@
 #include "llvm/Support/MathExtras.h"
 #include <string>
 
+#include "llvm/Support/CommandLine.h"
 using namespace llvm;
+
+static cl::opt<bool> RetNoFill(
+    "cbc-ret-no-fill", cl::Hidden, cl::init(false),
+    cl::desc("Do not set the result registers that carry nothing to zero before a return"));
 
 #define DEBUG_TYPE "cbc-lower"
 
@@ -126,12 +131,14 @@ static bool CC_CBC_Block_A64(unsigned ValNo, MVT ValVT, MVT LocVT,
   }
   for (MCPhysReg R : Regs)
     State.AllocateReg(R);
-  if (Float && LocVT == MVT::f32)
-    report_fatal_error("CBC: a homogeneous aggregate of float members passed on the stack is not supported");
-  int64_t Off = State.AllocateStack(8 * N, Align(ArgFlags.getNonZeroOrigAlign() >= Align(16) ? 16 : 8));
+  // The members of a `float` HFA keep their memory layout on the stack, two to a slot; the block as a whole takes
+  // whole slots. LowerCall and LowerFormalArguments assemble and split the shared slots.
+  unsigned MemberSize = LocVT == MVT::f32 ? 4 : 8;
+  int64_t Off = State.AllocateStack(alignTo(MemberSize * N, 8),
+                                    Align(ArgFlags.getNonZeroOrigAlign() >= Align(16) ? 16 : 8));
   for (CCValAssign &M : Members) {
     State.addLoc(CCValAssign::getMem(M.getValNo(), M.getValVT(), Off, M.getLocVT(), M.getLocInfo()));
-    Off += 8;
+    Off += MemberSize;
   }
   return true;
 }
@@ -293,7 +300,7 @@ SDValue CBCTargetLowering::LowerReturn(
   SDValue Glue;
   bool HasIR1 = false, HasIR2 = false, HasFR0 = false, HasFR1 = false;
   bool HasFR2 = false, HasFR3 = false;
-  if (RVLocs.empty()) {
+  if (RVLocs.empty() && !RetNoFill) {
     Chain = DAG.getCopyToReg(Chain, DL, CBC::IR1,
                              DAG.getConstant(0, DL, MVT::i64), Glue);
     Glue = Chain.getValue(1);
@@ -321,7 +328,8 @@ SDValue CBCTargetLowering::LowerReturn(
   bool FloatRet = !RVLocs.empty() && RVLocs[0].getLocReg() == CBC::FR0;
   // RET/FRET Use both result regs; define any unused half so copies into the
   // second register are not DCE'd for two-register aggregates.
-  if (FloatRet) {
+  if (RetNoFill) {
+  } else if (FloatRet) {
     if (!HasFR0) {
       Chain = DAG.getCopyToReg(Chain, DL, CBC::FR0,
                                DAG.getConstantFP(0.0, DL, MVT::f64), Glue);
@@ -435,6 +443,19 @@ SDValue CBCTargetLowering::LowerCall(CallLoweringInfo &CLI,
       continue;
     }
     if (VA.isMemLoc()) {
+      // The second `float` of a shared slot is stored together with the first.
+      if (VA.getLocMemOffset() % 8 == 4)
+        continue;
+      if (I + 1 != ArgLocs.size() && ArgLocs[I + 1].isMemLoc() &&
+          ArgLocs[I + 1].getLocMemOffset() == VA.getLocMemOffset() + 4) {
+        auto Bits = [&](SDValue V) {
+          return DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i64,
+                             DAG.getNode(ISD::BITCAST, DL, MVT::i32, V));
+        };
+        SDValue Hi = DAG.getNode(ISD::SHL, DL, MVT::i64, Bits(CLI.OutVals[I + 1]),
+                                 DAG.getConstant(32, DL, MVT::i64));
+        Val = DAG.getNode(ISD::OR, DL, MVT::i64, Bits(Val), Hi);
+      }
       if (Val.getValueType() == MVT::i32)
         Val = DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i64, Val);
       else if (Val.getValueType() == MVT::f32) {
@@ -556,6 +577,10 @@ SDValue CBCTargetLowering::LowerCall(CallLoweringInfo &CLI,
 void CBCTargetLowering::AdjustInstrPostInstrSelection(MachineInstr &MI,
                                                       SDNode *) const {
   if (MI.getOpcode() == CBC::RET || MI.getOpcode() == CBC::FRET) {
+    if (RetNoFill)
+      for (unsigned I = MI.getNumOperands(); I-- != 0;)
+        if (MI.getOperand(I).isReg() && MI.getOperand(I).isImplicit() && MI.getOperand(I).isUse())
+          MI.removeOperand(I);
     for (unsigned I = 0, N = MI.getNumOperands(); I != N; ++I)
       if (MI.getOperand(I).isImm())
         MI.addOperand(MachineOperand::CreateReg(MI.getOperand(I).getImm(), /*isDef=*/false, /*isImp=*/true));
@@ -608,7 +633,9 @@ SDValue CBCTargetLowering::LowerFormalArguments(
     }
     if (VA.isMemLoc()) {
       unsigned Off = VA.getLocMemOffset();
-      SDValue Ops[] = {tailBase(), DAG.getTargetConstant(Off, DL, MVT::i64), Chain};
+      // Stack arguments are read in whole slots; the second `float` of a shared slot is its upper half.
+      bool UpperHalf = Off % 8 == 4;
+      SDValue Ops[] = {tailBase(), DAG.getTargetConstant(Off & ~7u, DL, MVT::i64), Chain};
       SDNode *Ld =
           DAG.getMachineNode(CBC::LDRAW64, DL, MVT::i64, MVT::Other, Ops);
       SDValue Val = SDValue(Ld, 0);
@@ -617,6 +644,8 @@ SDValue CBCTargetLowering::LowerFormalArguments(
       else if (VA.getValVT() == MVT::f64)
         Val = DAG.getNode(ISD::BITCAST, DL, MVT::f64, Val);
       else if (VA.getValVT() == MVT::f32) {
+        if (UpperHalf)
+          Val = DAG.getNode(ISD::SRL, DL, MVT::i64, Val, DAG.getConstant(32, DL, MVT::i64));
         Val = DAG.getNode(ISD::TRUNCATE, DL, MVT::i32, Val);
         Val = DAG.getNode(ISD::BITCAST, DL, MVT::f32, Val);
       }

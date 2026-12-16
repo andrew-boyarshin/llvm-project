@@ -6,10 +6,14 @@
 #include "MCTargetDesc/CBCOpcodes.h"
 #include "TargetInfo/CBCTargetInfo.h"
 #include "llvm/CodeGen/AsmPrinter.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetLoweringObjectFile.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/CodeGen/TargetSubtargetInfo.h"
+#include "llvm/Support/FileSystem.h"
+#include <mutex>
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Metadata.h"
@@ -20,6 +24,65 @@
 #include "llvm/Support/Compiler.h"
 
 using namespace llvm;
+
+static cl::opt<std::string> PrintOpcodeStats(
+    "cbc-print-opcode-stats",
+    cl::desc("Write the count and encoded bytes of every CBC opcode (before "
+             "branch widening) and a histogram of encoded instruction sizes to this file"),
+    cl::init(""), cl::Hidden);
+
+static cl::opt<std::string> PrintInstructions(
+    "cbc-print-instructions",
+    cl::desc("Write every encoded CBC instruction to this file: per method an `F` line, per basic block a `B` line "
+             "with the successors, per instruction an `I` line with the encoded size, the opcode and the operands"),
+    cl::init(""), cl::Hidden);
+
+namespace llvm {
+cl::opt<unsigned> CBCNameOperandBytes(
+    "cbc-name-operand-bytes", cl::Hidden, cl::init(5),
+    cl::desc("Width of the padded ULEB that call.c / ld.fnptr use for the callee's name: 3 (pool offsets below "
+             "2 MiB) or 5"));
+}
+
+namespace {
+/// Opcode statistics for -cbc-print-opcode-stats, dumped when the process exits.
+struct OpcodeStats {
+  std::mutex Lock;
+  StringMap<std::pair<uint64_t, uint64_t>> PerOpcode;
+  uint64_t BySize[64] = {};
+  StringMap<uint64_t> NameRefs; // call.c / ld.fnptr operands: how often each name is referenced
+  void addName(StringRef Name) {
+    std::lock_guard<std::mutex> G(Lock);
+    ++NameRefs[Name];
+  }
+  void add(StringRef Name, uint64_t Bytes) {
+    std::lock_guard<std::mutex> G(Lock);
+    auto &E = PerOpcode[Name];
+    ++E.first;
+    E.second += Bytes;
+    ++BySize[std::min<uint64_t>(Bytes, 63)];
+  }
+  void dump() {
+    if (PrintOpcodeStats.empty() || PerOpcode.empty())
+      return;
+    std::error_code EC;
+    raw_fd_ostream OS(PrintOpcodeStats, EC, sys::fs::OF_Text);
+    if (EC)
+      return;
+    for (auto &KV : PerOpcode)
+      OS << "op\t" << KV.getKey() << '\t' << KV.getValue().first << '\t' << KV.getValue().second << '\n';
+    for (auto &KV : NameRefs)
+      OS << "ref\t" << KV.getKey() << '\t' << KV.getValue() << '\n';
+    for (unsigned I = 0; I < 64; ++I)
+      if (BySize[I])
+        OS << "size\t" << I << '\t' << BySize[I] << '\n';
+  }
+};
+OpcodeStats &opcodeStats() {
+  static OpcodeStats S;
+  return S;
+}
+} // namespace
 
 namespace {
 class CBCAsmPrinter : public AsmPrinter {
@@ -198,7 +261,7 @@ class CBCAsmPrinter : public AsmPrinter {
 
   void appendNamePlaceholder(SmallVectorImpl<char> &Buf, StringRef Name) {
     PendingReloc = NameReloc{static_cast<uint32_t>(Buf.size()), Name.str()};
-    for (int I = 0; I < 4; ++I)
+    for (unsigned I = 1; I < CBCNameOperandBytes; ++I)
       Buf.push_back(static_cast<char>(0x80));
     Buf.push_back(0);
   }
@@ -306,8 +369,11 @@ class CBCAsmPrinter : public AsmPrinter {
     encodeCBCInst(Inst, Buf);
   }
 
+  std::unique_ptr<raw_fd_ostream> InstDump;
+
   struct Encoded {
     SmallVector<char, 16> Bytes;
+    const MachineInstr *MI = nullptr;
     const MachineBasicBlock *MBB = nullptr;
     const MachineBasicBlock *Target = nullptr;
     int DispOff = -1;
@@ -319,6 +385,8 @@ class CBCAsmPrinter : public AsmPrinter {
     /// WidePrefix (0x13): displacement is s32 instead of s16.
     bool Wide = false;
   };
+
+  void dumpInstructions(const MachineFunction &MF, ArrayRef<Encoded> Pieces);
 
   static void widenBranch(Encoded &E) {
     SmallVector<char, 16> W;
@@ -356,13 +424,18 @@ class CBCAsmPrinter : public AsmPrinter {
 
   Encoded encodePiece(const MachineInstr &MI, const MachineBasicBlock &MBB) {
     Encoded E;
+    E.MI = &MI;
     E.MBB = &MBB;
     SmallVector<char, 16> Tmp;
     PendingReloc.reset();
     encodeMI(MI, Tmp);
     E.Bytes.assign(Tmp.begin(), Tmp.end());
+    if (!PrintOpcodeStats.empty())
+      opcodeStats().add(MI.getMF()->getSubtarget().getInstrInfo()->getName(MI.getOpcode()), E.Bytes.size());
     E.Reloc = std::move(PendingReloc);
     PendingReloc.reset();
+    if (E.Reloc && !PrintOpcodeStats.empty())
+      opcodeStats().addName(E.Reloc->Name);
     E.IsCall = MI.getOpcode() == CBC::CALL ||
                MI.getOpcode() == CBC::CALL_INDIRECT;
     if (MI.getOpcode() == CBC::JMP || MI.getOpcode() == CBC::BCC32 ||
@@ -513,17 +586,23 @@ public:
       }
     }
     DenseMap<const MachineBasicBlock *, uint32_t> Start;
+    // Every block gets an offset, including one without instructions (only `unreachable`, or nothing left after the
+    // branches were removed): it starts where the next block does. At the end of the method there is no next block,
+    // so such a block is the last instruction, which keeps a branch to it inside the method.
     auto layout = [&]() {
       Start.clear();
-      uint32_t PC = 0;
-      const MachineBasicBlock *Cur = nullptr;
-      for (const Encoded &E : Pieces) {
-        if (E.MBB != Cur) {
-          Start[E.MBB] = PC;
-          Cur = E.MBB;
+      uint32_t PC = 0, LastPC = 0;
+      size_t I = 0;
+      for (const MachineBasicBlock &MBB : MF) {
+        Start[&MBB] = PC;
+        for (; I != Pieces.size() && Pieces[I].MBB == &MBB; ++I) {
+          LastPC = PC;
+          PC += Pieces[I].Bytes.size();
         }
-        PC += E.Bytes.size();
       }
+      for (auto &[MBB, Offset] : Start)
+        if (Offset == PC)
+          Offset = LastPC;
     };
     // Narrow branches are s16 (specialized) or ±2^19 (generic). Anything
     // farther is re-encoded with WidePrefix and an s32 displacement.
@@ -546,6 +625,8 @@ public:
         break;
     }
     layout();
+    if (!PrintInstructions.empty())
+      dumpInstructions(MF, Pieces);
     struct CallSite {
       uint32_t Begin = 0;
       uint32_t End = 0;
@@ -667,9 +748,48 @@ public:
     CBCStoreExportsOnTargetMachine(TM, std::move(Built.Exports));
     OutStreamer->switchSection(getObjFileLowering().getTextSection());
     OutStreamer->emitBytes(Built.Bytes);
+    opcodeStats().dump();
   }
 };
 } // namespace
+
+void CBCAsmPrinter::dumpInstructions(const MachineFunction &MF, ArrayRef<Encoded> Pieces) {
+  if (!InstDump) {
+    std::error_code EC;
+    InstDump = std::make_unique<raw_fd_ostream>(PrintInstructions, EC, sys::fs::OF_Text);
+    if (EC)
+      report_fatal_error("CBC: cannot open " + Twine(PrintInstructions));
+  }
+  raw_fd_ostream &OS = *InstDump;
+  const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
+  const TargetRegisterInfo &TRI = *MF.getSubtarget().getRegisterInfo();
+  OS << "F\t" << MF.getName() << '\n';
+  size_t I = 0;
+  for (const MachineBasicBlock &MBB : MF) {
+    OS << "B\t" << MBB.getNumber() << '\t';
+    for (const MachineBasicBlock *S : MBB.successors())
+      OS << S->getNumber() << ',';
+    OS << '\n';
+    for (; I != Pieces.size() && Pieces[I].MBB == &MBB; ++I) {
+      const MachineInstr &MI = *Pieces[I].MI;
+      OS << "I\t" << Pieces[I].Bytes.size() << '\t' << TII.getName(MI.getOpcode());
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isReg() && !MO.isImplicit())
+          OS << '\t' << TRI.getName(MO.getReg());
+        else if (MO.isImm())
+          OS << '\t' << MO.getImm();
+        else if (MO.isMBB())
+          OS << "\tbb" << MO.getMBB()->getNumber();
+        else if (MO.isGlobal())
+          OS << "\t@" << MO.getGlobal()->getName();
+        else if (MO.isSymbol())
+          OS << "\t@" << MO.getSymbolName();
+      }
+      OS << '\n';
+    }
+  }
+  OS.flush();
+}
 
 extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void
 LLVMInitializeCBCAsmPrinter() {

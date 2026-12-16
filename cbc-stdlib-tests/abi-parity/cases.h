@@ -25,6 +25,8 @@
  X(hd4, double, (HD4 h), ((HD4){1.5, 2.5, 3.5, 4.5})) \
  X(hd4_edge, double, (double a, double b, double c, double d, double e, HD4 h), (1, 2, 3, 4, 5, (HD4){1.5, 2.5, 3.5, 4.5})) \
  X(hd4_edge2, double, (double a, double b, double c, double d, double e, double f, double g, double h8, HD4 h), (1, 2, 3, 4, 5, 6, 7, 8, (HD4){1.5, 2.5, 3.5, 4.5})) \
+ X(hf_edge, double, (float a, float b, float c, float d, float e, float f, float g, HF2 p, HF3 q, float last), (1, 2, 3, 4, 5, 6, 7, (HF2){1.5f, 2.5f}, (HF3){3.5f, 4.5f, 5.5f}, 6.5f)) \
+ X(hf_edge2, double, (float a, float b, float c, float d, float e, float f, float g, float h8, HF3 p, HF2 q, float last), (1, 2, 3, 4, 5, 6, 7, 8, (HF3){1.5f, 2.5f, 3.5f}, (HF2){4.5f, 5.5f}, 6.5f)) \
  X(dl, double, (DL s), ((DL){1.5, 7})) \
  X(ld, double, (LD s), ((LD){7, 1.5})) \
  X(big, long, (Big b), (mkbig(3))) \

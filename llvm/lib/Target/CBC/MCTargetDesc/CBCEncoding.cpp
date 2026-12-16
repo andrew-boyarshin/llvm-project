@@ -3,9 +3,14 @@
 #include "CBCMCTargetDesc.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/LEB128.h"
+#include "llvm/Support/CommandLine.h"
 
 using namespace llvm;
 using namespace llvm::CBCISA;
+
+static cl::opt<bool> MovZeroReg(
+    "cbc-mov-zero-reg", cl::Hidden, cl::init(false),
+    cl::desc("Encode `mov d, 0` as a move from the zero register (2 bytes instead of 3)"));
 
 unsigned llvm::cbcEncodeReg(MCRegister Reg) {
   switch (Reg.id()) {
@@ -99,6 +104,11 @@ void llvm::encodeCBCInst(const MCInst &MI, SmallVectorImpl<char> &CB) {
   case CBC::MOV64ri: {
     unsigned D = encReg(MI.getOperand(0).getReg());
     int64_t Imm = MI.getOperand(1).getImm();
+    if (Imm == 0 && MovZeroReg) {
+      CB.push_back(Mov64);
+      CB.push_back(static_cast<char>(D << 4));
+      break;
+    }
     unsigned Lo = static_cast<unsigned>(Imm) & 0xF;
     CB.push_back(Mov64i);
     CB.push_back(static_cast<char>((D << 4) | Lo));

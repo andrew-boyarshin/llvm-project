@@ -27,6 +27,7 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Object/Archive.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/CBCModeList.h"
 #include "llvm/Demangle/Demangle.h"
 #include "llvm/Object/ObjectFile.h"
@@ -121,6 +122,16 @@ bool isExcludedLib(const cbc::CBCLinkRequest &R, StringRef Archive) {
   return false;
 }
 } // namespace
+
+// Experiment knobs of the whole-program pipeline (agents/47, -mllvm); the default is the shipped pipeline.
+static llvm::cl::opt<std::string> CbcSaveModule(
+    "cbc-save-module", llvm::cl::Hidden,
+    llvm::cl::desc("Write the merged module, after the link's optimization pipeline and before CBC code generation, "
+                   "as textual IR to this file"));
+static cl::opt<bool> CbcMergeFunctions("cbc-merge-functions", cl::Hidden, cl::init(false),
+                                       cl::desc("Run LLVM MergeFunctions in the whole-program pipeline"));
+static cl::opt<unsigned> CbcOptLevel("cbc-opt-level", cl::Hidden, cl::init(2),
+                                     cl::desc("Optimization level of the whole-program pipeline (1, 2 or 3)"));
 
 bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
   out = CBCLinkResult();
@@ -356,6 +367,31 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
     }
   }
 
+  if (request.internalize) {
+    StringSet<> RootNames;
+    for (StringRef R : request.gcRoots)
+      RootNames.insert(R);
+    // The version script made the definitions hidden; as in a LTO link, a hidden definition that nothing outside
+    // the image refers to can be internal, so that the optimizer inlines the last call and deletes the out-of-line
+    // copy (agents/47 section 3).
+    unsigned NInt = 0;
+    for (Function &F : *Composite) {
+      if (F.isDeclaration() || F.hasLocalLinkage() || F.getVisibility() != GlobalValue::HiddenVisibility)
+        continue;
+      StringRef N = F.getName();
+      if (N.starts_with("__cbc") || N.starts_with("llvm.") || N == "main" || RootNames.count(N) ||
+          F.hasFnAttribute("cbc-mode") || F.hasSection() || (F.isInterposable() && !F.hasLinkOnceODRLinkage()))
+        continue;
+      if (request.isDynamicListed && request.isDynamicListed(N))
+        continue;
+      F.setComdat(nullptr);
+      F.setLinkage(GlobalValue::InternalLinkage);
+      F.setVisibility(GlobalValue::DefaultVisibility);
+      ++NInt;
+    }
+    message("cbc: internalized " + Twine(NInt) + " functions");
+  }
+
   // A CBC definition is bound symbolically: it cannot be interposed even when --dynamic-list lists it (agents/37 §4.3).
   if (request.bsymbolic && request.isDynamicListed)
     for (GlobalValue &GV : Composite->global_values())
@@ -542,15 +578,27 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
   FunctionAnalysisManager FAM;
   CGSCCAnalysisManager CGAM;
   ModuleAnalysisManager MAM;
-  PassBuilder PB(TM.get());
+  PipelineTuningOptions PTO;
+  PTO.MergeFunctions = CbcMergeFunctions;
+  PassBuilder PB(TM.get(), PTO);
   PB.registerModuleAnalyses(MAM);
   PB.registerCGSCCAnalyses(CGAM);
   PB.registerFunctionAnalyses(FAM);
   PB.registerLoopAnalyses(LAM);
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
   ModulePassManager MPM =
-      PB.buildPerModuleDefaultPipeline(OptimizationLevel::O2);
+      PB.buildPerModuleDefaultPipeline(CbcOptLevel == 1   ? OptimizationLevel::O1
+                                       : CbcOptLevel == 3 ? OptimizationLevel::O3
+                                                          : OptimizationLevel::O2);
   MPM.run(*Composite, MAM);
+  if (!CbcSaveModule.empty()) {
+    std::error_code EC;
+    raw_fd_ostream ModuleOut(CbcSaveModule, EC, sys::fs::OF_Text);
+    if (EC)
+      error("cannot open " + Twine(CbcSaveModule) + ": " + EC.message());
+    else
+      Composite->print(ModuleOut, nullptr);
+  }
 
   // (Native symbols that no CBC code references any more after O2 need no pruning: the table lists only used ones,
   // CBCNativeTable.)

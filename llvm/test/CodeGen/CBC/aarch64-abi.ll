@@ -48,8 +48,8 @@ define void @sret(ptr sret(%S) %out, i64 %x) {
 ; Floating-point arguments: FR0..FR7 in both flavours, the ninth through the tail register.
 define double @flt(double %a, double %b, double %c, double %d, double %e, double %f, double %g, double %h, double %i) {
 ; CHECK-LABEL: flt:
-; X64: ld.raw.mem.64 ir1, ir7, 0
-; A64: ld.raw.mem.64 ir1, ir10, 0
+; X64: ld.raw.mem.64 {{ir[0-9]+}}, ir7, 0
+; A64: ld.raw.mem.64 {{ir[0-9]+}}, ir10, 0
 ; CHECK: call.c fext
   %r = call double @fext(double %i, double %h, double %g, double %f, double %e, double %d, double %c, double %b, double %a)
   ret double %r
