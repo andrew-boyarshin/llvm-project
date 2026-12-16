@@ -179,8 +179,9 @@ The full list of discrepancies is in `[02-isa-encoding.md](02-isa-encoding.md)` 
 - `41-cbc-method-index-v2.md`: image format v2: no type name per method, a compact code header, a flat table of 4-byte method records (index 4.98 → 1.19 MiB).
 - `42-cbc-safepoint-map-absence.md`: the engine does not treat a missing safepoint record as empty (the register-location update is skipped); the fix and the reproducing test.
 - `43-cbc-trampoline-table.md`: why `.cbc.tramp` is 1 MiB (64 312 stubs of address-taken functions, not visibility), 8-byte stubs, and the start-up cost of 66 275 handles.
-- `44-cbc-image-function-pointer-relocations.md`: 1.39 MiB of generated start-up code that stores function pointers into the data image, as a REL-style table with a helper in the wrap.
+- `44-cbc-image-function-pointer-relocations.md`: the 185 k load-time pointer fixups of the data image (1.48 MiB today, mostly generated code), the same fixups measured in ELF REL/RELA/APS2/RELR/CREL, PE/COFF and Mach-O formats, and a chain-through-the-slots design that costs about nothing.
 - `45-cbc-identical-code-folding.md`: `--icf=all` is ignored by the CBC link; 23 % of the methods are byte-identical (1.98 MiB), a dozen lines in the writer.
 - `46-cbc-selective-native.md`: compiling functions natively when that is smaller: 0.35 MiB measured on C functions; the data rule and exception interop that block C++.
 - `47-cbc-unpaired-methods.md`: why only 76 % of the CBC methods have a native counterpart; every unpaired method and symbol explained; the internalization experiment (−3.64 MiB).
+- `48-cbc-native-parity.md`: the whole size gap to native, byte for byte: format overhead, every instruction over 4 bytes against AArch64, data symbol by symbol, inlining and small-function experiments, and the path to parity.
 
