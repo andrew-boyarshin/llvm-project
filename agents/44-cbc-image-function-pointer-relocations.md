@@ -34,7 +34,7 @@ Raw bytes of the stripped keels library, `--cbc-internalize`, no other size opti
 | **total** | 184 739 | | **1.480** |
 | native library, same job: `.rela.dyn` (`ANDROID_RELA`) + `.rela.plt` | | 486 920 | 0.464 |
 
-The difference, 1.02 MiB, is one of the larger single items of the gap to native (`48-cbc-native-parity.md`).
+The difference, 1.02 MiB, is one of the larger single items of the gap to native (`39-cjmp-engine-size.md` §3).
 
 Besides the bytes, the code is start-up work in the interpreter: every launch rewrites the 159 methods to the interpreter's internal form, resolves about 71 000 `ld.fnptr` by name, and runs 157 000 interpreted stores before the first line of application code. The time has not been measured.
 
@@ -113,7 +113,7 @@ A and B are worth having only until E exists. B keeps its data saving afterwards
 
 ### 5.1 Measured prototypes
 
-| keels, `--cbc-internalize` + the five options of doc 48 §6 (which include B and 3-byte name operands) | Library, MiB |
+| keels, `--cbc-internalize` + the five size options of doc 39 §2 (which include B and 3-byte name operands) | Library, MiB |
 |---|---:|
 | without `-cbc-init-group-targets` | 27.821 |
 | with it | 27.778 |
@@ -165,7 +165,7 @@ The difference to section 6: the loop is **CBC code in the runtime, not host cod
 
 **What stays on the old paths.** A slot that is not 8-byte aligned (packed structs), a function pointer to a function that is only declared (a native address, resolved by name), an image pointer with an offset outside 32 signed bits, and every function pointer when there is no wrap. Blob `R` and the stores in `__cbc_image_init` remain for them; the pass produces nothing when none are left (keels keeps one 1 400-byte `__cbc_image_init`).
 
-**Measured** (CJMP keels, internalization and all size defaults of doc 48, raw bytes):
+**Measured** (CJMP keels, internalization and all size defaults of doc 39 §2, raw bytes):
 
 | | Library | Methods |
 |---|---:|---:|

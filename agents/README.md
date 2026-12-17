@@ -174,7 +174,7 @@ The full list of discrepancies is in `[02-isa-encoding.md](02-isa-encoding.md)` 
 - `29-c2-calls.md`: C2 calls (LLVM places arguments, calls name only the callee), the host ELF, tests, and the list of obsolete passages of older notes.
 
 - `38-building-cjmp-engine-with-cbc.md`: how to build the CJMP engine as a CBC image with the C++ CBC toolchain from scratch (scripts in `cbc-stdlib-tests/cjmp-engine/`).
-- `39-cjmp-engine-size.md`: why that CBC image is larger than the native `libkeels_android.so`, measured section by section, and what would have to shrink to match.  Rewritten 2026-12-15 to the current state only: sizes, what has been done, where the gap is, what remains.
+- `39-cjmp-engine-size.md`: the size of the CBC `libkeels_android.so` against the native one, as of 2026-12-17 (it contains the former doc 48): the whole gap byte for byte, what the CBC file format costs, every instruction over 4 bytes against AArch64, code by component, function pairing, data symbol by symbol, pointer fixups, inlining and small-function experiments, start-up and memory on a phone, and the way to parity with every remaining step costed.
 - `40-cbc-compact-method-names.md`: why the method names cannot just be dropped (calls name their callee), and the writer-only short-token scheme that removes 14.3 MiB; call by definition index as phase B.
 - `41-cbc-method-index-v2.md`: image format v2: no type name per method, a compact code header, a flat table of 4-byte method records (index 4.98 → 1.19 MiB).
 - `42-cbc-safepoint-map-absence.md`: the engine does not treat a missing safepoint record as empty (the register-location update is skipped); the fix and the reproducing test.
@@ -183,5 +183,4 @@ The full list of discrepancies is in `[02-isa-encoding.md](02-isa-encoding.md)` 
 - `45-cbc-identical-code-folding.md`: `--icf=all` is ignored by the CBC link; 23 % of the methods are byte-identical (1.98 MiB), a dozen lines in the writer.
 - `46-cbc-selective-native.md`: compiling functions natively when that is smaller: 0.35 MiB measured on C functions; the data rule and exception interop that block C++.
 - `47-cbc-unpaired-methods.md`: why only 76 % of the CBC methods have a native counterpart; every unpaired method and symbol explained; the internalization experiment (−3.64 MiB).
-- `48-cbc-native-parity.md`: the whole size gap to native, byte for byte: format overhead, every instruction over 4 bytes against AArch64, data symbol by symbol, inlining and small-function experiments, and the path to parity.
 

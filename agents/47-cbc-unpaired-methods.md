@@ -196,4 +196,4 @@ A hidden definition gets internal linkage (and loses its comdat) before the whol
 
 The first row was missing in the experimental version: it ran before the native inputs were analysed, so a native call into a hidden CBC function would have found no stub. It is now computed once, together with the roots of `--gc-sections` (`collectNativeUndefs`). `lld/test/ELF/cbc-internalize.ll` covers the default, both spellings of the option, native references, `--wrap`, `llvm.used`, an alias and `-u`.
 
-Verification: see doc 48 §11 (suite with and without `-fvisibility=hidden`, keels relink, device).
+Verification: see doc 39 §14 (suite with and without `-fvisibility=hidden`, keels relink, device).
