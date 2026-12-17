@@ -6,6 +6,7 @@
 #include "llvm/Passes/PassBuilder.h"
 #include "TargetInfo/CBCTargetInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
 #include "llvm/IR/Function.h"
@@ -140,6 +141,32 @@ char CBCStripThreadLocalAddress::ID = 0;
 } // namespace
 
 namespace {
+/// Instruction selection turns extensions, truncations and freezes into real MOV64rr/FMOV64rr nodes, and the register
+/// coalescer then gives both operands one register. LLVM deletes such identity moves only when they are COPYs, so
+/// delete these after register allocation: each one is two bytes of bytecode that does nothing.
+class CBCRemoveIdentityMoves : public MachineFunctionPass {
+public:
+  static char ID;
+  CBCRemoveIdentityMoves() : MachineFunctionPass(ID) {}
+  StringRef getPassName() const override { return "CBC identity move removal"; }
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    bool Changed = false;
+    for (MachineBasicBlock &MBB : MF)
+      for (MachineInstr &MI : llvm::make_early_inc_range(MBB)) {
+        unsigned Opc = MI.getOpcode();
+        if ((Opc != CBC::MOV64rr && Opc != CBC::FMOV64rr) ||
+            MI.getOperand(0).getReg() != MI.getOperand(1).getReg())
+          continue;
+        MI.eraseFromParent();
+        Changed = true;
+      }
+    return Changed;
+  }
+};
+char CBCRemoveIdentityMoves::ID = 0;
+} // namespace
+
+namespace {
 /// A CBC call and `ld.fnptr` name their target, so every function needs a name. Optimisations create unnamed private
 /// functions (MergeFunctions moves the body of an interposable function into one), and IR may contain them as is.
 class CBCNameAnonFunctions : public ModulePass {
@@ -183,6 +210,7 @@ public:
     addPass(createCBCLowerSjLjPass());
     TargetPassConfig::addIRPasses();
   }
+  void addPreEmitPass() override { addPass(new CBCRemoveIdentityMoves()); }
   bool addInstSelector() override {
     addPass(createCBCISelDag(getTM<CBCTargetMachine>()));
     return false;

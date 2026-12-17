@@ -148,6 +148,24 @@ static bool CC_CBC_Block_A64(unsigned ValNo, MVT ValVT, MVT LocVT,
 #define GET_CALLING_CONV_IMPL
 #include "CBCGenCallingConv.inc"
 
+SDValue CBCTargetLowering::PerformDAGCombine(SDNode *N,
+                                             DAGCombinerInfo &DCI) const {
+  if (N->getOpcode() != ISD::LOAD)
+    return SDValue();
+  auto *Ld = cast<LoadSDNode>(N);
+  EVT MemVT = Ld->getMemoryVT();
+  if (Ld->getExtensionType() != ISD::EXTLOAD || Ld->isIndexed() ||
+      (MemVT != MVT::i8 && MemVT != MVT::i16) || !Ld->getValueType(0).isInteger())
+    return SDValue();
+  SelectionDAG &DAG = DCI.DAG;
+  SDValue NewLd = DAG.getExtLoad(ISD::ZEXTLOAD, SDLoc(N), Ld->getValueType(0),
+                                 Ld->getChain(), Ld->getBasePtr(), MemVT,
+                                 Ld->getMemOperand());
+  DCI.CombineTo(N, NewLd, NewLd.getValue(1));
+  return SDValue(N, 0);
+}
+
+
 CBCTargetLowering::CBCTargetLowering(const TargetMachine &TM,
                                      const CBCSubtarget &STI)
     : TargetLowering(TM, STI), IsAArch64(STI.isAArch64()),
@@ -157,6 +175,7 @@ CBCTargetLowering::CBCTargetLowering(const TargetMachine &TM,
   addRegisterClass(MVT::f32, &CBC::FPRRegClass);
   addRegisterClass(MVT::f64, &CBC::FPRRegClass);
   computeRegisterProperties(STI.getRegisterInfo());
+  setTargetDAGCombine(ISD::LOAD);
   // compiler-rt is linked as IR before code generation, so a libcall that only instruction selection introduces
   // (i128 division, conversions) cannot be resolved: have the IR passes expand everything wider than 64 bits.
   setMaxDivRemBitWidthSupported(64);

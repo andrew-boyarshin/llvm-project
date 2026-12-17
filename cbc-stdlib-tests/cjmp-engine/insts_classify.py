@@ -1,5 +1,5 @@
 """Categorise every use of the CBC opcodes that average more than 4 bytes.
-usage: python3 -I insts_classify.py insts.tsv out.txt   (agents/39-cjmp-engine-size.md, section 6)
+usage: python3 -I insts_classify.py insts.tsv out.txt   (agents/39-cjmp-engine-size.md, sections 7.2 and 7.3)
 The tables of out.txt give, per opcode, the share of each usage pattern; the dump is that of -cbc-print-instructions."""
 import sys, collections as C
 path, outp = sys.argv[1], sys.argv[2]

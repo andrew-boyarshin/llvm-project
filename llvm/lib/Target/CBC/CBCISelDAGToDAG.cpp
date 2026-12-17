@@ -697,16 +697,12 @@ public:
         SDValue HiOps[] = {HiBase, HiDisp, SDValue(Lo, 1)};
         SDNode *Hi = CurDAG->getMachineNode(CBC::LDRAW8, DL, MVT::i64, MVT::Other,
                                             HiOps);
-        SDValue Mask = CurDAG->getTargetConstant(0xFF, DL, MVT::i64);
-        SDNode *LoM = CurDAG->getMachineNode(CBC::AND64ri, DL, MVT::i64,
-                                             SDValue(Lo, 0), Mask);
-        SDNode *HiM = CurDAG->getMachineNode(CBC::AND64ri, DL, MVT::i64,
-                                             SDValue(Hi, 0), Mask);
+        // LDRAW8 zero-extends, so neither byte needs a mask before they are combined.
         SDValue Sh8 = CurDAG->getTargetConstant(8, DL, MVT::i64);
         SDNode *HiSh = CurDAG->getMachineNode(CBC::SHL64ri, DL, MVT::i64,
-                                              SDValue(HiM, 0), Sh8);
+                                              SDValue(Hi, 0), Sh8);
         SDNode *Or = CurDAG->getMachineNode(CBC::OR64rr, DL, MVT::i64,
-                                            SDValue(LoM, 0), SDValue(HiSh, 0));
+                                            SDValue(Lo, 0), SDValue(HiSh, 0));
         SDValue Val = SDValue(Or, 0);
         if (Ld->getExtensionType() == ISD::SEXTLOAD) {
           SDValue Sh48 = CurDAG->getTargetConstant(48, DL, MVT::i64);

@@ -68,6 +68,10 @@ public:
         Context, CC, VT, IntermediateVT, NumIntermediates, RegisterVT);
   }
 
+  // An any-extending byte or halfword load is a zero-extending one: LDRAW8 and the two-byte sequence zero the upper
+  // bits. Saying so lets the DAG know it (also for the value as it is copied to another basic block), so a later
+  // zero-extension needs no `and`.
+  SDValue PerformDAGCombine(SDNode *N, DAGCombinerInfo &DCI) const override;
   bool CanLowerReturn(CallingConv::ID CallConv, MachineFunction &MF,
                       bool IsVarArg, const SmallVectorImpl<ISD::OutputArg> &Outs,
                       LLVMContext &Context, const Type *RetTy) const override;

@@ -11,6 +11,9 @@ Nothing here changes a library. Counts are of the instructions as generated, one
                                             what the register moves are for, instructions that do nothing
   insts_review.py callrank INSTS            what callee operands would cost if callees were numbered by use count
   insts_review.py globals  INSTS GLOBALS    image-relative accesses and what ordering the globals by use would save
+  insts_review.py short    INSTS            how many instructions have an operand that fits a shorter form (small scaled displacement,
+                                            small immediate, one-byte branch offset) and what one byte each would save
+  insts_review.py half     INSTS            halfword loads and stores, which are sequences of byte accesses (the instruction set has no 16-bit access)
   insts_review.py outline  INSTS OUT        writes OUT.tok and OUT.nocall.tok for outline_estimate.cpp (upper bound for a machine outliner)
 
 Run it with `python3 -I insts_review.py ...`.
@@ -337,9 +340,88 @@ def cmd_outline(insts, out):
     print('then: c++ -O2 -o outline_estimate outline_estimate.cpp && ./outline_estimate OUT.tok 5 2 && ./outline_estimate OUT.nocall.tok 4 1')
 
 
+SCALE = {'LDRAW8': 1, 'STRAW8': 1, 'LDRAW16': 2, 'STRAW16': 2, 'LDRAW32': 4, 'STRAW32': 4, 'LDRAWF32': 4, 'STRAWF32': 4,
+         'LDRAW64': 8, 'STRAW64': 8, 'LDRAWF64': 8, 'STRAWF64': 8}
+BINIMM = ('ADD64ri', 'ADD32ri', 'AND64ri', 'AND32ri', 'SHL64ri', 'SRL64ri', 'SRA64ri', 'SHL32ri', 'SRL32ri', 'SRA32ri',
+          'MUL64ri', 'MUL32ri', 'OR64ri', 'OR32ri', 'XOR64ri', 'XOR32ri', 'SUB64ri')
+
+
+def cmd_short(insts):
+    mem = scaled = plain = 0
+    binimm = binsmall = movsmall = 0
+    br = collections.Counter()
+    brfit = collections.Counter()
+    for m in methods(insts):
+        start = {}
+        pos = 0
+        items = []
+        for a in m:
+            if a[0] == 'B':
+                start[a[1]] = pos
+            else:
+                pos += a[1]
+                items.append((pos, a))
+        for end, a in items:
+            op = a[2]
+            if op in SCALE:
+                d = int(a[5])
+                mem += 1
+                plain += -16 <= d <= 15
+                w = SCALE[op]
+                scaled += d >= 0 and d % w == 0 and d // w <= 15
+            elif op in BINIMM:
+                binimm += 1
+                binsmall += -16 <= int(a[5]) <= 15
+            elif op == 'MOV64ri':
+                v = int(a[4])
+                movsmall += v != 0 and -16 <= v <= 15
+            elif op in ('JMP', 'BCC32', 'BCC64', 'BCCF'):
+                tgt = a[3] if op == 'JMP' else a[-1]
+                t = tgt[2:] if tgt.startswith('bb') else None
+                if t in start:
+                    br[op] += 1
+                    brfit[op] += -128 <= start[t] - end <= 127
+    print(f'memory accesses {mem}: displacement in -16..15 for {plain} ({plain / MIB:.3f} MiB at one byte each); '
+          f'a multiple of the access size and at most 15 times it for {scaled} ({scaled / MIB:.3f} MiB)')
+    print(f'immediate operations {binimm}: immediate in -16..15 for {binsmall} ({binsmall / MIB:.3f} MiB)')
+    print(f'mov of an immediate in -16..15 other than 0: {movsmall} ({movsmall / MIB:.3f} MiB)')
+    for op in br:
+        print(f'{op}: {br[op]}, offset fits a signed byte for {brfit[op]} ({100 * brfit[op] / br[op]:.1f} %)')
+    t = sum(brfit.values())
+    print(f'branches with a one-byte offset: {t} ({t / MIB:.3f} MiB at one byte each)')
+
+
+def cmd_half(insts):
+    ld = st = 0
+    ldb = 0
+    for m in methods(insts):
+        ins = [a for a in m if a[0] == 'I']
+        for i, a in enumerate(ins):
+            op = a[2]
+            if op == 'LDRAW8':
+                for j in range(i + 1, min(len(ins), i + 5)):
+                    c = ins[j]
+                    if c[2] == 'LDRAW8' and c[4] == a[4] and abs(int(c[5]) - int(a[5])) == 1:
+                        if any(x[2] == 'SHL64ri' and x[5] == '8' for x in ins[j:j + 4]) and \
+                           any(x[2] == 'OR64rr' for x in ins[j:j + 6]):
+                            ld += 1
+                            ldb += a[1] + c[1]
+                            break
+            elif op == 'STRAW8':
+                for j in range(max(0, i - 5), i):
+                    c = ins[j]
+                    if c[2] == 'STRAW8' and c[4] == a[4] and abs(int(c[5]) - int(a[5])) == 1:
+                        if any(x[2] in ('SRL64ri', 'SRL32ri') and x[5] == '8' for x in ins[max(0, j - 4):i + 1]):
+                            st += 1
+                            break
+    print(f'halfword load sequences {ld} (15 bytes each now: two byte loads, shift, or), store sequences {st} (12 bytes: two byte stores and a shift)')
+    print(f'a 4-byte 16-bit load and store would save about {(ld * 11 + st * 8) / MIB:.3f} MiB')
+
+
 def main(argv):
     cmds = {'ops': (cmd_ops, 1), 'patterns': (cmd_patterns, 1), 'callrank': (cmd_callrank, 1),
-            'globals': (cmd_globals, 2), 'outline': (cmd_outline, 2)}
+            'globals': (cmd_globals, 2), 'outline': (cmd_outline, 2),
+            'short': (cmd_short, 1), 'half': (cmd_half, 1)}
     if len(argv) < 2 or argv[1] not in cmds or len(argv) != 2 + cmds[argv[1]][1]:
         sys.exit(__doc__)
     cmds[argv[1]][0](*argv[2:])
