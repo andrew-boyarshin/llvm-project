@@ -281,10 +281,10 @@ Each is a hidden option, off by default, and none changes the engine or the file
 | Option (`-Wl,-mllvm=…`) | Change | Library, MiB | Saving |
 |---|---|---:|---:|
 | *(none)* | | 29.544 | |
-| `-cbc-name-operand-bytes=3` | callee names are put at the front of the string pool, so the padded ULEB of `call.c` / `ld.fnptr` needs 3 bytes, not 5 | 28.723 | **0.821** |
-| `-cbc-fold-constants` | one copy of identical `unnamed_addr` constants in the data image | 29.049 | **0.495** |
-| `-cbc-ret-no-fill` | no zeroing of result registers that carry nothing | 29.243 | **0.301** |
-| `-cbc-mov-zero-reg`, `-cbc-no-load-mask` | `mov d, 0` as a 2-byte move from the zero register; no `& 0xff` after a byte load | (in the last row) | ≈ 0.11 |
+| `-cbc-name-operand-bytes=3` | callee names are put at the front of the string pool, so the padded ULEB of `call.c` / `ld.fnptr` needs 3 bytes, not 5 | 28.723 | **0.821** | *(2026-12-17: now automatic. The AsmPrinter bounds the pool prefix before encoding and picks 3, 4 or 5 bytes; keels relinked with no option: 28.714 MiB, 99,816 methods. The option remains as an override.)*
+| `-cbc-fold-constants` | one copy of identical `unnamed_addr` constants in the data image | 29.049 | **0.495** | *(2026-12-17: now the default. Only `unnamed_addr` constants that are local or hidden are folded; the copy takes the largest alignment, and tables that become equal fold on the next round. Test `fold-constants.ll`.)*
+| `-cbc-ret-no-fill` | no zeroing of result registers that carry nothing | 29.243 | **0.301** | *(2026-12-17: now the default. The zero-fill was only there because `RET` declares both result registers as uses; the engine reads the register named by `ret` and one integer and one float result from native calls. Full suite with `-verify-machineinstrs`: 6,601/6,601. `-cbc-ret-no-fill=false` restores it; test `ret-no-fill.ll`.)*
+| `-cbc-mov-zero-reg` | `mov d, 0` as a 2-byte move from the zero register | (in the last row) | ≈ 0.11 |  *(2026-12-17: now the default. The engine zero-initialises its register file and nothing writes `IR0`; the Cangjie compiler already reads `IRZ` for null, compares and negation. Test `mov-zero-reg.ll`.)* `-cbc-no-load-mask` (no `& 0xff` after a byte load) **was removed**: relinking keels with it off gives the same 99,816 methods, per-method sizes and image size, no stdlib example reached the code, and the DAG combiner already folds `zext (load i8)` into an unsigned byte load, so the 0.11 MiB is all `mov-zero-reg`.
 | all five | | **27.821** | **1.723** |
 
 The 3-byte operand limits the name area of the pool to 2 MiB (keels uses 0.6 MiB with `--cbc-short-names`); the writer stops with an error beyond it, so a shipped version has to pick the width per image.
@@ -416,6 +416,7 @@ Steps 1 and 2 need no engine release and give 26.6 MiB, +17 % over native. Steps
 | internalization as the default (2026-12-17, doc 47 §8): `run.sh` with `-fvisibility=hidden` and with default flags, no linker option | 6 601 of 6 601 pass in both |
 | the same toolchain, keels relinked with no internalization option | 29.535 MiB, 99 816 methods (nine more than with the experimental option: hidden functions that native code references); demo app on the phone: starts, handler runs, no crash, 0 differing pixels before and after the tap |
 | `native/run.sh` and `native/flags.sh` (native inputs, version scripts, hidden symbols), including the new `hidden-called-from-native` | pass; with the native-reference rule removed that test fails with a missing symbol |
+| 2026-12-17, defaults for name-operand width (automatic), `-cbc-ret-no-fill`, `-cbc-mov-zero-reg` and `-cbc-fold-constants`; `-cbc-no-load-mask` removed (no effect) | keels relinked with no size option: **27.812 MiB** (29,162,912 B), 99,791 methods (was 29.535); lit 1,501 passed, 0 failed; `run.sh` 6,601/6,601 (torture 6,532/6,532); `native/run.sh` 78 and `flags.sh` 30 passed; phone demo: "Hello Keels" logged, no crash, same pid, 0 differing pixels before and after the tap against the original. Not run: aarch64 `run-android.sh`, speed. |
 
 The demo is one screen with one button, so this shows that loading, static initialization, layout, rendering and an event handler work. It is not coverage of the UI toolkit.
 

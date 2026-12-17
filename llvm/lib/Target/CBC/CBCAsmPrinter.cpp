@@ -16,6 +16,9 @@
 #include <mutex>
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalAlias.h"
+#include "llvm/IR/GlobalIFunc.h"
+#include "llvm/IR/Module.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/Support/raw_ostream.h"
@@ -39,9 +42,9 @@ static cl::opt<std::string> PrintInstructions(
 
 namespace llvm {
 cl::opt<unsigned> CBCNameOperandBytes(
-    "cbc-name-operand-bytes", cl::Hidden, cl::init(5),
-    cl::desc("Width of the padded ULEB that call.c / ld.fnptr use for the callee's name: 3 (pool offsets below "
-             "2 MiB) or 5"));
+    "cbc-name-operand-bytes", cl::Hidden, cl::init(0),
+    cl::desc("Width of the padded ULEB that call.c / ld.fnptr use for the callee's name (3, 4 or 5; offsets below "
+             "2 MiB, 256 MiB, 32 GiB). 0 chooses the narrowest width that fits the image"));
 }
 
 namespace {
@@ -87,6 +90,58 @@ OpcodeStats &opcodeStats() {
 namespace {
 class CBCAsmPrinter : public AsmPrinter {
   std::vector<CBCCompiledMethod> Methods;
+  /// Width of the padded ULEB of a callee name (call.c / ld.fnptr); chosen once, before the first method is encoded.
+  unsigned NameBytes = 0;
+
+  /// An upper bound of the string pool up to and including the last name that `call.c` / `ld.fnptr` refer to: the
+  /// writer (CBCFileWriter) puts every method name, every referenced name and the header strings first, ahead of
+  /// the data image and the code. The bound adds the length of every function name that can be in that prefix (a
+  /// local method of a short-names image counts as its token), a length prefix and a margin per string, the
+  /// native list and a fixed amount for the strings that only the lowering knows (runtime helpers, entry type).
+  static uint64_t poolPrefixBound(const Module &M) {
+    const bool Short = M.getModuleFlag("cbc-short-names") != nullptr;
+    auto Str = [](uint64_t Len) { return Len + 8; };
+    uint64_t B = 1 << 16;
+    for (const Function &F : M) {
+      if (F.isIntrinsic())
+        continue;
+      if (F.isDeclaration()) {
+        if (!F.use_empty())
+          B += Str(F.getName().size());
+        continue;
+      }
+      bool Keep = !Short || F.getName() == "__cbc_lib_start" || F.getName() == "main" ||
+                  F.getName() == "__cbc_main" ||
+                  (!F.hasLocalLinkage() && F.getVisibility() == GlobalValue::DefaultVisibility) ||
+                  F.hasFnAttribute("cbc-export");
+      B += Str(Keep ? F.getName().size() : 8);
+    }
+    for (const GlobalAlias &A : M.aliases())
+      B += Str(A.getName().size());
+    for (const GlobalIFunc &I : M.ifuncs())
+      B += Str(I.getName().size());
+    for (StringRef Name : {"cbc.natives", "cbc.aotDeps"})
+      if (NamedMDNode *MD = M.getNamedMetadata(Name))
+        for (MDNode *Node : MD->operands())
+          for (const MDOperand &Op : Node->operands())
+            if (auto *S = dyn_cast<MDString>(Op))
+              B += Str(S->getString().size());
+    return B;
+  }
+
+  /// The width of the callee-name operand: the option when it is given, else the narrowest ULEB that holds every
+  /// offset below the bound (7 bits per byte).
+  unsigned nameBytes(const Module &M) {
+    if (NameBytes)
+      return NameBytes;
+    if (CBCNameOperandBytes) {
+      NameBytes = std::min(std::max<unsigned>(CBCNameOperandBytes, 1u), 5u);
+      return NameBytes;
+    }
+    uint64_t B = poolPrefixBound(M);
+    NameBytes = B < (1ull << 21) ? 3 : B < (1ull << 28) ? 4 : 5;
+    return NameBytes;
+  }
   void appendULEB(SmallVectorImpl<char> &Buf, uint64_t N) {
     while (true) {
       uint8_t B = N & 0x7F;
@@ -251,17 +306,17 @@ class CBCAsmPrinter : public AsmPrinter {
   }
 
   /// A name that the file writer resolves to a string-pool offset: the operand of `call.c` / `ld.fnptr` is a ULEB
-  /// that is written as a placeholder of a fixed 5 bytes here and patched in place (a ULEB may be padded), so the
+  /// that is written as a placeholder of NameBytes bytes here and patched in place (a ULEB may be padded), so the
   /// code size does not depend on the pool layout.
   struct NameReloc {
-    uint32_t Offset; // of the 5 placeholder bytes, relative to the start of the encoded instruction
+    uint32_t Offset; // of the placeholder bytes, relative to the start of the encoded instruction
     std::string Name;
   };
   std::optional<NameReloc> PendingReloc;
 
   void appendNamePlaceholder(SmallVectorImpl<char> &Buf, StringRef Name) {
     PendingReloc = NameReloc{static_cast<uint32_t>(Buf.size()), Name.str()};
-    for (unsigned I = 1; I < CBCNameOperandBytes; ++I)
+    for (unsigned I = 1; I < NameBytes; ++I)
       Buf.push_back(static_cast<char>(0x80));
     Buf.push_back(0);
   }
@@ -510,6 +565,7 @@ public:
       AsmPrinter::runOnMachineFunction(MF);
       return false;
     }
+    nameBytes(*MF.getFunction().getParent());
     CBCCompiledMethod M;
     StringRef FnName = MF.getName();
     M.Name = FnName == "__cbc_entry" ? std::string("main") : FnName.str();
@@ -733,6 +789,7 @@ public:
     // Set by the CBC link (--cbc-short-names, --icf=all|safe): agents/40, agents/45.
     Image.ShortNames = M.getModuleFlag("cbc-short-names") != nullptr;
     Image.FoldIdentical = M.getModuleFlag("cbc-icf") != nullptr;
+    Image.NameOperandBytes = nameBytes(M);
     CBCFileBuildResult Built =
         buildCBCFile(Methods, Image, AotDeps, Wrap);
     CBCImageMap Map;

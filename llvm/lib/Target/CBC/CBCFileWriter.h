@@ -71,6 +71,9 @@ struct CBCImageInfo {
   bool ShortNames = false;
   /// agents/45 level 1: methods whose code objects are byte-identical share one object in the image.
   bool FoldIdentical = false;
+  /// Width of the padded ULEB placeholders in NameRelocs (1-5). Below 5 the referenced names go first in the pool so
+  /// their offsets fit; the AsmPrinter bounds the prefix before it encodes the first method.
+  unsigned NameOperandBytes = 5;
 };
 
 struct CBCFileBuildResult {

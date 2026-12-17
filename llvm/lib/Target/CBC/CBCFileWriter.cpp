@@ -14,10 +14,6 @@
 #include "llvm/Support/CommandLine.h"
 using namespace llvm;
 
-namespace llvm {
-extern cl::opt<unsigned> CBCNameOperandBytes;
-}
-
 namespace {
 /// Ids 0..20 are the predefined terms (builtin types and the variadic label);
 /// pool term `i` has id FirstTermId + i (FIRST_NON_PRIMITIVE_TERM_ID).
@@ -392,7 +388,7 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
   for (size_t I = 0; I < Methods.size(); ++I)
     NameOffs.push_back(addString(PoolNames[I]));
   // With narrow name operands every referenced name has to sit at the front of the pool, ahead of the data image.
-  if (CBCNameOperandBytes < 5)
+  if (Image.NameOperandBytes < 5)
     for (const CBCCompiledMethod &M : Methods)
       for (const CBCCompiledMethod::NameReloc &R : M.NameRelocs)
         addString(poolNameOf(R.Name));
@@ -451,9 +447,10 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
     // string-pool offset.
     for (const CBCCompiledMethod::NameReloc &R : Patched.NameRelocs) {
       uint32_t V = addString(poolNameOf(R.Name));
-      unsigned W = CBCNameOperandBytes;
+      unsigned W = Image.NameOperandBytes;
       if (W < 5 && (V >> (7 * W)))
-        report_fatal_error("CBC: a name offset does not fit in -cbc-name-operand-bytes");
+        report_fatal_error("CBC: a callee name offset does not fit in the chosen name operand width (" + Twine(W) +
+                           " bytes); use -mllvm -cbc-name-operand-bytes=5");
       uint8_t *P = Patched.Code.data() + R.Offset;
       for (unsigned I = 0; I + 1 < W; ++I)
         P[I] = static_cast<uint8_t>(0x80 | ((V >> (7 * I)) & 0x7F));

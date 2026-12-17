@@ -36,8 +36,10 @@ static cl::opt<std::string> PrintGlobals(
 static cl::opt<bool> FoldConstants(
     "cbc-fold-constants",
     cl::desc("Give unnamed_addr constants with identical initializers one copy in the data image. ConstantMerge "
-             "skips globals that carry !guid or !type metadata, which is nearly all of them at this point"),
-    cl::init(false), cl::Hidden);
+             "skips globals that carry !guid or !type metadata, which is nearly all of them at this point. Only "
+             "constants that are local or hidden (no other image can name them) and unnamed_addr (the address is "
+             "not significant) are folded"),
+    cl::init(true), cl::Hidden);
 
 static cl::opt<bool> GroupInitTargets(
     "cbc-init-group-targets",

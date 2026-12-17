@@ -12,10 +12,6 @@
 #include "llvm/Support/CommandLine.h"
 using namespace llvm;
 
-static cl::opt<bool> NoLoadMask(
-    "cbc-no-load-mask", cl::Hidden, cl::init(false),
-    cl::desc("Drop `and x, 0xff` when x is a byte load, which already zero-extends"));
-
 // Integer codes 0-5. Float codes 8-13 (feq/fne/flt/fnlt/fge/fnge). SETULT and
 // SETUGE mean unsigned-integer or unordered-float depending on the operands.
 static bool cbcMapCond(ISD::CondCode CC, bool IsFloat, unsigned &Code,
@@ -286,17 +282,6 @@ public:
       EVT VT = N->getValueType(0);
       bool W32 = VT == MVT::i32;
       SDValue L = N->getOperand(0), R = N->getOperand(1);
-      if (NoLoadMask && N->getOpcode() == ISD::AND) {
-        auto *C = dyn_cast<ConstantSDNode>(R);
-        auto *Ld = dyn_cast<LoadSDNode>(L);
-        if (C && C->getZExtValue() == 0xff && Ld && L.getResNo() == 0 &&
-            Ld->getMemoryVT() == MVT::i8 && Ld->getExtensionType() != ISD::SEXTLOAD &&
-            L.getValueType() == VT) {
-          ReplaceUses(SDValue(N, 0), L);
-          CurDAG->RemoveDeadNode(N);
-          return;
-        }
-      }
       unsigned OpcRR = W32 ? CBC::ADD32rr : CBC::ADD64rr;
       unsigned OpcRI = W32 ? CBC::ADD32ri : CBC::ADD64ri;
       bool ImmOK = N->getOpcode() == ISD::ADD || N->getOpcode() == ISD::AND ||

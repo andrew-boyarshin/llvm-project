@@ -225,7 +225,8 @@ defm ATOMIC_ : AtomicCASXchgF<"32">;
 defm ATOMIC_ : AtomicCASXchgF<"64">;
 
 // Both return regs are Uses so two-register aggregates keep IR2/FR1 live.
-// LowerReturn zero-fills any unused member of the pair.
+// AdjustInstrPostInstrSelection replaces them by the registers that carry a result (the operands below); with
+// -cbc-ret-no-fill=false LowerReturn zero-fills any unused member of the pair instead.
 // The operands are the numbers of the registers that carry the result (a result of mixed classes, such as
 // {double, long}, or an AArch64 HFA of up to four members); AdjustInstrPostInstrSelection makes them implicit uses.
 def RET : CBCInst<(outs), (ins variable_ops), "ret.W64 ir1"> {

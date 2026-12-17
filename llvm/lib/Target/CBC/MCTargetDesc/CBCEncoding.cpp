@@ -9,8 +9,9 @@ using namespace llvm;
 using namespace llvm::CBCISA;
 
 static cl::opt<bool> MovZeroReg(
-    "cbc-mov-zero-reg", cl::Hidden, cl::init(false),
-    cl::desc("Encode `mov d, 0` as a move from the zero register (2 bytes instead of 3)"));
+    "cbc-mov-zero-reg", cl::Hidden, cl::init(true),
+    cl::desc("Encode `mov d, 0` as a move from the zero register (2 bytes instead of 3); the engine's register "
+             "file starts zeroed and nothing writes irz"));
 
 unsigned llvm::cbcEncodeReg(MCRegister Reg) {
   switch (Reg.id()) {

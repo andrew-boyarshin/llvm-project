@@ -17,8 +17,10 @@
 using namespace llvm;
 
 static cl::opt<bool> RetNoFill(
-    "cbc-ret-no-fill", cl::Hidden, cl::init(false),
-    cl::desc("Do not set the result registers that carry nothing to zero before a return"));
+    "cbc-ret-no-fill", cl::Hidden, cl::init(true),
+    cl::desc("Do not set the result registers that carry nothing to zero before a return (on by default: RET names "
+             "the registers it returns, and the engine reads only those; -cbc-ret-no-fill=false zero-fills the "
+             "rest)"));
 
 #define DEBUG_TYPE "cbc-lower"
 
