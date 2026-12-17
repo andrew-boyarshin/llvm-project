@@ -11,7 +11,7 @@ Contents: 1 What is compared · 2 Headline · 3 Full breakdown, code and metadat
 | **Original** | `libkeels_android.so` shipped in the CJMP SDK (`ui-engine/android.original/`) |
 | **Native** | the same sources as the CBC build, compiled natively by this tree's clang 24 against this tree's libc++ 24, libc++abi and libunwind (doc 47 §9), `.gnu_debugdata` removed. The like-for-like reference. Unstripped copy: `~/dev/cbcclang-native-ref/` |
 | **CBC installed** | the CBC library in the SDK today (`ui-engine/android/`); a relink of the current bitcode reproduces it (image 33 354 209 bytes) |
-| **CBC internalized** | the same bitcode linked with `--cbc-internalize` (§7). Runs the CJMP demo app on a phone with a pixel-identical screen (doc 48 §11) |
+| **CBC internalized** | the same bitcode linked with `--cbc-internalize`, which is now the default (§7). Runs the CJMP demo app on a phone with a pixel-identical screen (doc 48 §11) |
 
 `libcbcengine.so`, the interpreter, is a separate 0.67 MiB library and is not included in any number below.
 
@@ -150,11 +150,11 @@ Two encodings stand out as wasteful:
 
 ## 7. Experiments
 
-One relink of the same bitcode per row, stripped. New link options of this tree: `--cbc-internalize`; `-mllvm -cbc-opt-level=N`, `-mllvm -cbc-merge-functions`. All default off.
+One relink of the same bitcode per row, stripped. `--cbc-internalize` is on by default (doc 47 §8); `--no-cbc-internalize` gives the installed behaviour. The `-mllvm -cbc-opt-level=N` and `-mllvm -cbc-merge-functions` options of this tree are off by default.
 
 | Variant | MiB | Against internalized |
 |---|---:|---|
-| Installed (control) | 33.181 | +3.64 |
+| Installed (control; now `--no-cbc-internalize`) | 33.181 | +3.64 |
 | `--cbc-internalize` | **29.543** | — |
 | + `-mllvm -cbc-opt-level=1` | 29.700 | +0.16 |
 | + `-mllvm -inline-threshold=0` | **29.187** | −0.36 |
@@ -198,7 +198,7 @@ cd ~/dev/llvm-project-upstream/cbc-stdlib-tests/cjmp-engine
 KEELS_WORK=<work> KEELS_LINKSET=<work>/linkset.json bash link.sh -L<work>/stublibs \
   -Wl,--version-script=$HOME/dev/CJMP-Engine/foundation/arkui/ace_engine/adapter/android/build/libkeels_android.map \
   -fcbc-mode-list=$PWD/variadic-exports.modelist -Wl,--gc-sections -Wl,--cbc-short-names -Wl,--icf=all \
-  -Wl,-Map=<work>/cbc/keels.map -Wl,--cbc-internalize
+  -Wl,-Map=<work>/cbc/keels.map          # internalization is the default; --no-cbc-internalize turns it off
 llvm-strip --strip-all <work>/cbc/libkeels_cbc.so        # the size to compare
 ```
 

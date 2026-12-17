@@ -413,6 +413,9 @@ Steps 1 and 2 need no engine release and give 26.6 MiB, +17 % over native. Steps
 | the same with `--cbc-internalize` + `-cbc-merge-functions` | same |
 | the same with `--cbc-internalize` + all five options of §6 (27.82 MiB) | same |
 | the same with the inliner settings of §7 on top (27.43 MiB) | same |
+| internalization as the default (2026-12-17, doc 47 §8): `run.sh` with `-fvisibility=hidden` and with default flags, no linker option | 6 601 of 6 601 pass in both |
+| the same toolchain, keels relinked with no internalization option | 29.535 MiB, 99 816 methods (nine more than with the experimental option: hidden functions that native code references); demo app on the phone: starts, handler runs, no crash, 0 differing pixels before and after the tap |
+| `native/run.sh` and `native/flags.sh` (native inputs, version scripts, hidden symbols), including the new `hidden-called-from-native` | pass; with the native-reference rule removed that test fails with a missing symbol |
 
 The demo is one screen with one button, so this shows that loading, static initialization, layout, rendering and an event handler work. It is not coverage of the UI toolkit.
 

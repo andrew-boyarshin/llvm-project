@@ -31,9 +31,11 @@ bool analyzeNativeInputs(llvm::Module &Composite,
 /// The names that native inputs reference (the undefined symbols of the objects and of the archive members that the
 /// link would extract). They are roots of the dead-code elimination (agents/36 D3): native code may call any CBC
 /// definition of that name.
+/// \p Defs, if given, receives the names that the same members define.
 bool collectNativeUndefs(const llvm::Module &Composite,
                          llvm::ArrayRef<CBCNativeInput> Inputs,
-                         const llvm::StringSet<> &Wrap, llvm::StringSet<> &Out);
+                         const llvm::StringSet<> &Wrap, llvm::StringSet<> &Out,
+                         llvm::StringSet<> *Defs = nullptr);
 
 } // namespace cbc
 } // namespace lld

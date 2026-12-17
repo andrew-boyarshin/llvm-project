@@ -381,7 +381,7 @@ bool cbc::analyzeNativeInputs(Module &Composite,
 
 bool cbc::collectNativeUndefs(const Module &Composite,
                               ArrayRef<CBCNativeInput> Inputs,
-                              const StringSet<> &Wrap, StringSet<> &Out) {
+                              const StringSet<> &Wrap, StringSet<> &Out, StringSet<> *Defs) {
   if (Inputs.empty())
     return true;
   std::vector<std::unique_ptr<NativeMember>> Members;
@@ -420,8 +420,12 @@ bool cbc::collectNativeUndefs(const Module &Composite,
     }
   }
   for (auto &M : Members)
-    if (M->extracted)
+    if (M->extracted) {
       for (auto &U : M->undefs)
         Out.insert(U.getKey());
+      if (Defs)
+        for (auto &D : M->defs)
+          Defs->insert(D.getKey());
+    }
   return true;
 }

@@ -1663,7 +1663,7 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
   ctx.arg.cbcSaveNative = args.getLastArgValue(OPT_cbc_save_native);
   ctx.arg.cbcPrintExports = args.hasArg(OPT_cbc_print_exports);
   ctx.arg.cbcShortNames = args.hasArg(OPT_cbc_short_names);
-  ctx.arg.cbcInternalize = args.hasArg(OPT_cbc_internalize);
+  ctx.arg.cbcInternalize = args.hasFlag(OPT_cbc_internalize, OPT_no_cbc_internalize, true);
   ctx.arg.cbcPrintNatives = args.hasArg(OPT_cbc_print_natives);
   ctx.arg.cbcPrintDeferredLink = args.hasArg(OPT_cbc_print_deferred_link);
   ctx.arg.cbcPrintPartition = args.hasArg(OPT_cbc_print_partition);
@@ -3601,6 +3601,7 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
     // Every linker option has a verdict in a CBC link (agents/37): forwarded to the deferred native link, consumed
     // here, irrelevant, or reported. None is dropped silently.
     SmallVector<std::string, 0> deferredArgs;
+    SmallVector<StringRef, 4> internalizePreserve;
     for (opt::Arg *a : args) {
       const opt::Option &o = a->getOption().getUnaliasedOption();
       if (o.getKind() == opt::Option::InputClass || o.getKind() == opt::Option::UnknownClass)
@@ -3743,6 +3744,11 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
     req.gcSections = ctx.arg.gcSections;
     req.shortNames = ctx.arg.cbcShortNames;
     req.internalize = ctx.arg.cbcInternalize;
+    // Names the product is entered by: the linker, not the code, refers to them.
+    for (StringRef n : {ctx.arg.entry, ctx.arg.init, ctx.arg.fini})
+      if (!n.empty())
+        internalizePreserve.push_back(n);
+    req.internalizePreserve = internalizePreserve;
     req.icf = ctx.arg.icf != ICFLevel::None;
     req.forceBti = ctx.arg.zForceBti;
     req.gcRoots = ctx.arg.undefined;

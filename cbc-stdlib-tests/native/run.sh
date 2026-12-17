@@ -154,8 +154,9 @@ $CLANG -fcbc -O0 "$HERE/l1_shared.c" -o l1s0
 check l1-shared-globals-O0 0 ./l1s0
 $CLANG -fcbc "$HERE/l1_shared_tls.c" -o l1t > err 2>&1
 if grep -q "CBC TLS is emulated" err; then echo "PASS l1-shared-tls-error"; else echo "FAIL l1-shared-tls-error"; cat err; fail=1; fi
-$CLANG -fcbc "$HERE/l1_shared_init.c" -o l1i > err 2>&1
-if grep -q "takes the address of" err; then echo "PASS l1-shared-init-error"; else echo "FAIL l1-shared-init-error"; cat err; fail=1; fi
+# Native data whose initializer takes the address of a shared variable is shared too (agents/31 N2, since 5496bac7ccc1).
+$CLANG -fcbc "$HERE/l1_shared_init.c" -o l1i
+check l1-shared-init 0 ./l1i
 # vtable used only by native code, slots are bytecode functions
 $PREFIX/bin/clang++ -fcbc -fno-exceptions -fno-rtti -O1 "$HERE/l1_vtable.cpp" -o l1vt
 check native-vtable-stubs 0 ./l1vt
@@ -219,4 +220,11 @@ $CLANG -fcbc "$HERE/l1_mode_decl_a.c" "$HERE/l1_mode_decl_b.c" -o x > err 2>&1
 if grep -q "'f' is declared native in .*l1_mode_decl_a.c but defined as bytecode" err; then echo "PASS l1-mode-mismatch-error"; else echo "FAIL l1-mode-mismatch-error"; cat err; fail=1; fi
 $CLANG -fcbc "$HERE/l1_mode_decl_a.c" "$HERE/l1_mode_decl_b_native.c" -o l1md
 check l1-mode-decl-agrees 0 ./l1md
+# 10. A hidden CBC function that native code calls keeps its stub: internalization (agents/47 §8, the default) must not
+# take it away, and --no-cbc-internalize must behave the same.
+$CLANG -fno-cbc -fPIC -O1 -c "$HERE/hid_native.c" -o hid_native.o
+$CLANG -fcbc -O1 -fvisibility=hidden "$HERE/hid_cbc.c" hid_native.o -o hid1
+check hidden-called-from-native 0 ./hid1
+$CLANG -fcbc -O1 -fvisibility=hidden "$HERE/hid_cbc.c" hid_native.o -Wl,--no-cbc-internalize -o hid2
+check hidden-called-from-native-no-internalize 0 ./hid2
 exit $fail

@@ -20,7 +20,9 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Metadata.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/Linker/Linker.h"
@@ -348,12 +350,18 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
 
   // --gc-sections (agents/36 D3). After the version script has hidden what it makes local (those definitions are no
   // longer roots), and before the native C++ check, so that a declaration only dead code used is not an error.
+  // What native inputs reference (roots of both the elimination and the internalization) and define (a native
+  // definition replaces a weak or linkonce one of the same name, analyzeNativeInputs R5).
+  StringSet<> NativeUndefs, NativeDefs;
+  if ((request.gcSections || request.internalize) &&
+      !cbc::collectNativeUndefs(*Composite, request.nativeInputs, WrapSet, NativeUndefs, &NativeDefs))
+    return false;
   if (request.gcSections) {
     StringSet<> Roots;
     for (StringRef R : request.gcRoots)
       Roots.insert(R);
-    if (!cbc::collectNativeUndefs(*Composite, request.nativeInputs, WrapSet, Roots))
-      return false;
+    for (const auto &U : NativeUndefs)
+      Roots.insert(U.getKey());
     std::vector<std::string> Removed;
     cbc::gcComposite(*Composite, ExpectedTriple, Roots, request.isDynamicListed, Removed);
     if (!request.printGcSections.empty()) {
@@ -368,18 +376,37 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
   }
 
   if (request.internalize) {
-    StringSet<> RootNames;
+    // As in a LTO link, a hidden definition that nothing outside the whole-program optimization names can be
+    // internal: the optimizer then inlines the last call and deletes the out-of-line copy (agents/47 section 3).
+    // The names below stay external. Names are matched after --wrap has renamed the references.
+    StringSet<> Keep;
     for (StringRef R : request.gcRoots)
-      RootNames.insert(R);
-    // The version script made the definitions hidden; as in a LTO link, a hidden definition that nothing outside
-    // the image refers to can be internal, so that the optimizer inlines the last call and deletes the out-of-line
-    // copy (agents/47 section 3).
+      Keep.insert(R);
+    for (StringRef R : request.internalizePreserve)
+      Keep.insert(R);
+    for (const auto &U : NativeUndefs)
+      Keep.insert(U.getKey());
+    for (const auto &D : NativeDefs)
+      Keep.insert(D.getKey());
+    // llvm.used: kept alive on purpose, and by a name the program may look up. Aliases and ifuncs name a definition
+    // that stays reachable under another name.
+    SmallPtrSet<const GlobalValue *, 16> KeepGV;
+    SmallVector<GlobalValue *, 16> Used;
+    collectUsedGlobalVariables(*Composite, Used, /*CompilerUsed=*/false);
+    collectUsedGlobalVariables(*Composite, Used, /*CompilerUsed=*/true);
+    for (GlobalValue *GV : Used)
+      KeepGV.insert(GV->getAliaseeObject());
+    for (GlobalAlias &A : Composite->aliases())
+      if (!A.hasLocalLinkage())
+        KeepGV.insert(A.getAliaseeObject());
+    for (GlobalIFunc &I : Composite->ifuncs())
+      KeepGV.insert(I.getResolverFunction());
     unsigned NInt = 0;
     for (Function &F : *Composite) {
       if (F.isDeclaration() || F.hasLocalLinkage() || F.getVisibility() != GlobalValue::HiddenVisibility)
         continue;
       StringRef N = F.getName();
-      if (N.starts_with("__cbc") || N.starts_with("llvm.") || N == "main" || RootNames.count(N) ||
+      if (N.starts_with("__cbc") || N.starts_with("llvm.") || N == "main" || Keep.contains(N) || KeepGV.contains(&F) ||
           F.hasFnAttribute("cbc-mode") || F.hasSection() || (F.isInterposable() && !F.hasLinkOnceODRLinkage()))
         continue;
       if (request.isDynamicListed && request.isDynamicListed(N))
@@ -389,7 +416,8 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
       F.setVisibility(GlobalValue::DefaultVisibility);
       ++NInt;
     }
-    message("cbc: internalized " + Twine(NInt) + " functions");
+    if (errorHandler().verbose)
+      message("cbc: internalized " + Twine(NInt) + " functions");
   }
 
   // A CBC definition is bound symbolically: it cannot be interposed even when --dynamic-list lists it (agents/37 §4.3).

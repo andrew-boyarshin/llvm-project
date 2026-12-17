@@ -110,7 +110,9 @@ def cbc_native_remarks: FF<"cbc-native-remarks">,
 def cbc_short_names: FF<"cbc-short-names">,
   HelpText<"With --cbc: local methods get short tokens as their names in the image; exported names are kept (agents/40)">;
 def cbc_internalize: FF<"cbc-internalize">,
-  HelpText<"With --cbc: give internal linkage to hidden definitions that nothing outside the image can reach, before the whole-program optimization (like the internalization of a LTO link; agents/47)">;
+  HelpText<"With --cbc: give internal linkage to hidden definitions that nothing outside the image can reach, before the whole-program optimization, like the internalization of a LTO link (default; agents/47)">;
+def no_cbc_internalize: FF<"no-cbc-internalize">,
+  HelpText<"With --cbc: keep hidden definitions external, so that the whole-program optimization cannot delete them after inlining">;
 def cbc_print_exports: FF<"cbc-print-exports">,
   HelpText<"With --cbc: print the CBC functions that get a native-to-CBC stub">;
 def cbc_check_options: FF<"cbc-check-options">,

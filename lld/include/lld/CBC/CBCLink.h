@@ -85,7 +85,12 @@ struct CBCLinkRequest {
   bool printPartition = false;
   /// --cbc-short-names (agents/40): local methods are named by short tokens in the image.
   bool shortNames = false;
-  bool internalize = false;
+  /// --cbc-internalize (default): a hidden definition that nothing outside the whole-program optimization names gets
+  /// internal linkage, as in a LTO link (agents/47). Never internalized: `-u` and --dynamic-list names, the names that
+  /// native inputs reference or define (also under --wrap), llvm.used members and aliasees, `main`, `__cbc*`, native-mode
+  /// functions, and \p internalizePreserve (the entry, --init and --fini symbols).
+  bool internalize = true;
+  llvm::ArrayRef<llvm::StringRef> internalizePreserve;
   /// --icf=all|safe (agents/45 level 1): identical code objects of the image are stored once.
   bool icf = false;
   /// -z force-bti: the product is BTI-guarded whatever its inputs say, so the trampolines keep `bti c`.

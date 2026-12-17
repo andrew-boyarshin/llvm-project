@@ -1,6 +1,6 @@
 # 47 — Which CBC methods have no native counterpart, and why
 
-Status 2026-12-15: **analysis, with one experiment (not committed).** Question: doc 39 said that 85 065 of 149 060 CBC methods pair by name with a symbol of the same-source native library (57 %). Why so few? Every unpaired method and symbol is assigned a cause below. Data: the link map of the installed image (`keels.map.cbc`, 149 060 methods, 23.24 MiB of code bytes), `llvm-nm -S` of the unstripped native library (153 332 text symbols, 107 388 distinct addresses, 17.11 MiB), the IR linkage of every definition in the 5 004 bitcode objects, and a second link with internalization (§4).
+Status 2026-12-17: **analysis; the internalization experiment is now the default link behaviour (§8).** Question: doc 39 said that 85 065 of 149 060 CBC methods pair by name with a symbol of the same-source native library (57 %). Why so few? Every unpaired method and symbol is assigned a cause below. Data: the link map of the installed image (`keels.map.cbc`, 149 060 methods, 23.24 MiB of code bytes), `llvm-nm -S` of the unstripped native library (153 332 text symbols, 107 388 distinct addresses, 17.11 MiB), the IR linkage of every definition in the 5 004 bitcode objects, and a second link with internalization (§4).
 
 ## 1. The 57 % was a defect of the comparison
 
@@ -74,7 +74,7 @@ After internalization the native-only side grows to 40 306 addresses (3.97 MiB):
 ## 6. What this changes
 
 * Doc 39's "63 995 methods with 8.33 MiB unpaired" is replaced by §2: 36 012 with 6.70 MiB, of which 4.69 MiB are removed by one change to the link.
-* The experiment is the largest single saving measured so far: −3.64 MiB raw and −0.7 MiB deflated, with no format or engine change. Its sub-cause (A) was not in any earlier list. Next: make the internalization a proper link option (`--cbc-internalize`, default on with `--version-script` or `-fvisibility=hidden`), define the preserve set exactly (names reached by native input, `-u`, the dynamic list, `used`, `--wrap`, mode-list names), run the image on the device, run the test suites, and handle `undef` initializers.
+* The experiment is the largest single saving measured so far: −3.64 MiB raw and −0.7 MiB deflated, with no format or engine change. Its sub-cause (A) was not in any earlier list. Done 2026-12-17 (§8): it is a link option, **on by default**, with the exact preserve set, tested on a device and with the suites.
 * Later: the remaining libc++ differences (C, D) disappear if the CBC runtimes use the same libc++ as the native build, or if the comparison is made against a native build with libc++ 24.
 
 ## 7. The native build with NDK r30 (LLVM 21)
@@ -176,3 +176,24 @@ index 99e3ffbfbc9d..ed7d9b8dfa35 100644
 ```
 
 Method: names from `llvm-nm -S`/the map, `llvm-cxxfilt`, linkage from `llvm-nm --defined-only` over the bitcode objects, pairing keys as in §1 (mangled key, then demangled key with ctor/dtor variant), native symbols grouped by address; scripts were scratch-quality and are not in the repository.
+
+## 8. Internalization is the default
+
+`--cbc-internalize` is on; `--no-cbc-internalize` turns it off, and the last of the two wins. Only hidden function definitions can be affected, so a build without `-fvisibility=hidden` and without a version script links as before.
+
+A hidden definition gets internal linkage (and loses its comdat) before the whole-program optimization, unless something outside that optimization can name it. The preserve set, all checked in `lld/CBC/CBCLink.cpp`:
+
+| Kept external | Why |
+|---|---|
+| names that native inputs (objects, and the archive members the link would extract) reference, after `--wrap` renamed them | native code calls the stub of the function; internal linkage would drop the stub or leave the native link with an undefined symbol |
+| names those native inputs define | a native strong definition replaces a weak or linkonce CBC one (agents/30 R5); the rule needs the CBC one to be external |
+| `-u` symbols, `--dynamic-list` and `--export-dynamic-symbol` names, `main`, `__cbc*` | roots of the image |
+| `llvm.used` and `llvm.compiler.used` members | kept on purpose, possibly looked up by name |
+| aliasees of external aliases, ifunc resolvers | reachable under another name |
+| functions with a `cbc-mode` attribute (native-mode list) or an explicit section | the partitioner and the section rules name them |
+| weak definitions other than `linkonce_odr` | interposable |
+| the entry, `--init` and `--fini` symbols | passed by the driver; the CBC link rejects `-e` today, so only the last two matter |
+
+The first row was missing in the experimental version: it ran before the native inputs were analysed, so a native call into a hidden CBC function would have found no stub. It is now computed once, together with the roots of `--gc-sections` (`collectNativeUndefs`). `lld/test/ELF/cbc-internalize.ll` covers the default, both spellings of the option, native references, `--wrap`, `llvm.used`, an alias and `-u`.
+
+Verification: see doc 48 §11 (suite with and without `-fvisibility=hidden`, keels relink, device).
