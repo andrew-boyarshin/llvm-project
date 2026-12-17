@@ -769,6 +769,26 @@ public:
             Image.Relocs = S->getString().str();
       }
     }
+    if (NamedMDNode *Ch = M.getNamedMetadata("cbc.image.chain"))
+      if (Ch->getNumOperands()) {
+        MDNode *Node = Ch->getOperand(0);
+        auto *Recs = dyn_cast<MDString>(Node->getOperand(0));
+        auto *Names = dyn_cast<MDString>(Node->getOperand(1));
+        if (!Recs || !Names || Recs->getString().size() % 8)
+          report_fatal_error("CBC: malformed cbc.image.chain");
+        StringRef R = Recs->getString();
+        auto U32 = [&](size_t At) {
+          return uint32_t(uint8_t(R[At])) | uint32_t(uint8_t(R[At + 1])) << 8 | uint32_t(uint8_t(R[At + 2])) << 16 |
+                 uint32_t(uint8_t(R[At + 3])) << 24;
+        };
+        for (size_t At = 0; At < R.size(); At += 8)
+          Image.Chain.push_back({U32(At), U32(At + 4)});
+        SmallVector<StringRef, 0> Parts;
+        Names->getString().split(Parts, '\0');
+        Parts.pop_back(); // the text ends with the separator
+        for (StringRef P : Parts)
+          Image.ChainNames.push_back(P.str());
+      }
     for (CBCCompiledMethod &Meth : Methods)
       if (Meth.Name == "__cbc_image_init" &&
           (!Image.Blob.empty() || !Image.Relocs.empty()))

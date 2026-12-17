@@ -182,9 +182,26 @@ static void emitCall(std::string &O, uint32_t NameOff, SmallVectorImpl<uint32_t>
 /// Bytes of blob B live at storage+16. The typed-slot address is not live
 /// across memcpy. Reloc blob R is applied the same way, then the already
 /// selected function-pointer stores run.
+/// The call that walks the chain of pointer slots (agents/44 E): __cbc_apply_chain(image, first, tramp, ref, refIdx).
+/// tramp is the address of the stub of export 0 (__cbc_lib_start), ref that of export refIdx: the stride of the stubs
+/// is their difference over refIdx, so the loader needs no knowledge of the host's stub layout.
+struct ChainCall {
+  bool Present = false;
+  uint32_t First = 0;
+  uint32_t ApplyName = 0;
+  bool HasFn = false;
+  uint32_t BaseName = 0, RefName = 0, RefIdx = 0;
+};
+
+static void emitLdFnPtr(std::string &O, unsigned D, uint32_t NameOff) {
+  O.push_back(CBCISA::RegSymGroup);
+  O.push_back(static_cast<char>((CBCISA::SymLoadFuncPtr << 4) | (D & 0xF)));
+  appendULEB(O, NameOff);
+}
+
 static std::string imagePrologue(uint32_t BlobOff, StringRef Blob, uint32_t RelocOff,
                                  StringRef Relocs, uint32_t MemcpyName,
-                                 uint32_t ApplyName, uint32_t TupleId,
+                                 uint32_t ApplyName, const ChainCall &Chain, uint32_t TupleId,
                                  SmallVectorImpl<uint32_t> &CallEnds,
                                  SmallVectorImpl<uint32_t> &Slots) {
   std::string O;
@@ -199,6 +216,20 @@ static std::string imagePrologue(uint32_t BlobOff, StringRef Blob, uint32_t Relo
     emitCall(O, MemcpyName, CallEnds);
     Slots.push_back(TupleId);
     ++Slot;
+  }
+  if (Chain.Present) {
+    emitLeaImage(O, 1, 6);
+    emitMovRI(O, 2, Chain.First);
+    if (Chain.HasFn) {
+      emitLdFnPtr(O, 3, Chain.BaseName);
+      emitLdFnPtr(O, 4, Chain.RefName);
+      emitMovRI(O, 5, Chain.RefIdx);
+    } else {
+      emitMovRI(O, 3, 0);
+      emitMovRI(O, 4, 0);
+      emitMovRI(O, 5, 0);
+    }
+    emitCall(O, Chain.ApplyName, CallEnds);
   }
   if (!Relocs.empty()) {
     if (Relocs.size() % 4)
@@ -364,12 +395,57 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
     NeedBlob |= !Image.Blob.empty();
     NeedRelocs |= !Image.Relocs.empty();
   }
+  // agents/44 E: thread the chain through the pointer slots of the blob. A function's target is its export index,
+  // the position among the methods that get a stub (lib_start first), the one the host's stub table is laid out by.
+  ChainCall Chain;
+  StringRef ChainRefName;
+  if (!Image.Chain.empty()) {
+    StringMap<uint32_t> ExportIdx;
+    uint32_t NExports = 0;
+    for (const CBCCompiledMethod &M : Methods)
+      if (M.Name == "__cbc_lib_start" || M.DefaultVis || M.AddressTaken || M.ForceExport)
+        ExportIdx[M.Name] = NExports++;
+    for (size_t I = 0; I < Image.Chain.size(); ++I) {
+      const CBCImageInfo::ChainRec &C = Image.Chain[I];
+      uint64_t Slot = C.SlotAndKind & ~7u, Next = I + 1 < Image.Chain.size() ? (Image.Chain[I + 1].SlotAndKind & ~7u) : Slot;
+      if (Slot + 8 > Image.Blob.size() || (I && Slot <= (Image.Chain[I - 1].SlotAndKind & ~7u)))
+        report_fatal_error("CBC image chain: slot outside the data image or out of order");
+      bool Fn = C.SlotAndKind & 1;
+      uint32_t Target = C.Payload;
+      if (Fn) {
+        StringRef N = Image.ChainNames[C.Payload];
+        auto It = ExportIdx.find(N);
+        if (It == ExportIdx.end())
+          report_fatal_error("CBC image chain: the function '" + Twine(N) + "' has no stub");
+        Target = It->second;
+        if (Target && ChainRefName.empty()) {
+          ChainRefName = N;
+          Chain.RefIdx = Target;
+        }
+        Chain.HasFn = true;
+      }
+      uint64_t Word = uint64_t(Fn) | uint64_t(Target) << 1 | uint64_t((Next - Slot) / 8) << 33;
+      for (int B = 0; B < 8; ++B)
+        Image.Blob[Slot + B] = static_cast<char>((Word >> (8 * B)) & 0xFF);
+    }
+    if (Chain.HasFn && (!RequireLibStart || ExportIdx.lookup("__cbc_lib_start") != 0 || !ExportIdx.contains("__cbc_lib_start")))
+      report_fatal_error("CBC image chain: function pointers need __cbc_lib_start as export 0");
+    Chain.Present = true;
+    Chain.First = Image.Chain.front().SlotAndKind & ~7u;
+  }
   uint32_t MemcpyName = 0, ApplyName = 0;
   if (NeedBlob)
     MemcpyName = addString(poolNameOf("memcpy"));
   if (NeedRelocs)
     ApplyName = addString(poolNameOf("__cbc_apply_image_relocs"));
 
+  if (Chain.Present) {
+    Chain.ApplyName = addString(poolNameOf("__cbc_apply_chain"));
+    if (Chain.HasFn) {
+      Chain.BaseName = addString(poolNameOf("__cbc_lib_start"));
+      Chain.RefName = ChainRefName.empty() ? Chain.BaseName : addString(poolNameOf(ChainRefName));
+    }
+  }
   uint32_t SEntry = addString(EntryName);
   uint32_t SAotDeps = UINT32_MAX;
   if (!AotDeps.empty())
@@ -462,7 +538,7 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
       std::string Pro =
           imagePrologue(BlobOff, NeedBlob ? StringRef(Image.Blob) : StringRef(),
                         RelocOff, NeedRelocs ? StringRef(Image.Relocs) : StringRef(),
-                        MemcpyName, ApplyName, TupleId, CallEnds, Slots);
+                        MemcpyName, ApplyName, Chain, TupleId, CallEnds, Slots);
       if (NeedBlob && Pro.find(static_cast<char>(CBCISA::InitString)) == std::string::npos)
         report_fatal_error("CBC image prologue is missing initstr");
       for (CBCCompiledMethod::ExRegion &R : Patched.Regions) {

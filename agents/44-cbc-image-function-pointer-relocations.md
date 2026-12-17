@@ -1,6 +1,6 @@
 # 44 — Load-time pointer fixups of the CBC data image
 
-Status 2026-12-16: **not implemented.** Measurements and the format comparison are current (CJMP keels linked with `--cbc-internalize`, this tree's compiler). Paths are relative to `llvm-project-upstream`; `cbc-engine/` marks the engine repository.
+Status 2026-12-17: **option E is implemented** (section 9). Sections 1 to 8 are the analysis and the plan, with the measurements taken before it (CJMP keels linked with `--cbc-internalize`, this tree's compiler); section 9 says what was built and what it measured. Paths are relative to `llvm-project-upstream`; `cbc-engine/` marks the engine repository.
 
 The data image contains 184 739 pointers that only become known when the library is loaded. CBC spends **1.48 MiB** of the file on them, the native library **0.46 MiB**. The information itself fits in **about 1 KiB** if the format keeps the targets in the pointer slots, which are in the file anyway and hold zeros today.
 
@@ -148,3 +148,35 @@ Item 5 is where a mistake is silent, so it gets its own test.
 
 1. How much start-up time the 159 methods take on a device. A trace of `__cbc_lib_start` answers it.
 2. Whether the data image can be mapped copy-on-write from the file instead of being copied to `.bss` at load. That is independent of the format, and matters for dirty memory more than for size.
+
+---
+
+## 9. Implemented (option E, 2026-12-17)
+
+**What was built.** It follows section 4 and 6, with two differences in where the loop lives and how the stride is found.
+
+| Piece | Where | What it does |
+|---|---|---|
+| Collect | `CBCLowerGlobals.cpp` | A pointer in an 8-byte aligned slot joins the chain: an image pointer whose target offset fits 32 signed bits, or a function pointer to a defined function when the module has a wrap (`cbc-wrap`). The code stores nothing for it. The function gets `cbc-addr-taken` (item 5 of section 6), so it keeps its stub. The slots go to the writer as module metadata `cbc.image.chain` (8 bytes per slot, and the names of the target functions). `-mllvm -cbc-image-chain=false` turns it off |
+| Thread | `CBCFileWriter.cpp` | Rewrites each slot in the blob as `kind \| target << 1 \| wordsToNext << 33`. A function's target is its **export index**: the position among the methods that get a stub, with `__cbc_lib_start` first, which is how the host lays out the stub table (`fuh->nativePtr = tramp_begin + stride * i`, `entrypoint.cpp`). The offset of the first slot goes into the prologue of `__cbc_image_init` |
+| Apply | `crt-cbc.c`, `__cbc_apply_chain(image, first, tramp, ref, refIdx)` | The loop of section 4 as CBC code, 92 bytes. The prologue passes `tramp` = `ld.fnptr @__cbc_lib_start` (the stub of export 0) and `ref` = the stub of one function with export index `refIdx`; the stride of the stub table is `(ref - tramp) / refIdx`. The loader therefore needs no knowledge of the host's stub layout (8 or 16 bytes, BTI) and the engine needs no change |
+
+The difference to section 6: the loop is **CBC code in the runtime, not host code in the wrap**. That avoids a new native symbol in every product's native table, and an interpreted loop of 185 000 short iterations still replaces 157 000 stores, 71 000 name resolutions and 159 methods to rewrite.
+
+**What stays on the old paths.** A slot that is not 8-byte aligned (packed structs), a function pointer to a function that is only declared (a native address, resolved by name), an image pointer with an offset outside 32 signed bits, and every function pointer when there is no wrap. Blob `R` and the stores in `__cbc_image_init` remain for them; the pass produces nothing when none are left (keels keeps one 1 400-byte `__cbc_image_init`).
+
+**Measured** (CJMP keels, internalization and all size defaults of doc 48, raw bytes):
+
+| | Library | Methods |
+|---|---:|---:|
+| before | 27.812 MiB (29 162 912 B) | 99 791 |
+| with the chain | **26.616 MiB** (27 909 248 B) | 99 659 |
+
+That is 1.196 MiB less, which matches the 1.19 MiB that section 5 gives for the fixups after constants are folded (the 1.48 MiB of section 2 was measured before). The 159 methods `__cbc_image_init.N` are gone, and `__cbc_apply_chain` is new.
+
+Start-up on the phone (`am start -W`, `TotalTime`, alternating the two libraries): 754 and 749 ms before, **669 and 653 ms with the chain**, about 90 to 100 ms (12 %) less. Two runs each; that is an indication, not a benchmark. The demo screen is identical to the original before and after the tap (0 differing pixels), "Hello Keels" is logged, no crash.
+
+**Tests.** `llvm/test/CodeGen/CBC/image-chain.ll` (what joins the chain, what falls back, `cbc-addr-taken`, the option); `cbc-stdlib-tests/c/image-fixups.c` (a table of functions that only the table names, data pointers with and without an offset, a list through data and function pointers, packed slots, a native function pointer, a comparator called by `qsort`; it runs on `run.sh` with the chain on, at -O0 to -O3, and was run with it off); the rest of `run.sh` (6 602 passed), `native/run.sh`, `flags.sh`.
+
+**Not done.** `run-android.sh` (arm64 stub stride is the one thing the x86_64 suite cannot test; the phone demo covers it for keels); an image with a fixup in its last word (the loop ends on a zero distance, which the suite exercises for the last slot of every image, but there is no test that forces it to be the last word of the image).
+

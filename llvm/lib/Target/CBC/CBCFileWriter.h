@@ -74,6 +74,16 @@ struct CBCImageInfo {
   /// Width of the padded ULEB placeholders in NameRelocs (1-5). Below 5 the referenced names go first in the pool so
   /// their offsets fit; the AsmPrinter bounds the prefix before it encodes the first method.
   unsigned NameOperandBytes = 5;
+  /// agents/44 E: the pointers of the data image that the loader fixes up by walking a chain through their slots.
+  /// Sorted by slot. SlotAndKind is the slot offset (8-aligned) with bit 0 set for a function pointer; Payload is the
+  /// signed image offset of the target, or for a function the index into ChainNames. The writer replaces the slot's
+  /// word in Blob by `kind | target << 1 | wordsToNext << 33`, the target of a function being its export index.
+  struct ChainRec {
+    uint32_t SlotAndKind = 0;
+    uint32_t Payload = 0;
+  };
+  std::vector<ChainRec> Chain;
+  SmallVector<std::string, 0> ChainNames;
 };
 
 struct CBCFileBuildResult {

@@ -3,6 +3,8 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -39,6 +41,12 @@ static cl::opt<bool> FoldConstants(
              "skips globals that carry !guid or !type metadata, which is nearly all of them at this point. Only "
              "constants that are local or hidden (no other image can name them) and unnamed_addr (the address is "
              "not significant) are folded"),
+    cl::init(true), cl::Hidden);
+
+static cl::opt<bool> ImageChain(
+    "cbc-image-chain",
+    cl::desc("Fix up the pointers of the data image by walking a chain that runs through their slots (agents/44 E) "
+             "instead of storing every function address from code. Pointers that do not fit stay on the old path"),
     cl::init(true), cl::Hidden);
 
 static cl::opt<bool> GroupInitTargets(
@@ -605,7 +613,43 @@ bool CBCLowerGlobalsLegacy::runOnModule(Module &M) {
   constexpr unsigned FnPtrCap = 1000;
   SmallVector<ImageReloc, 8> PtrRelocs;
   std::string RelocBytes;
+  // agents/44 E: a pointer in an 8-byte aligned slot joins the chain that the loader walks (the file writer threads
+  // it: bit 0 kind, bits 1..32 target, bits 33..63 the distance in words to the next slot). A function pointer needs
+  // a wrap (its address is the stub of the function's export) and a function that becomes a method; an image
+  // pointer needs a target offset that fits 32 signed bits. The rest takes the paths below.
+  struct ChainRec {
+    uint32_t SlotAndKind;
+    uint32_t Payload;
+  };
+  SmallVector<ChainRec, 0> Chain;
+  SmallVector<StringRef, 0> ChainNames;
+  StringMap<uint32_t> ChainNameIdx;
+  const bool Wrap = M.getModuleFlag("cbc-wrap") != nullptr;
+  auto chainable = [&](const ImageReloc &R) {
+    if (!ImageChain || R.Slot % 8 != 0 || R.Slot > UINT32_MAX - 8)
+      return false;
+    if (R.Kind == RelocKind::ImageAbs) {
+      int64_t V;
+      memcpy(&V, Blob.data() + R.Slot, 8);
+      if (V < INT32_MIN || V > INT32_MAX)
+        return false;
+      Chain.push_back({static_cast<uint32_t>(R.Slot), static_cast<uint32_t>(static_cast<int32_t>(V))});
+      return true;
+    }
+    if (R.Kind == RelocKind::FnPtr && Wrap && !R.Target->isDeclaration()) {
+      auto [It, New] = ChainNameIdx.try_emplace(R.Target->getName(), ChainNames.size());
+      if (New)
+        ChainNames.push_back(R.Target->getName());
+      Chain.push_back({static_cast<uint32_t>(R.Slot) | 1u, It->second});
+      // Nothing in the code names the function any more; the attribute keeps its stub.
+      cast<Function>(R.Target)->addFnAttr("cbc-addr-taken");
+      return true;
+    }
+    return false;
+  };
   for (const ImageReloc &R : Relocs) {
+    if (chainable(R))
+      continue;
     if (R.Kind == RelocKind::ImageAbs) {
       if (R.Slot > UINT32_MAX)
         report_fatal_error("CBC image relocation offset does not fit in 32 bits");
@@ -774,6 +818,21 @@ bool CBCLowerGlobalsLegacy::runOnModule(Module &M) {
             MDString::get(Ctx, StringRef(reinterpret_cast<const char *>(Blob.data()),
                                          Blob.size())),
             MDString::get(Ctx, RelocBytes)}));
+  if (!Chain.empty()) {
+    llvm::sort(Chain, [](const ChainRec &A, const ChainRec &B) { return (A.SlotAndKind & ~7u) < (B.SlotAndKind & ~7u); });
+    std::string Recs, Names;
+    for (const ChainRec &C : Chain) {
+      for (uint32_t V : {C.SlotAndKind, C.Payload})
+        for (int Byte = 0; Byte < 4; ++Byte)
+          Recs.push_back(static_cast<char>((V >> (8 * Byte)) & 0xFF));
+    }
+    for (StringRef N : ChainNames) {
+      Names.append(N.begin(), N.end());
+      Names.push_back('\0');
+    }
+    M.getOrInsertNamedMetadata("cbc.image.chain")
+        ->addOperand(MDNode::get(Ctx, {MDString::get(Ctx, Recs), MDString::get(Ctx, Names)}));
+  }
   return true;
 }
 

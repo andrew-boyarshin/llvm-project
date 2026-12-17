@@ -111,6 +111,32 @@ void __cbc_apply_image_relocs(char *img, unsigned *offs, i64 n, i64 base) {
   }
 }
 
+/* Fix up the pointers of a data image (agents/44 E). Every slot of the chain holds
+     bit 0       0: the target is an offset in the image, 1: the target is the stub of an export
+     bits 1..32  the offset (signed), or the index of the export
+     bits 33..63 the distance in words to the next slot of the chain, 0 for the last one.
+   tramp is the address of the stub of export 0, ref the address of the stub of export refIdx: the stubs are laid out
+   with a fixed stride, so address(i) = tramp + i * (ref - tramp) / refIdx. */
+void __cbc_apply_chain(char *img, u64 first, u64 tramp, u64 ref, u64 refIdx) {
+  u64 stride = 0;
+  u64 off = first;
+  if (refIdx)
+    stride = (ref - tramp) / refIdx;
+  while (1) {
+    u64 *slot = (u64 *)(img + off);
+    u64 v = *slot;
+    u64 t = (v >> 1) & 0xffffffffull;
+    u64 gap = v >> 33;
+    if (v & 1)
+      *slot = tramp + stride * t;
+    else
+      *slot = (u64)img + (u64)(i64)(int)t;
+    if (!gap)
+      break;
+    off = off + gap * 8;
+  }
+}
+
 /* Copy len bytes from s into a fresh heap C string (NUL-terminated). */
 static char *__cbc_strndup(const char *s, i64 len) {
   char *out;
