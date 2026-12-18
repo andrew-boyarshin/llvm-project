@@ -1,7 +1,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The data image holds pointers that are only known at load time (agents/44). Each kind has a check with its own
+/* The data image holds pointers that are only known at load time (agents/07). Each kind has a check with its own
  * exit code: function pointers (the stubs of the functions), pointers to other data of the image, with and without an
  * offset, pointers in packed (unaligned) slots, a pointer to a native function, and the addresses called from native
  * code. */

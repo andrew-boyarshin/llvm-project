@@ -1,5 +1,5 @@
 ; REQUIRES: x86
-;; The product's native symbol table (agents/34): the symbols CBC code uses that the product itself defines are
+;; The product's native symbol table (agents/30): the symbols CBC code uses that the product itself defines are
 ;; numbered, sorted by name, whatever their visibility. Symbols that are unused after optimization, symbols of other
 ;; libraries and the CBC image's own functions are not in it. The deferred native link needs the engine libraries, so
 ;; only what the CBC link prints is checked.

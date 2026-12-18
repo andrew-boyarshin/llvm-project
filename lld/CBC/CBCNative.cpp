@@ -178,7 +178,7 @@ bool loadNativeMembers(ArrayRef<cbc::CBCNativeInput> Inputs,
   return true;
 }
 
-/// --wrap: what the native objects really reference (agents/37 §4.9). An undefined `sym` is `__wrap_sym`, an undefined
+/// --wrap: what the native objects really reference (agents/24 §5.6). An undefined `sym` is `__wrap_sym`, an undefined
 /// `__real_sym` is `sym`.
 void applyWrapToUndefs(std::vector<std::unique_ptr<NativeMember>> &Members, const StringSet<> &Wrap) {
   if (Wrap.empty())
@@ -327,7 +327,7 @@ bool cbc::analyzeNativeInputs(Module &Composite,
       Ok = false;
       continue;
     }
-    // Any visibility: the symbol is reached through the host's native table, not by name (agents/34), so a hidden
+    // Any visibility: the symbol is reached through the host's native table, not by name (agents/30), so a hidden
     // or internal-to-the-product symbol works. (.protected remains accepted; it is only needed for native code that
     // addresses the symbol pc-relatively in a shared object.)
     Out.nativeSymbols.push_back(Name.str());

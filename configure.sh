@@ -12,7 +12,7 @@ set -euo pipefail
 
 # Usage: [LLVM_ENABLE_ASSERTIONS=ON] ./configure.sh <debug|release> [flavor...]
 #   flavors (default x86_64): x86_64, aarch64 (Android; needs an NDK and, until the AArch64
-#   CBC backend lands, only configures the crt targets, see agents/28)
+#   CBC backend lands, only configures the crt targets, see agents/26)
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 source "$ROOT/cbc-env.sh"
 load_cbc_env "${1:-}"

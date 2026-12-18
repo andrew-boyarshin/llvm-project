@@ -129,7 +129,7 @@ static StringRef cbcOmitStem(StringRef soName, SmallString<64> &storage) {
   return storage;
 }
 
-// The symbols that the host libraries of a CBC product define (agents/37 §4.8): what `--no-undefined` is checked against.
+// The symbols that the host libraries of a CBC product define (agents/24 §5.5.7): what `--no-undefined` is checked against.
 // A linker script such as glibc's libc.so is followed to the files it names.
 static void addDynamicSymbols(StringRef path, StringSet<> &out, unsigned depth = 0) {
   ErrorOr<std::unique_ptr<MemoryBuffer>> buf = MemoryBuffer::getFile(path);
@@ -862,7 +862,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   ctx.e.suppressWarnings = args.hasArg(OPT_no_warnings);
   ctx.arg.noinhibitExec = args.hasArg(OPT_noinhibit_exec);
 
-  // --cbc-check-options: every option of lld must have a verdict in a CBC link (agents/37 §3.1).
+  // --cbc-check-options: every option of lld must have a verdict in a CBC link (agents/24 §5.2).
   if (args.hasArg(OPT_cbc_check_options)) {
     for (unsigned id = 1, n = parser.getNumOptions(); id <= n; ++id) {
       const opt::Option o = parser.getOption(id).getUnaliasedOption();
@@ -1685,7 +1685,7 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
 
   ctx.arg.dependentLibraries =
       args.hasFlag(OPT_dependent_libraries, OPT_no_dependent_libraries, true);
-  // Dependent libraries (`#pragma comment(lib, ...)`) are honoured in a CBC link too (agents/37 §4.5): they become
+  // Dependent libraries (`#pragma comment(lib, ...)`) are honoured in a CBC link too (agents/24 §3.5): they become
   // -l inputs, i.e. DT_NEEDED entries or bitcode archives. --no-dependent-libraries turns them off.
   ctx.arg.disableVerify = args.hasArg(OPT_disable_verify);
   ctx.arg.discard = getDiscard(args);
@@ -3598,7 +3598,7 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
     SmallVector<StringRef, 0> aotDeps, aotDepPaths;
     Triple triple;
     makeCBCRequest(ctx, wholeMods, lazyArchives, aotDeps, aotDepPaths, triple);
-    // Every linker option has a verdict in a CBC link (agents/37): forwarded to the deferred native link, consumed
+    // Every linker option has a verdict in a CBC link (agents/24): forwarded to the deferred native link, consumed
     // here, irrelevant, or reported. None is dropped silently.
     SmallVector<std::string, 0> deferredArgs;
     SmallVector<StringRef, 4> internalizePreserve;
@@ -3794,7 +3794,7 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
         Msg(ctx) << "cbc-export: " << E.name
                  << (E.defaultVis ? " default" : " hidden")
                  << (E.addressTaken ? " address-taken" : "");
-    // -Map: the map of the native link is the deferred link's; the CBC image gets one of its own (agents/37 Q4).
+    // -Map: the map of the native link is the deferred link's; the CBC image gets one of its own (agents/24 Q4).
     if (!ctx.arg.mapFile.empty() && ctx.arg.mapFile != "-") {
       const auto &methods = Result.map.methods;
       std::vector<size_t> order(methods.size());

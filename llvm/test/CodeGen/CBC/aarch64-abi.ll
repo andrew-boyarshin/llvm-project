@@ -1,4 +1,4 @@
-; AArch64 (Android) flavour of the CBC backend, agents/28-aarch64-flavour-plan.md.
+; AArch64 (Android) flavour of the CBC backend, agents/26-cbc-as-native-flavor.md.
 ; Argument registers, tail register and callee-saved registers per host flavour
 ; (engine PlatformTraits: x86-64 IR1..IR6 / tail IR7, AArch64 IR1..IR8 / tail IR10).
 ; RUN: llc -mtriple=cbc_x86_64-unknown-linux-gnu %s -o - | FileCheck --check-prefixes=CHECK,X64 %s

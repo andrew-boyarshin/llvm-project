@@ -1,4 +1,4 @@
-; The pointers of the data image are fixed up at load time (agents/44 E). One in an 8-byte aligned slot joins a chain
+; The pointers of the data image are fixed up at load time (agents/07 §5). One in an 8-byte aligned slot joins a chain
 ; that the loader walks (cbc.image.chain); the code no longer stores its address, so the function that it names is
 ; marked cbc-addr-taken to keep its stub. What does not fit stays on the older paths: a slot that is not 8-byte
 ; aligned, a function that is only declared (a native address), and every pointer when the image has no wrap.

@@ -7,7 +7,7 @@
 namespace llvm {
 class CBCSubtarget;
 class CBCTargetLowering : public TargetLowering {
-  /// Host flavour (agents/28): selects argument registers and the tail register.
+  /// Host flavour (agents/26): selects argument registers and the tail register.
   bool IsAArch64;
   unsigned TailReg;
 

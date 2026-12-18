@@ -1,606 +1,452 @@
-# 10 — Link Step and Runtime Libraries
+# 10 — The CBC runtime: crt, builtins, libc strategy, startup, building the runtimes; postponed separate compilation
 
-> **Superseded in part by C2 (2026-11-30, see `29-c2-calls.md`):** the wrap (per-export N2C stubs, `engine_load_buffer`) and the runtime dependency: see 29 §3.
+This document specifies the **runtime libraries that are linked into every CBC image** (the crt, the compiler-rt builtins, libc++/libc++abi), the **C library strategy** (native libc, what the CBC side defines itself), **startup, static initialization and shutdown**, the **build of the runtimes** and their packaging, and the debugging aids. The appendix keeps the postponed design for **separate code generation** (relocatable CBC objects, one data image per object), which is not implemented.
 
+It does not specify the link itself (`ld.lld --cbc`: pipeline, options, GC, internalization; `24-lld-integration.md`), the wrap (host ELF with trampolines; `25-cbc-native-libraries.md`), the C2 call contract (`01-cbc-platform-facts.md`), or the libc++ port in detail (`14-libcxx.md`).
+
+Related: `04-architecture.md` (§8 native interoperability, §13 startup), `07-ir-passes.md` (§2 entry synthesis, §3 data image), `08-exceptions-and-sjlj.md`, `14-libcxx.md`, `24-lld-integration.md`, `25-cbc-native-libraries.md`, `31-native-functions.md`, `07-ir-passes.md`.
 
 ## 1. Artifacts
 
-| Artifact | Form | Contents |
+`P` is the per-flavour directory name `cbc.<host triple>`: `cbc.x86_64-unknown-linux-gnu` and `cbc.aarch64-unknown-linux-android` (the Android API level is not part of it). `getTargetDirName` in `clang/lib/Driver/ToolChains/CBC.cpp` is the single definition; `cbc-env.sh` and `configure-runtimes.sh` repeat it.
+
+| Artifact | Form | Source | Contents |
+|---|---|---|---|
+| `lib/P/crt-cbc.bc` | one bitcode module (not an archive) | `llvm/tools/cbc-ld/crt/crt-cbc.c` | entry helpers, image fix-ups, `argv`, the exit-handler family, the EH and `longjmp` runtime, the `_Unwind_*` entry points (§2.1) |
+| `lib/P/cbc_can_catch_stub.bc` | bitcode | `crt/cbc_can_catch_stub.c` | non-C++ definition of `__cbc_can_catch` / `__cbc_matches_filter` (both return 0); the driver passes it **instead of** `-lc++ -lc++abi` when no C++ standard library is linked (`14-libcxx.md` §1.2) |
+| `lib/clang/<ver>/lib/P/libclang_rt.builtins.a` | bitcode archive | `compiler-rt/lib/builtins` | generic C builtins: `i128` arithmetic, bit counts, `__atomic_*` libcalls, `emutls.c` (§2.2) |
+| `lib/P/libc++.a`, `lib/P/libc++abi.a` | bitcode archives | `libcxx`, `libcxxabi` | the C++ standard library (§6.3) |
+| `lib/P/native/libcbc-main.a` | **host object** archive (no `-fcbc`), x86-64 only | `crt/cbc-main.c` | `main()` of CBC PIE executables (§4.1). Android is shared-library only, so the flavour has none |
+| `include/P/unwind.h`, `include/P/bits/floatn.h` | headers | `crt/unwind.h`, `crt/include/bits/floatn.h` | the `_Unwind_*` declarations that libc++abi needs; `floatn.h` only for the x86-64 flavour |
+
+There is **no `cbc-ld`** (the link is `ld.lld --cbc`, `24-lld-integration.md`), **no libc overlay archive**, **no `libcbcunwind`**: a CBC executable or shared library is a host ELF that embeds the image and loads it into the engine (`libcbcengine.so` of the Cangjie SDK) itself (`25-cbc-native-libraries.md`; the engine's own launcher can still run a bare `.cbc` file, `25` §6, and `--cbc-emit=<file>` writes one). All CBC libraries are shipped as **bitcode** because code generation happens once, at link time; the host object `libcbc-main.a` is the one exception.
+
+What the clang driver adds to the `ld.lld --cbc` command line (`CBC.cpp`): `--crt <prefix>/lib/P/crt-cbc.bc` (linked whole and first, `lld/ELF/Driver.cpp`), `-u __emutls_get_address` (the calls to it appear in code generation, after archive members were chosen), `--no-native-validation` (accepted and ignored), `-L lib/P`, `-L lib/P/native`, `-L $CANGJIE_HOME/tools/lib` and the Cangjie runtime directory for the flavour, then the user inputs, `-lc++ -lc++abi` (or the stub) and the builtins archive. `CANGJIE_HOME` must be set; without it the driver errors.
+
+The crt is built by `llvm/tools/cbc-ld/CMakeLists.txt` (target `crt-cbc`, a dependency of `lld`): per flavour in `CBC_FLAVORS` (default: x86-64 Linux; the Android flavour needs `-DANDROID_NDK_ROOT` and `-DCBC_ANDROID_API`), `clang --target=<host> -fcbc -O2 -emit-llvm -c`. The directory name `cbc-ld` is historical: it holds only the crt sources.
+
+## 2. The CBC runtime libraries
+
+### 2.1 What `crt-cbc.bc` defines
+
+| Group | Symbols | Notes |
 |---|---|---|
-| `cbc-ld` (`ld.lld -flavor cbc`) | host executable | bitcode linker + whole-program CBC code generation |
-| `crt-cbc.bc` | bitcode | entry helpers, image init, `argv`, fiber control block accessors, emulated TLS, `__cbc_raise`, the exit-handler family, the signal guards, the `longjmp` family, and the `_Unwind_*` / landing-pad helpers (`08-exceptions-and-sjlj.md`, `14-libcxx.md` §1.1, §7). The engine allocates the FCB and owns the shadow stack (E8). One module, not an archive |
-| `cbc_can_catch_stub.bc` | bitcode | non-C++ definition of `__cbc_can_catch` / `__cbc_matches_filter`; omitted when `-lc++abi` is linked (`14-libcxx.md` §1.1) |
-| `libclang_rt.builtins.a` (CBC) | bitcode archive | compiler-rt generic C builtins: `i128` arithmetic, `half` conversions, bit counts, `__atomic_*` libcalls |
-| `libc++.a`, `libc++abi.a` (CBC) | bitcode archives | C++ standard library |
-| `cbc-run` | script/executable | launcher wrapper (part of the engine distribution) |
+| Host check, arguments | `__cbc_check_host`, `__cbc_args` | §4.2, §4.3 |
+| Image fix-ups | `__cbc_apply_image_relocs(img, offs, n, base)`, `__cbc_apply_chain(img, first, tramp, ref, refIdx)` | data-image pointer relocations and the chain encoding of function-pointer slots (`07-ir-passes.md` §5.1, `07-ir-passes.md`) |
+| Exit handlers | `exit`, `atexit`, `__cxa_atexit`, `__cxa_finalize`, `__cbc_exit_handlers`, `__dso_handle` (data) | §5 |
+| GCC spellings | `__builtin_exit`, `__builtin_puts` | clang lowers neither; with `-Wno-implicit-function-declaration` the GCC torture tests call them as functions |
+| EH runtime | `__cbc_raise`, `__cbc_eh_caught`, `__cbc_eh_landing`, `__cbc_eh_select`, `__cbc_eh_resume`, `__cbc_continue_unwinding`, `__cbc_sjlj_marker`, `_Unwind_RaiseException`, `_Unwind_Resume`, `_Unwind_Resume_or_Rethrow`, `_Unwind_DeleteException`, `__gxx_personality_v0`, `__gcc_personality_v0` | single-phase unwinding on top of the engine's exception mechanism (`08-exceptions-and-sjlj.md`, `14-libcxx.md` §3). The two personality functions only abort ("`CBCLowerEH` did not run"). The link clears `nounwind` on `__cbc_raise`, `__cbc_nullcheck` and the `_Unwind_*` raisers, because the crt is C and clang marks it `nounwind` |
+| `setjmp`/`longjmp` | `__cbc_setjmp`, `__cbc_sjlj_test`, `__cbc_sjlj_value`, `longjmp` | marker-exception implementation (`08-exceptions-and-sjlj.md` §8.5). `setjmp`, `_setjmp`, `sigsetjmp`, `__sigsetjmp` have **no** definition: direct calls are lowered by `CBCLowerSjLj`, taking the address of one is a compile-time error (`08` §8.6) |
 
-There is **no libc overlay archive** and **no `libcbcunwind`**: native libc implements
-every C library function the program calls, except the few that `crt-cbc.bc` must define
-(§5.2). The Itanium entry points are in that same module (`14-libcxx.md` §1.1).
-Functions that cannot work natively are either transformed by the compiler (§5.4) or
-unsupported and rejected at link time (§5.5).
+Defined by **nobody** in the crt, by design: `__cbc_fcb()` and `__cbc_nullcheck()`. Instruction selection replaces a call to them by `ld.fcb` and `nullcheck` (`CBCISelLowering.cpp`). `__cbc_can_catch` and `__cbc_matches_filter` are libc++abi's (`libcxxabi/src/cbc_eh_select.cpp`) or the stub's; `__cxa_get_globals` is libc++abi's (`cbc_exception_storage.cpp`).
 
-All CBC libraries are shipped as **bitcode** in phase 1 because code generation happens
-once, at link time.
+`signal`/`sigaction` guards, `quick_exit`/`at_quick_exit`/`on_exit` and `__cxa_thread_atexit*` are **not** crt functions (§3.5).
 
-## 2. `cbc-ld`, phase 1 (whole program)
+### 2.2 Fiber control block and thread-local storage
 
-### 2.1 Where it lives
+* The **fiber control block** (FCB) is allocated by the engine when a fiber starts; `ld.fcb` returns it (`04-architecture.md` §5.5). The crt's `struct __cbc_fcb` (`magic`, the EH state `__cbc_eh`, `tls_blocks`, the 16-byte `cxa_globals`) must match the copy in `libcxxabi/src/cbc_exception_storage.cpp`. `__cxa_get_globals()` and `__cxa_get_globals_fast()` return `&__cbc_fcb()->cxa_globals`. (`tls_blocks` is no longer used: TLS is not kept in the FCB.)
+* **`thread_local`**: a CBC image has no native TLS segment. The link sets `TargetOptions::EmulatedTLS`, so the generic `LowerEmuTLS` pass creates `__emutls_v.<name>` controls; `CBCStripThreadLocalAddress` (`CBCTargetMachine.cpp`) turns every `llvm.threadlocal.address` into `__emutls_get_address(&__emutls_v.<name>)`. The function is compiler-rt's `emutls.c`, compiled into the image: it keeps its per-thread arrays behind a `pthread` key, so the storage is per OS thread, and for `__CBC__` it delays the array deallocation by one key-destructor round so that libc++abi's `__cxa_thread_atexit` fallback (a key destructor as well, `cxa_thread_atexit.cpp`) can still use `thread_local` objects. In a wrap the image's copy is hidden (`isHostAbiInterposer`, `lld/CBC/CBCWrap.cpp`) so that it never interposes the host's libgcc one.
 
-`lld/CBC/` as a new lld flavour (precedent: `lld/wasm`, which also links bitcode and emits
-a non-ELF format). Reuse: archive handling, `--whole-archive`, `-u`, `--gc-sections`
-semantics, symbol resolution, `lld::lto` wrappers, diagnostics, response files. A minimal
-alternative for bring-up is a standalone `llvm/tools/cbc-ld` built on `llvm::lto::LTO`.
+### 2.3 compiler-rt builtins
 
-### 2.2 Pipeline
+`compiler-rt/lib/builtins/CMakeLists.txt` defines a `cbc` architecture list: the generic C sources only (no assembly), without `gcc_personality_v0.c` (the crt owns the personality functions) and `enable_execute_stack.c` (it would `mprotect` a page executable). `emutls.c` stays (§2.2). `atomic.c` uses the lock table (`COMPILER_RT_LIBATOMIC_USE_PTHREAD=OFF`: a spin-lock table, not pthread mutexes). `__CBC__` guards: the x86 inline asm of `udivmodti4.c` and `COMPILER_RT_ALIAS` in `int_lib.h`. Builtins are linked as bitcode **before** instruction selection, so a libcall that instruction selection introduces afterwards cannot be resolved from them; the backend therefore expands division and conversions wider than 64 bits in IR (`06-backend.md`, `01` §3.5).
 
-1. **Input loading.** `.o`/`.bc` bitcode objects and bitcode archives (lazy members).
-   Anything that is not bitcode for the same CBC triple is an error (mixing flavours is
-   rejected by `Triple::isCompatibleWith`).
-2. **Symbol resolution.** Standard ELF-like rules (strong/weak/common, archives pulled on
-   demand, `-u`). Unresolved symbols after archives are **native** symbols — not errors yet.
-3. **Libcall preservation.** Mark as used every runtime libcall name defined in the inputs
-   (`lto::LTO::getRuntimeLibcallSymbols(Triple)`, as `lld/ELF` does), so `__divti3`,
-   `__cxa_atexit`, etc. survive internalization; instruction selection may introduce
-   calls to them after LTO.
-4. **Native validation.** For each native symbol, search the native libraries
-   (`--native-lib=` list plus defaults `libc.so.6`, `libm.so.6`, `libpthread.so.0`,
-   `libdl.so.2`, resolved via `--native-search-path`) using `llvm::object` to read dynamic
-   symbol tables. Unknown → `error: undefined symbol 'foo' (not found in CBC inputs or in
-   native libraries)`. This replaces a run-time `FATAL` in the engine's rewriter.
-   Unsupported libc functions (§5.5) are **not** rejected here: a reference from code that
-   LTO later removes as dead must not fail the link. They are rejected after LTO by
-   `CBCNativeCallLegalizer` (`07-ir-passes.md` §6), which sees only live references.
-5. **LTO.** One regular-LTO partition (`Config.ThinLTO*` unused, `CGOptLevel` from `-O`),
-   internalize everything except the entry, run the full LTO pipeline; the CBC target's
-   pass-builder callbacks append the whole-program passes of `07-ir-passes.md` at the end.
-6. **Code generation** with `CodeGenFileType::ObjectFile`: the CBC object format writes
-   the `.cbc` directly (`05-llvm-core-changes.md` §4). `aotDeps` comes from the native
-   libraries that are not already provided by the launcher process.
-7. **Limits check** (`01-cbc-platform-facts.md` §12): reference tables are bounded by
-   2^32 entries with E3, so no reference-count check is needed, and function pointers have
-   no budget (E5 descriptors, `13-engine-changes.md` §9). The check that remains: every
-   method has ≤ 65 535 untyped slots and ≤ 4 096 RT literals by the backend's conservative
-   estimate (`06-backend.md` §11); violations are internal errors with the method name.
+### 2.4 libc++ and libc++abi
 
-### 2.3 Options
+Specified in `14-libcxx.md`: which libc++abi files are compiled, `cbc_eh_select.cpp` (type matching for the landing-pad selector, the logic of `08` §5.3), `cbc_exception_storage.cpp` (EH globals in the FCB), `cxa_thread_atexit.cpp` (compiled; the `__CBC__` branch uses the portable fallback because the image's `__dso_handle` is a slot of the data image, not an address inside a loaded ELF, and bionic's `__cxa_thread_atexit_impl` aborts on an unknown handle). The configuration is in §6.2.
 
-| Option | Meaning |
+### 2.5 `libcbc-main.a`
+
+The host `main` of CBC PIE executables (`crt/cbc-main.c`, compiled without `-fcbc`): `__cbc_embed_load()` then `return __cbc_entry()`. The wrap of the executable defines both (§4.1). It reads no arguments: the CBC entry reads them itself (§4.3).
+
+## 3. The C library strategy
+
+### 3.1 Principle
+
+* **Native libc implements the C library.** A libc function the program calls is the host's function, reached by a C call (`call.c`, `call.c.indirect`, `ld.fnptr` of a native symbol; `04-architecture.md` §8.1, `01-cbc-platform-facts.md` §5) with the host ABI set up by the backend. There is no overlay archive that shadows libc with CBC re-implementations, and **no compile-time rule table**: apart from the one `pthread_atfork` check (§3.5), nothing in the toolchain renames, expands or rejects calls by libc function name.
+* **The exit-handler family is defined in the CBC image** (`exit`, `atexit`, `__cxa_atexit`, `__cxa_finalize`, `__dso_handle`, §5). C++ static destructors are registered by CBC code, are CBC functions, and must run at the end of the CBC entry; one process-wide table in the image does that without any native→CBC call.
+* **Everything that used to need a per-function rule is a property of the ABI or of the per-function native choice:**
+
+  | Problem | How it is handled |
+  |---|---|
+  | `long double` (x87 on x86-64, 128-bit on Android AArch64) | it is the host's type, not `double`. CBC bytecode cannot compute with it, so a function that does is compiled to host code (Level 2 fallback, `31-native-functions.md`; the predicate is `cbcFunctionNeedsNative` in `llvm/lib/Target/CBC/CBCUnsupported.cpp`). A bytecode call of a *declaration* whose signature contains fp80/fp128/half/vector makes the caller native too. `sinl`, `strtold`, `frexpl` are therefore plain native calls from native code |
+  | results in two registers (`ldiv_t`, `lldiv_t`, `imaxdiv_t`, `_Complex double`, HFAs) | the C2 convention returns `IR1, IR2, FR0, FR1` (AArch64 also `FR2, FR3`); `div`, `ldiv`, `csqrt` are ordinary calls (`01` §3.5, `04` §9.1) |
+  | floating-point arguments of native variadic functions (`printf("%f", d)`) | host ABI, set up by the backend (`04` §10.2) |
+  | callbacks (`qsort`, `bsearch`, `pthread_create`) | function pointers of CBC code are callable host addresses (§3.4) |
+
+### 3.2 Which libc-named symbols the CBC side defines
+
+| Symbols | Library | Behaviour |
+|---|---|---|
+| `exit`, `atexit`, `__cxa_atexit`, `__cxa_finalize`, `__dso_handle` (data), `__builtin_exit` | `crt-cbc.bc` | §5.3. `exit(s)` runs `__cbc_exit_handlers()` and then **`_exit(s)`**; native `atexit` handlers and ELF destructors do not run |
+| `longjmp` | `crt-cbc.bc` | marker exception (`08-exceptions-and-sjlj.md` §8.5). `_longjmp`, `siglongjmp`, `__longjmp_chk` have **no** CBC definition today (§9) |
+| `setjmp`, `_setjmp`, `sigsetjmp`, `__sigsetjmp` | none | lowered by `CBCLowerSjLj`; taking the address is a compile-time error (`08` §8.6) |
+| `__cxa_thread_atexit`, `__cxa_get_globals`, `__cxa_get_globals_fast`, `operator new/delete`, `__cxa_*`, personality, `std::terminate` and friends | libc++abi | `14-libcxx.md` |
+| `__emutls_get_address`, `__atomic_*`, `__divti3`… | compiler-rt builtins | §2.3 |
+| `__cbc_*` | `crt-cbc.bc` | runtime internals, not libc entry points (§2.1) |
+
+**Visibility in the wrap.** The wrap exports a stub for every default-visibility function of the image that native code may call; names that would interpose a host definition used by the host's own libraries (`libstdc++`, `libcangjie-runtime`) are emitted hidden: replaceable `operator new/delete`, `__cxa_*` except `__cxa_atexit`, `__cxa_finalize` and `__cxa_thread_atexit_impl`, the personality functions, `__dynamic_cast`, the `std::terminate`/`uncaught_exception`/`set_new_handler`… family and `__emutls_get_address` (`lld/CBC/CBCWrap.cpp`: `isHostAbiInterposer`; `25-cbc-native-libraries.md`). The exit-handler family stays visible on purpose: the CBC crt owns it.
+
+A program that **defines** a libc name itself (its own `qsort`, `strlcpy`) gets an ordinary CBC function; only references that resolve to native libraries are native calls.
+
+### 3.3 Native symbols and the native table
+
+A declaration that the link resolved against a native part of the product is marked `"cbc-native-slot"`; after the optimizer has decided which are still used, `CBCNativeTable` (`llvm/lib/Target/CBC/CBCNativeTable.cpp`) numbers them by name into `!cbc.natives`, and a use is `ld.native #i` instead of a by-name lookup (`30-native-inputs-and-asm.md`). A reference that resolves nowhere is an error of the host link, not of the CBC link (`--no-native-validation` is accepted and ignored). A reference to an unresolved C++ symbol (`_Z…`) is reported by the CBC link for every such symbol: `native C++ symbol '…' is not supported on CBC` (`lld/CBC/CBCLink.cpp`): C++ comes from the CBC libc++, never from the host's.
+
+### 3.4 Callbacks and function pointers
+
+A CBC function that is exported or has its address taken gets a stub in the host ELF's trampoline table, and `ld.fnptr` of it yields the **stub's address**, a real host function address (`25-cbc-native-libraries.md`; `07-ir-passes.md`). Native code that calls such a pointer enters the engine through the trampoline (attach of the OS thread, then a C2I call). So function pointers may be passed to native code freely: `qsort` and `bsearch` with a CBC comparator, `pthread_create` with a CBC start routine, `pthread_key_create` destructors (compiler-rt's `emutls.c` registers one), `atexit`-style registrations of native libraries. The end-to-end checks: the `qsort` case at the end of `cbc-stdlib-tests/run.sh`, `cxx/threads.cpp`, `cxx/thread_local.cpp`, and the native↔CBC matrix of `cbc-stdlib-tests/abi-parity/`.
+
+What stays outside the contract is **asynchronous entry**: a signal handler written in CBC (§3.5). Exception unwinding across native frames and the GC walk through them are engine-side questions (`13-engine-changes.md` §7.6).
+
+### 3.5 What remains unsupported
+
+| Construct | Behaviour |
 |---|---|
-| `-o a.cbc` | output |
-| `--cbc-program-name=<id>` | program identifier used in type names (default: output stem + 8 hex digits of a hash of the input set) |
-| `--cbc-loop-safepoints=0\|1` | `CBCInsertSafepoints` |
-| `--native-lib=<name or path>`, `--native-search-path=<dir>` | validation and `aotDeps` |
-| `--no-native-validation` | skip §2.2 step 4 |
-| `--cbc-split=<n>` | emit `n` partition files plus the entry file |
-| `--cbc-emit-asm` | write CBC assembly instead of a binary (debugging) |
-| `--Map=<file>` | method list, image layout, the list of address-taken functions (each gets an engine descriptor when the first method referencing it with `ld.fnptr` is rewritten), native symbols and the libraries they were found in |
+| `pthread_atfork` | link error `'pthread_atfork' is not supported on CBC: fork handlers are not N2C-attached` for every reference that survives dead-code elimination (`lld/CBC/CBCLink.cpp`) |
+| `signal`/`sigaction`/`sigset` with a CBC function as handler | **not guarded and not diagnosed.** The call installs the stub address; running CBC code from an asynchronous signal context is not verified (engine side) and must be considered unsupported. `SIG_DFL`/`SIG_IGN` work as in a native program. See §9 |
+| `getcontext`, `setcontext`, `makecontext`, `swapcontext`, `vfork` | operate on the native stack and control flow; not diagnosed, unsupported |
+| `quick_exit`, `at_quick_exit`, `on_exit` | native functions with their own lists; their handlers are not run by the crt's `exit` (§5.4) |
+| `_longjmp`, `siglongjmp`, `__longjmp_chk` | no CBC definition (§3.2, §9) |
 
-### 2.4 Splitting a program across several `.cbc` files (optional)
+### 3.6 Consequences for programs and test suites
 
-With E3 the per-file reference tables no longer limit program size, so splitting is not
-required for correctness. It remains available for build-system reasons (shipping a
-rarely changing part separately, smaller files to inspect). The engine resolves type names
-across all loaded files, so a program can be split:
+* Everything that does not need asynchronous entry works natively and unchanged: stdio, strings, memory, time, files, sockets, `dlopen`/`dlsym` (a native function pointer from `dlsym` is called through `call.c.indirect`), locale, `getopt`, `hsearch`, `iconv`, sorting and searching with callbacks.
+* C++ is built on libc++/libc++abi as CBC code with threads on (§6.2): `std::sort`, `std::thread`, `std::mutex`, `thread_local` and static destructors all work (`cbc-stdlib-tests/cxx/`).
+* The end-to-end harness (`cbc-stdlib-tests/run.sh`, §6.4) compiles and runs every example and the GCC C torture tests at `-O0..-O3`; tests that cannot pass on CBC are listed in `torture_excluded` (sources kept, not run) and, for Android, in `android/torture-expected-failures.txt`.
 
-* the entry file holds `Entry` and `Data` (the image);
-* partition files hold `Prog.<k>` types with subsets of the functions (call-graph
-  clustering to minimize cross-partition references);
-* method references to functions in other partitions name the other partition's type;
-  the data image static is reached from every file by a field reference to
-  `$cbc.<p>:Data.image` (resolved by name).
+## 4. Startup and shutdown
 
-Each file has its own reference tables. All files are given to the launcher with
-`--cbc-path`. Function pointers stay consistent across partitions: a function referenced
-by `ld.fnptr` from two partitions gets one descriptor, because both references resolve to
-the method's single `DynamicFunctionHandle` and the descriptor map is keyed by the handle
-(`13-engine-changes.md` §9).
+### 4.1 Product kinds and who starts what
 
-## 3. Why validation at link time matters
+Every product is a host ELF with the CBC image embedded (`25-cbc-native-libraries.md`; module flag `cbc-wrap`, set by the link for every product). `CBCSynthesizeEntry` (`llvm/lib/Target/CBC/CBCSynthesizeEntry.cpp`) renames the user's `main` to `__cbc_main` and emits:
 
-The engine resolves references lazily when a method is first prepared and treats any
-failure as fatal for the process. A misspelled native symbol in a rarely executed function
-would otherwise crash the program long after start-up. `cbc-ld` therefore guarantees that
-every method reference (CBC or native) resolves, and checks the structural rules the engine
-does not verify (`cbc-engine-initial-stage/agents/cbc_verification.md` L1/L2): signature
-terms match definitions, liveness entries exist for all state points, exception region
-bounds are boundaries, every `RECORD` typed slot has a flat size, and every `ld.fnptr`
-references either a CBC method defined in the program or an AOT symbol found in the native
-libraries. (Untyped-slot stores at index ≥ 512 are valid with E1 and are no longer
-checked.)
+| Function | Emitted | Body |
+|---|---|---|
+| `__cbc_lib_start` | always (wrap) | `__cbc_fcb()` probe, `__cbc_check_host()`, `__cbc_image_init()` (when the module has data), the `llvm.global_ctors` entries in priority order (§5.2). Trampoline 0 of the image |
+| `__cbc_entry` | only when the program has `main` | `__cbc_args` when `main` takes arguments, the call of `__cbc_main`, `__cbc_exit_handlers()`, return of the status as `i64`. Image init and constructors are **not** repeated here |
 
-## 4. Phase 2: separate code generation (postponed indefinitely)
+Without the `cbc-wrap` flag (only `llc` tests produce that), one `__cbc_entry` does everything in one function: the probes, image init, constructors, `main`, handlers.
 
-> **Deferred — not in the work scope.** Every build in the current plan is a whole-program
-> bitcode link (§2). This section is kept as a design sketch so that a future phase 2 does
-> not start from scratch; nothing in it is implemented, tested or scheduled
-> (`11-testing-and-roadmap.md` §3 lists it under "deferred"). The cost of postponing it:
-> every link runs LTO over the whole program, including libc++ when used.
+Who calls them:
 
-Goal: compile each translation unit to native CBC code (`-c` without LTO), link quickly,
-and ship non-bitcode CBC libraries.
+* **Host PIE executable**: the wrap's `__cbc_embed_load()` registers the image with the engine (`engine_add_cbc_buffer`), binds it to the trampolines of the executable (`engine_load`; a mismatch prints `cbc: engine_load failed with status …` and aborts), and calls `__cbc_lib_start` through trampoline 0. `libcbc-main.a`'s `main` calls `__cbc_embed_load()` and then the trampoline of the CBC entry (`__cbc_entry`) and returns its status to the C runtime.
+* **Shared library** (DSO; the only form on Android): `__cbc_embed_load` is an `.init_array` entry of the wrap and runs `__cbc_lib_start` at `dlopen`. A DSO without `main` has no entry. (`25-cbc-native-libraries.md`; the application of a remote CBC finds `__cbc_lib_start` with `dlsym`, `lld/CBC/CBCWrap.cpp`.)
 
-### 4.1 Object format
+The `__cbc_fcb()` call at the start of `__cbc_lib_start` (`ld.fcb`) is a probe as well as the FCB initialization: an engine that does not implement `ld.fcb` stops while the entry method is rewritten, not later (`13-engine-changes.md`, E8).
 
-ELF relocatable objects with `e_machine = EM_CBC` (an unofficial number reserved locally)
-and CBC sections:
+### 4.2 Startup helpers (crt)
+
+| Function | Implementation |
+|---|---|
+| `__cbc_check_host()` | `uname`; compare `machine` with `"x86_64"` or `"aarch64"` according to the flavour the crt was compiled for; mismatch → `_exit(127)` |
+| `__cbc_apply_image_relocs(img, offs, n, base)` | `for (i < n) *(u64 *)(img + offs[i]) += base;` (`base == img` for the single program image) |
+| `__cbc_apply_chain(img, first, tramp, ref, refIdx)` | walks the chain of function-pointer slots of the image and stores either an image address or the address of export stub `i` (stride derived from two known stub addresses): `07-ir-passes.md` |
+| `__cbc_args(&argv)` | §4.3 |
+| `__cbc_exit_handlers()` | `__cxa_finalize(&__dso_handle)`, then `fflush(NULL)` (§5.3) |
+
+### 4.3 Program arguments
+
+The host executable's own `argv` is not passed to the CBC entry. `__cbc_args` (crt) reads `/proc/self/cmdline` with native `open`/`read` (at most 4095 bytes), splits it at NULs, and: if an argument ends in `.cbc` or `.so` (an image given to a launcher or a loader), drops everything up to and including the last such argument; otherwise (a host PIE) keeps the whole command line. Every argument is copied to the heap (`malloc`), the vector is NUL-terminated, and `argc` is the number kept. `environ` is the native one. Accepted `main` shapes: `main()`, `main(argc)`, `main(argc, argv)`, `main(argc, argv, envp…)` (further parameters get null). A command line longer than 4095 bytes is truncated (§9).
+
+### 4.4 Shutdown
+
+* **Return from `main`**: the entry runs `__cbc_exit_handlers()` and returns; the host's C runtime then exits normally (native `atexit` handlers and ELF destructors run).
+* **`exit(status)` from CBC code** is the crt's: `__cbc_exit_handlers()` then `_exit(status)`. Native `atexit` handlers, `at_quick_exit` lists and `.fini_array` entries of the host do not run; stdio is flushed by `fflush(NULL)` in the handlers function. `_Exit`, `_exit`, `abort` are native and run no handlers, as in C.
+* **A native library calling native `exit`** runs the host's handlers, not the crt's registrations, unless the call is interposed (not re-verified for stubs of `exit` in the wrap).
+* A DSO without `main` has no CBC shutdown step of its own (not re-verified; `25-cbc-native-libraries.md` §3 describes `.fini_array`/`__cxa_finalize` as the intended path).
+
+## 5. Static initialization and exit handlers
+
+### 5.1 What clang emits
+
+For a namespace-scope object with a dynamic initializer, `static` local with a destructor, or a `thread_local` with one, clang emits a function in `llvm.global_ctors` (`{i32 priority, ptr fn, ptr associated-data}`) and, from it, the registration
+
+```llvm
+call i32 @__cxa_atexit(ptr @dtor, ptr @object, ptr @__dso_handle)
+```
+
+with `dtor` of Itanium type `void (void *)`. There is one DSO (the image), so every registration uses `&__dso_handle`, the crt's. `__attribute__((constructor))` functions are `llvm.global_ctors` entries too. libc++ depends on this: iostream sentries and the classic locale are dynamic initializers whose destructors are registered with `__cxa_atexit` (`14-libcxx.md` §5.5).
+
+### 5.2 Constructors: where they run
+
+`CBCSynthesizeEntry` reads `llvm.global_ctors` after `CBCLowerGlobals` (which has already nulled the associated-data field: the link's dead-code elimination decided what stays, `lld/CBC/CBCGC.cpp`), skips entries whose function is a declaration (unless the function is native, `"cbc-mode"="native"`: a native constructor is called by name through the host ABI, `31-native-functions.md` §5.9), **stable-sorts by priority ascending** (equal priority keeps list order) and emits one call each in `__cbc_lib_start`, after `__cbc_image_init` (so every constructor sees the initialized data image). Then it erases `llvm.global_ctors` **and** `llvm.global_dtors`, so that nothing lays them out as data. The CBC image has no `.init_array` entry per constructor: all of them run in `__cbc_lib_start`, which the wrap's `__cbc_embed_load` calls (§4.1).
+
+Destructors of C++ objects run in reverse order of successful registration, which is the reverse of construction completion; because the constructor itself calls `__cxa_atexit`, the registry's LIFO order gives exactly that. `llvm.global_dtors` is **not** run (§9): clang uses it for `__attribute__((destructor))` and `-fno-use-cxa-atexit`.
+
+### 5.3 The exit-handler registry (`crt-cbc.c`)
+
+```c
+struct __cbc_exit_handler { void (*fn)(void *); void *arg; void *dso; i32 live; };
+void *__dso_handle;                      // its address is the only dso value
+```
+
+* Storage: a static table of **64** entries (it covers libc++'s locale and iostream initialization), then a `malloc`/`realloc`-grown overflow array (16 entries, doubling). `__cxa_atexit(fn, arg, dso)` appends and returns 0, or −1 if the growth fails. `atexit(fn)` is `__cxa_atexit((void(*)(void*))fn, 0, &__dso_handle)` (a `void(void)` function called with an ignored argument is correct on both host ABIs).
+* `__cxa_finalize(dso)` walks the overflow array and then the fixed table **from the last entry to the first**, calling each live entry whose `dso` matches (`dso == NULL` matches all) and clearing its `live` flag before the call, so that every handler runs at most once and a second finalize is a no-op.
+* `__cbc_exit_handlers()` = `__cxa_finalize(&__dso_handle)`, then `fflush(NULL)`. The entry calls it after `__cbc_main` returns; the crt's `exit` calls it before `_exit`.
+* The registry is process-wide and single-handle: every registration made by the image uses the same `dso` (per-DSO handles are not implemented; `25-cbc-native-libraries.md` §3).
+* `thread_local` destructors: libc++abi's `__cxa_thread_atexit` fallback runs them from a pthread key destructor when the thread ends (§2.2, §2.4); the crt keeps no per-fiber list.
+
+### 5.4 Interaction with the link
+
+`__cxa_atexit` is a **definition** in the image, so passing the CBC destructor to it is a CBC-to-CBC call; nothing is a host callback. `lld/CBC/CBCGC.cpp` treats `llvm.global_ctors` entries as roots; the exit-handler family is kept visible in the wrap (§3.2). A native library that registers handlers with the host's `atexit` is unaffected.
+
+### 5.5 Tests
+
+| Test | What it checks |
+|---|---|
+| `cbc-stdlib-tests/cxx/static_init.cpp` | a namespace-scope constructor ran before `main` |
+| `cbc-stdlib-tests/cxx/atexit.cpp` | `atexit` registers; `__cbc_exit_handlers()` called from `main` runs the handler once |
+| `cbc-stdlib-tests/cxx/ctor-assoc-data.cpp` | a constructor tied to a template static data member (associated data) |
+| `cbc-stdlib-tests/cxx/iostream.cpp` | iostream's dynamic initializers and their `__cxa_atexit` destructors |
+| `cbc-stdlib-tests/cxx/thread_local.cpp`, `threads.cpp` | emulated TLS and its destructors, threads |
+
+## 6. Building the runtimes
+
+The runtimes are built with the just-built clang for the CBC flavour (`--target=<host triple> -fcbc`; `clang -c` of a CBC compile always yields bitcode, so every object and archive member is bitcode). They are **not** part of the host `LLVM_ENABLE_RUNTIMES` of the compiler build (`configure.sh` sets it empty), and nothing in this tree builds a host libc++ for the compiler itself.
+
+### 6.1 Scripts and outputs
+
+Only these scripts are to be used (run from the repository root):
+
+| Step | Command | Does |
+|---|---|---|
+| configure the compiler | `LLVM_ENABLE_ASSERTIONS=ON ./configure.sh release x86_64 aarch64` | clang + lld with the X86 and AArch64 backends and the experimental CBC target (`LLVM_EXPERIMENTAL_TARGETS_TO_BUILD=CBC`); `CBC_FLAVORS` (the flavours given) is passed on to the crt build (§1). List every flavour you will build; `aarch64` (Android) needs an NDK (`ANDROID_NDK_ROOT`, else the newest one under `$ANDROID_HOME/ndk`; API level `CBC_ANDROID_API`, default 23) |
+| build and install | `./build.sh release x86_64` / `./build.sh release aarch64` | builds and installs the compiler **and the crt**, runs `configure-runtimes.sh` once for the flavour, builds and installs compiler-rt builtins, libc++ and libc++abi, then checks that the required files exist (`clang`, `clang++`, `ld.lld`, `crt-cbc.bc`, `cbc_can_catch_stub.bc`, `unwind.h`, `__config_site`, `libc++.a`, `libc++abi.a`, `libclang_rt.builtins.a`, and `libcbc-main.a` for x86-64). Incremental; rerun it after changing compiler, lld, libc++/libc++abi or compiler-rt sources |
+| clean | `./clean-most.sh` | removes the install and runtime directories, not `build-release` |
+
+For `aarch64`, `build.sh` also builds the **native** Android AArch64 runtimes from the same tree with the fresh clang (`configure-native-runtimes.sh`: compiler-rt builtins, libunwind, libc++abi, libc++, inline namespace `__ndk1` as in the NDK), so that native products use the same compiler and library sources as the CBC runtimes; they install to `lib/aarch64-unknown-linux-android<API>`.
+
+Directories: `build-release` (compiler build), `build-install-release` (the prefix to use: `bin/clang`, `lib/cbc.<triple>`), `build-cbc-runtimes-<flavor>-release`, `build-native-runtimes-aarch64-release`. `debug` can replace `release` everywhere.
+
+Guard rails in `build.sh`: the generic libc++ headers install to `<prefix>/include/c++/v1`, shared with native libc++ builds, and the only option-dependent one is `__assertion_handler`; it must stay byte-identical to `libcxx/vendor/llvm/default_assertion_handler.in`, or CBC and native builds would silently disagree (the three `LIBCXX_HARDENING_*`/`ASSERTION_*` options are pinned for that reason). The CBC build must never install `libc++.a`/`libc++abi.a` into a native location (`lib/`, `lib/<triple>`): that would mean the install-directory overrides were lost.
+
+### 6.2 Configuration (`configure-runtimes.sh`)
+
+A separate `runtimes/` cmake (Ninja), `CMAKE_C(XX)_COMPILER_TARGET` = the host triple (x86-64: `x86_64-unknown-linux-gnu`; Android: `aarch64-linux-android<API>` with `CMAKE_SYSROOT` = the NDK sysroot), `CMAKE_C(XX)_FLAGS="-fcbc -Wno-cbc-unsupported"` (libc++ headers are `-I`, not `-isystem`, so the Sema warnings for `long double` and inline asm would flood and fail under `-Werror`), `CMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY`, `LLVM_ENABLE_RUNTIMES="compiler-rt;libcxx;libcxxabi"`, `LLVM_ENABLE_PER_TARGET_RUNTIME_DIR=ON` with every install directory overridden to the `cbc.<triple>` layout (§7).
+
+| Library | Options that matter |
+|---|---|
+| compiler-rt | `COMPILER_RT_DEFAULT_TARGET_ARCH=cbc`, builtins only (sanitizers, XRay, libFuzzer, profile, ctx-profile, MemProf, ORC, GWP-ASan off), `COMPILER_RT_BAREMETAL_BUILD=OFF`, `COMPILER_RT_EXCLUDE_ATOMIC_BUILTIN=OFF`, `COMPILER_RT_LIBATOMIC_USE_PTHREAD=OFF` |
+| libc++abi | `LIBCXXABI_USE_LLVM_UNWINDER=OFF` (the unwind entry points live in the crt, `14-libcxx.md` §3), `LIBCXXABI_USE_COMPILER_RT=ON`, **threads on**, static only, exceptions on, `NEW_DELETE_DEFINITIONS=ON` |
+| libc++ | static only, `CXX_ABI=libcxxabi`, **threads on** with the pthread API and the monotonic clock, exceptions, RTTI, filesystem, localization, unicode, wide characters, `random_device`, time-zone database; `ENABLE_NEW_DELETE_DEFINITIONS=OFF` (libc++abi has them); `LIBCXX_ENABLE_LONG_DOUBLE=OFF` (omits the fp80 operating symbols from the archive: bytecode cannot compute with them; the headers still declare them); `USE_COMPILER_RT=ON`, `HAS_ATOMIC_LIB=OFF`, no ABI linker script; hardening none, assertion handler = the default one |
+
+`14-libcxx.md` §9.1 specifies the configuration and the reasons (§1–§5 there: why the guest does not use a host C++ runtime).
+
+### 6.3 Source changes in the runtimes
+
+All guarded by `__CBC__`, or by a CBC target check in cmake (`CMAKE_CXX_COMPILER_TARGET MATCHES "^cbc"` or `-fcbc` in the flags, `libcxxabi/src/CMakeLists.txt`). The file lists and the reasons are in `14-libcxx.md` §2, §3, §6, §10. In short:
+
+* compiler-rt: the `cbc` source list (§2.3); `emutls.c` with the extra deallocation round; `udivmodti4.c` without the x86 asm; `COMPILER_RT_ALIAS` via the ELF alias attribute.
+* libc++abi: `cxa_personality.cpp` is not compiled; `cbc_eh_select.cpp` (landing-pad type matching) and `cbc_exception_storage.cpp` (EH globals in the FCB) replace it and `cxa_exception_storage.cpp`; `cxa_exception.cpp` calls `__cbc_eh_caught()` when an exception is caught; `cxa_thread_atexit.cpp` is compiled with the portable fallback.
+* libc++: headers only, for `long double` stream operators (`basic_ostream.h`, `__locale_dir/num.h`, `money.h`).
+
+### 6.4 Tests
+
+| Script | Covers |
+|---|---|
+| `cbc-stdlib-tests/run.sh` (x86-64; `PREFIX` defaults to `build-install-release`; needs `CANGJIE_HOME`, or `ENVSETUP` to source) | builds and runs each example of `c/` and `cxx/` and the GCC C torture `execute` and `ieee` tests at `-O0..-O3` as CBC PIE executables, `JOBS` in parallel (default 4); an example returns 0 when the library behaved as expected; a leading `// FLAGS:` comment adds flags; ends with the `qsort`-with-CBC-comparator case (§3.4) |
+| `ENGINE_LIB_DIR=<dir with the Android libcbcengine.so> ANDROID_SERIAL=<id> cbc-stdlib-tests/run-android.sh` (aarch64 device) | the same examples as CBC **shared libraries** called by a native driver (Android has no CBC executables), the standalone scenarios (`standalone/`: embedded library, remote CBC), native inputs, linker options; `TORTURE=1` adds the torture corpus, compared with `android/torture-expected-failures.txt` |
+| `cbc-stdlib-tests/abi-parity/run.sh`, `run-android.sh` | native ↔ CBC calls in every direction against the host C ABI (`parity_main.c`, `cbc_lib.c`) |
+| `cbc-stdlib-tests/check-bionic-symbols.sh` | the native symbols that the Android CBC runtimes reference but bionic does not export at the API level (expected: only compiler intrinsics) |
+| `cbc-stdlib-tests/remaining-issues.md` | open stdlib/torture issues (not a script) |
+
+The engine-port builds (`cbc-stdlib-tests/cjmp-engine/`) are described in `38-building-cjmp-engine-with-cbc.md`.
+
+## 7. Packaging
+
+```
+<prefix>/lib/clang/<ver>/lib/P/libclang_rt.builtins.a
+<prefix>/lib/P/    crt-cbc.bc  cbc_can_catch_stub.bc  libc++.a  libc++abi.a  native/libcbc-main.a (x86-64 only)
+<prefix>/include/c++/v1/        generic libc++ headers (shared with native builds)
+<prefix>/include/P/             unwind.h, bits/floatn.h (x86-64)
+<prefix>/include/P/c++/v1/      __config_site, module.modulemap
+P = cbc.x86_64-unknown-linux-gnu | cbc.aarch64-unknown-linux-android
+```
+
+`14-libcxx.md` §9.1 has the cmake variables that produce this layout.
+
+## 8. Debugging aids
+
+* `--cbc-emit=<file>` (with `--cbc`) also writes the CBC image to a file; `--cbc-save-native=<prefix>` writes the native part as `<prefix>.ll` and `<prefix>.o`; `--cbc-print-partition`, `--cbc-print-exports`, `--cbc-print-natives` and `--cbc-print-deferred-link` print which functions are native and why, which functions get a stub, the native symbol table and the deferred native link command; `-Rcbc-native` reports native functions, clones and native→bytecode calls (`24-lld-integration.md`, `31-native-functions.md` §7).
+* `llc` (`-mtriple` of the CBC target) prints CBC assembly for a bitcode file; the `llvm/test/CodeGen/CBC` tests are written that way. `llvm-objdump` and `llvm-readobj` have **no** CBC support (no CBC object-file class; the disassembler registered for the target is partial: `05-llvm-core-changes.md`).
+* The engine prints its own disassembly of the methods it prepares when its boolean option `cbc.dasm` is set (`cbc-engine/src/cbc/isa_disasm.cpp`; how engine options are supplied is engine-side, not re-verified here); that cross-checks the LLVM encoder.
+* Decoding a function-pointer value seen in a debugger: a CBC function's address is the address of its **stub in the host ELF's trampoline table** (section `.cbc.tramp`, 16 bytes per entry, `25` §-), so `nm`/`dladdr` on the host ELF name it; a native function's address is its real address.
+* `-mllvm -cbc-trace-calls` no longer exists.
+
+## 9. Open items and potential improvements
+
+| Item | Note |
+|---|---|
+| `llvm.global_dtors` is erased, not run (§5.2) | `__attribute__((destructor))` and `-fno-use-cxa-atexit` destructors never run. Fix: register each entry in the crt's table from `__cbc_lib_start` (priority order reversed); about 40 lines in `CBCSynthesizeEntry.cpp` plus a test (not re-verified by running a test; derived from the source) |
+| `_longjmp`, `siglongjmp`, `__longjmp_chk` have no CBC definition (§3.2) | calls to them resolve to the host functions, which cannot unwind CBC frames. Fix: `crt` aliases of `longjmp` (`siglongjmp` restores the signal mask natively first). Not re-verified how a call resolves today |
+| signal handlers in CBC code (§3.5) | no guard, no diagnostic. Options: re-add crt guards that forward only `SIG_DFL`/`SIG_IGN` and fail with `SIG_ERR`/`EINVAL` otherwise, plus a compile-time warning for a CBC function passed as a handler; or make asynchronous entry safe in the engine |
+| `exit()` ends in `_exit` (§4.4) | native `atexit` handlers and ELF destructors of the host do not run when CBC code calls `exit`; the crt could call the host `exit` after the handlers if the native symbol can be named without clashing with the crt's own `exit` |
+| per-DSO `__dso_handle` and shutdown of a DSO without `main` (§5.3, §4.4) | the registry is process-wide; a library unloaded with `dlclose` runs no CBC destructors. Design in `25-cbc-native-libraries.md` §3 |
+| `__cbc_args` reads at most 4095 bytes of `/proc/self/cmdline` (§4.3) | longer command lines are truncated; a loop with a growing buffer fixes it |
+| `emutls.c` storage is per OS thread (§2.2) | correct for CBC code running on OS threads; whether a Cangjie cjthread that migrates between OS threads sees consistent `thread_local` values is an engine/threads question (`14-libcxx.md` §8) |
+| separate code generation | Appendix A |
+
+## Appendix A — Postponed: separate compilation
+
+### A.1 Status and why it is postponed
+
+**Not implemented, not scheduled.** Every product is a whole-program link: `clang -c -fcbc` emits bitcode, `ld.lld --cbc` runs the whole-program pipeline (LTO partition, internalization, dead-code elimination, `CBCLowerGlobals`, code generation) once, and the result is wrapped into a host ELF (`24-lld-integration.md`). `CBCLowerGlobals` always runs in whole-program mode (the link sets the module flag `cbc-whole-program`; `llc` tests treat their single module as the whole program), and `clang -c` never produces CBC code. The cost of postponing is that every link runs the optimizer over the whole program, libc++ included. The benefit of a phase 2 would be fast links and non-bitcode CBC libraries; against it stand the costs of the design below: one extra `lea.s` and RT literal per function for every distinct external data symbol, one engine allocation per image, a new object format and a second linker path.
+
+The text below keeps the design so that a future start does not rediscover it. It was written when calls and function pointers still referenced a method table; today `call.c @name`, `ld.fnptr @name` and `ld.native` name their target through the **string pool** (a 5-byte padded ULEB patched by the file writer, `01` §5), so what is called `R_CBC_MREF_ULEB21` below is a *name* relocation of that width; images are still reached through **field references** (`lea.s @image`, `Data.image` is field reference 0).
+
+### A.2 Object format
+
+ELF relocatable objects with `e_machine = EM_CBC` (an unofficial value reserved locally) and these sections:
 
 | Section | Content |
 |---|---|
-| `.cbc.code.<sym>` | method bytecode with padded LEB operands for relocatable fields |
+| `.cbc.code.<sym>` | method bytecode with padded LEB operands for the relocatable fields |
 | `.cbc.meth.<sym>` | method header: frame info, masks, typed slots, signature term (as a string), EH regions and liveness positions as section-relative offsets |
-| `.cbc.image.self` | the object's **own image**: initialized bytes of all non-COMDAT, non-over-aligned data of the translation unit, laid out by the compiler (`07-ir-passes.md` §3.6); size, alignment (≤ 16) and the zero-initialized tail length in the section header |
-| `.cbc.image.aligned` | the object's over-aligned data (alignment > 16), laid out the same way; absent when there is none |
+| `.cbc.image.self` | the object's **own image**: initialized bytes of all non-COMDAT, non-over-aligned data of the translation unit, laid out by the compiler (A.4); size, alignment (≤ 16) and the zero-initialized tail length in the section header |
+| `.cbc.image.aligned` | the object's over-aligned data (alignment > 16), same layout; absent when there is none |
 | `.cbc.image.g.<group>` | one image per COMDAT group that contains data (vtables, typeinfo objects and names, template static data members, `inline` variables, guard variables), in an ELF `SHT_GROUP` with the group's signature |
 | `.rela.cbc.image.*` | data relocations (`R_CBC_ABS64`) inside the images |
 | `.symtab` | data symbols are defined **relative to their image section** (`st_shndx` = the image, `st_value` = offset in it); function symbols relative to their `.cbc.code` section |
 | `.cbc.fninfo` | per function: escapes? signature class string |
-| `.cbc.refs` | method/field reference descriptors (name, owner kind, signature string, AOT flag) |
-| `.cbc.notes` | per call site whose legality depends on whether the callee ends up native (§4.5): callee symbol, argument facts, source location |
+| `.cbc.refs` | method/field reference descriptors (name, owner kind, signature string, native flag) |
+| `.cbc.notes` | per call site whose legality depends on whether the callee ends up native: callee symbol, argument facts, source location. Needed only if a diagnostic requires facts about the call site at link time (today the only such check, `pthread_atfork`, looks at the final symbol) |
 
-### 4.2 Data images in phase 2
+LLVM changes: `EM_CBC` in `llvm/include/llvm/BinaryFormat/ELF.h` and `ELFRelocs/CBC.def` (`R_CBC_NONE`, `R_CBC_MREF_ULEB21`, `R_CBC_FREF_ULEB21` with an `IMAGEOF` flag bit, `R_CBC_STR_ULEB28`, `R_CBC_IMAGE_DISP`, `R_CBC_ABS64`); relocation names and `getArch()` → `Triple::cbc` in `lib/Object/ELF.cpp` and `ELFObjectFile.h`; the sections above in `lib/MC/MCObjectFileInfo.cpp` (`SHT_PROGBITS`, group sections via `getELFSection(..., GroupName, IsComdat)`); `lld/CBC` consumes the objects. The triple's object format stays `Triple::CBC`; the driver would select phase 2 (`-fno-lto` with `-c`) through `TargetOptions`, and `CBCTargetMachine` would then create the ELF object-file lowering and a `CBCELFObjectWriter` (a thin `MCELFObjectTargetWriter` with `EM_CBC`) instead of the `.cbc` writer (`05-llvm-core-changes.md` §4, `06-backend.md` §9).
 
-Phase 1 has exactly one data image for the whole program (`04-architecture.md` §6.1). A
-separately compiled object cannot use a program-wide layout, so in phase 2 **every image
-section of every object becomes one image of the program**:
+Pool indices are not final in an object, so every pool-index operand is emitted as a **padded** LEB of fixed width plus a fixup, and the instruction size stays known at encoding time:
 
-* image `k` of the program is the static field `$cbc.<prog>:Data.<k>.image` of the type
-  `$cbc.<prog>:Data.<k>`, of type `FST(VARRAY(size/8, U64))`; `k` is assigned by the
-  linker in input order (own images, then aligned images, then the surviving copy of each
-  COMDAT group in the order the groups are first seen);
-* one type per image, because `StaticsManager` allocates one block per type
-  (`01-cbc-platform-facts.md` §8): each image gets its own zero-filled, never-moving
-  allocation, aligned to 16, created when the first method referencing it is rewritten;
-* an over-aligned image (`.cbc.image.aligned`) uses base-pointer mode exactly as in phase 1:
-  it is `aligned_alloc`ed at startup and its address is stored in the primitive static
-  `$cbc.<prog>:Data.<k>.base`;
-* COMDAT deduplication drops the entire image of every discarded group copy (that is why
-  each group has its own image); a weak non-COMDAT definition that is overridden by a
-  strong one stays in its own image as unused bytes;
-* common symbols are rejected (`-fno-common` is the CBC default, `09-clang.md` §4.3).
-
-How code addresses data:
-
-| Reference from code to data symbol `g` | Instruction sequence | Relocations |
+| Fixup | Field | ELF relocation |
 |---|---|---|
-| `g` defined in this object's own image (or aligned image), not weak, not in a COMDAT group | `lea.s Rb, Rdead, @image(self)` (or `ld.static Rb, @base(aligned)`), displacement `off(g) + c` known to the compiler | `R_CBC_FREF_ULEB21` against the object's image section symbol |
-| anything else: `extern` declaration, weak definition, COMDAT member (even if defined in this object) | `lea.s Rb, Rdead, @imageof(g)`, displacement `off(g) + c` | `R_CBC_FREF_ULEB21` with the `IMAGEOF` variant against `g`, and `R_CBC_IMAGE_DISP` against `g` with addend `c` |
+| `fixup_cbc_mref` | padded ULEB: callee name of `call.c`, `ld.fnptr` (3 bytes with method tables, 5 bytes as a string-pool name) | `R_CBC_MREF_ULEB21` |
+| `fixup_cbc_fref` | 3-byte padded ULEB (field reference in `lea.s`/`ld.static`/atomics) against an image section symbol or a native data symbol | `R_CBC_FREF_ULEB21` |
+| `fixup_cbc_fref_imageof` | same field, `IMAGEOF` variant against data symbol `g` | `R_CBC_FREF_ULEB21` with the `IMAGEOF` flag in `r_info` |
+| `fixup_cbc_image_disp` | low nibble + 4-byte padded SLEB of a raw load/store displacement or `BinaryImm64` immediate (`addi` when the address is materialized rather than folded) | `R_CBC_IMAGE_DISP` |
+| `fixup_cbc_str` | 4-byte padded ULEB (`initstr` blob offset) | `R_CBC_STR_ULEB28` |
+| `FK_Data_8` in image sections | 8-byte pointer | `R_CBC_ABS64` |
 
-The `IMAGEOF` pair is resolved by the linker after symbol resolution and COMDAT selection:
+Branch displacements are intra-method and final in the object. The engine's LEB decoder accepts non-minimal encodings, so padded LEBs are valid in the final file and the linker never re-encodes or resizes code (the WebAssembly object format does the same: `R_WASM_*_LEB`, 5-byte padding). The paddings are chosen so that every final index fits (2^21 field references, 2^28 bytes of string pool per program). The `lo4` nibble of a displacement shares a byte with the load/store kind (or the left operand of `addi`), so `R_CBC_IMAGE_DISP` patches only that low nibble and the padded SLEB after it (`02-isa-encoding.md` §1); images are below 2^31 bytes, so four bytes always suffice. Function pointers need nothing phase-specific: a function's pointer is its stub address regardless of the rest of the program.
 
-* `g` resolves to CBC data in image `k` (direct mode): the field reference becomes
-  `$cbc.<prog>:Data.<k>.image` and the displacement `off(g) + c`;
-* `g` resolves to **native data** (`stdout`, `environ`): the field reference becomes the AOT
-  static-field reference of `g` (the same reference `LEA_NATIVE` produces in phase 1) and
-  the displacement is `c`. Both `LeaStatic` variants yield "the address of a static
-  location", so the instruction sequence does not depend on whether `g` is native, which
-  the compiler cannot know in phase 2;
-* `g` resolves to data in an image in base-pointer mode: `error: 'g' requires alignment
-  <a> > 16 and is referenced from another translation unit; this is not supported with
-  separate code generation — link with LTO`. The compiler keeps over-aligned data out of
-  the own image precisely so that only references to these few symbols are affected;
-* `g` resolves to a **function**: a data-style reference to a function symbol cannot occur
-  (function addresses are `ld.fnptr`, §4.3); the linker reports an internal error.
+### A.3 Data: one image per object and per COMDAT group
 
-Each distinct `@image(...)`/`@imageof(g)` used in a method costs one `lea.s` and one RT
-literal (rematerializable, `06-backend.md` §4.3). Code that touches many distinct external
-symbols therefore pays more than in phase 1, where one base serves all globals.
+A program-wide image needs a program-wide layout, which a separately compiled object cannot have. Giving every global its own static was considered and rejected: each distinct global used by a function would cost one `lea.s` and one RT literal (against the 4 096-literal budget), every pointer between globals would need a run-time relocation, and alignment above 8 would be lost for all but the first record of a type. The chosen granularity:
 
-### 4.3 Relocations
+* **Own image per object**: all data of a translation unit that is neither in a COMDAT group nor over-aligned (> 16), laid out by the compiler with the algorithm of `07-ir-passes.md` §3.2. Inside the object, code reaches it as in a whole-program link: one base per function, displacements folded into raw loads and stores, offsets final at compile time.
+* **One image per COMDAT group**, so that the linker discards duplicate copies whole, as an ELF linker discards section groups.
+* **One aligned image per object** for alignment > 16, in base-pointer mode (`aligned_alloc`ed at start-up, its address stored in the primitive static `$cbc.<prog>:Data.<k>.base`).
+* **Final program**: image `k` is the static field `$cbc.<prog>:Data.<k>.image` of type `$cbc.<prog>:Data.<k>`, of type `FST(VARRAY(size/8, U64))`; `k` is assigned by the linker in input order (own images, then aligned images, then the surviving copy of each COMDAT group in the order first seen). One type per image, because `StaticsManager` allocates one block per type (`01-cbc-platform-facts.md` §8): each image gets its own zero-filled, never-moving, 16-byte-aligned allocation, created when the first method referencing it is rewritten.
+* COMDAT deduplication drops the entire image of every discarded copy. A weak non-COMDAT definition overridden by a strong one stays in its image as unused bytes. Common symbols are an error (`-fno-common` is the CBC default, `09-clang.md` §4.1).
+* **Restriction**: data with alignment > 16 referenced from another object is a link error (`'g' requires alignment <a> > 16 and is referenced from another translation unit; this is not supported with separate code generation — link with LTO`); the compiler keeps over-aligned data out of the own image precisely so that only references to these few symbols are affected.
 
-| Relocation | Field | Linker action |
+How code addresses a data symbol `g`:
+
+| Reference | Instruction sequence | Relocations |
 |---|---|---|
-| `R_CBC_MREF_ULEB21` | 3-byte padded ULEB in `call` | patch with the final method-ref index |
-| `R_CBC_FREF_ULEB21` | 3-byte padded ULEB in `lea.s`/`ld.static`/atomics | final field-ref index: of the named image section, or (`IMAGEOF` variant) of the image or native static holding the resolved symbol (§4.2) |
-| `R_CBC_STR_ULEB28` | 4-byte padded ULEB in `initstr` | final string-pool offset |
-| `R_CBC_IMAGE_DISP` | 4-byte padded SLEB high part (+ low nibble) of a raw load/store displacement or of a `BinaryImm64` immediate (`addi` when the address is materialized rather than folded) | `off(sym) + addend` within the symbol's image; `addend` for native data |
-| `R_CBC_MREF_ULEB21` on `ld.fnptr` | 3-byte padded ULEB in `ld.fnptr` | final method-ref index (the same relocation as for `call`; a function address in code is just a method reference) |
-| `R_CBC_ABS64` (data, inside an image) | 8 bytes | becomes an image relocation (§4.4), chosen by the kind of the target symbol |
+| `g` in this object's own image (or aligned image), not weak, not in a COMDAT group | `lea.s Rb, Rdead, @image(self)` (or `ld.static Rb, @base(aligned)`); displacement `off(g) + c` known to the compiler | `R_CBC_FREF_ULEB21` against the object's image section symbol |
+| anything else: `extern` declaration, weak definition, COMDAT member (even if defined here: another object's copy may survive) | `lea.s Rb, Rdead, @imageof(g)`; displacement `off(g) + c` | `R_CBC_FREF_ULEB21` (`IMAGEOF`) against `g`, and `R_CBC_IMAGE_DISP` against `g` with addend `c` |
 
-Function pointers need nothing phase-specific: objects use `ld.fnptr` for function
-addresses and `call.indirect` for indirect calls, exactly like whole-program code, because
-a function's pointer is its engine descriptor regardless of the rest of the program.
+The `IMAGEOF` pair is resolved after symbol resolution and COMDAT selection:
 
-The engine's LEB decoder accepts non-minimal encodings (it simply reads continuation bits),
-so padded LEBs are valid in the final file and the linker never re-encodes or resizes code
-(the WebAssembly object format uses the same technique: `R_WASM_*_LEB` with 5-byte padding).
-Branch displacements are intra-method and already final in the object.
+* `g` in CBC image `k` (direct mode): the field reference becomes `$cbc.<prog>:Data.<k>.image`, the displacement `off(g) + c`;
+* `g` is **native data** (`stdout`, `environ`): the field reference becomes the native static-field reference of `g` (what `LEA_NATIVE` produces in a whole-program link) and the displacement `c`. Both variants yield "the address of a static location", so the code sequence is the same whether or not `g` is native, which the compiler cannot know;
+* `g` in a base-pointer image: the error above;
+* `g` is a function: internal error (function addresses are `ld.fnptr`).
 
-The `lo4` nibble of a displacement shares a byte with the load/store kind (or the left
-operand of `addi`), so `R_CBC_IMAGE_DISP` patches only the low nibble of that byte and the
-padded SLEB that follows (`02-isa-encoding.md` §1). Images are smaller than 2^31 bytes, so
-the padded 4-byte SLEB always suffices.
+Each distinct `@image`/`@imageof(g)` used in a method costs one `lea.s` and one RT literal (rematerializable). Code that touches many distinct external symbols pays more than in a whole-program link, where one base serves all globals.
 
-### 4.4 What the linker synthesizes
+### A.4 Compiler side
 
-The entry method (including the `ld.fnptr @native(abort)` engine probe) and image
-initialization, generated directly as CBC bytecode from templates. This is the work done
-by IR passes in phase 1, moved into `lld/CBC`.
+**Module-local `CBCLowerGlobals`** (`07-ir-passes.md` §3), selected by the absence of the module flag `cbc-whole-program` (set by the link today):
 
-Image initialization in phase 2, `__cbc_image_init` and its chunks:
+1. Classification:
 
-1. **One blob for all images.** The initialized bytes of every surviving image are
-   concatenated (each padded to 8) into a single string-pool blob `B`; one `InitString`
-   gives its address. For each image `k` with initialized bytes: `lea.s` (or `ld.static`
-   of the base for an aligned image), then a native `memcpy(image_k, B + start_k,
-   len_k)`. Images whose initialized part is smaller than 64 bytes get constant stores
-   instead of a `memcpy`.
-2. **Relocations**, after all copies (every image already holds its blob bytes, which
-   contain `off(target) + addend` or the addend). For an `R_CBC_ABS64` at offset `o` of
-   image `i` against symbol `S` + `a`:
+   | Global | Placement |
+   |---|---|
+   | definition, not in a COMDAT, alignment ≤ 16, strong | **own image** (`.cbc.image.self`) |
+   | definition, not in a COMDAT, alignment > 16 | **aligned image** (`.cbc.image.aligned`), base-pointer mode |
+   | definition in COMDAT group `G` (`linkonce_odr`, `weak_odr`, `comdat any`) | **group image** `.cbc.image.g.<G>`; a group with several globals keeps them together |
+   | weak definition outside a COMDAT | own image, but every reference uses the `IMAGEOF` path (a strong definition elsewhere may prevail) |
+   | declaration | no placement; references use `IMAGEOF` |
+   | common symbol | error `common symbols are not supported on CBC; compile with -fno-common` |
+
+2. Uses: own-image globals that cannot be overridden: `llvm.cbc.image.base(i32 n)` (0 = own image, 1 = aligned image, `2 + g` = the `g`-th group image of the module) plus the constant offset, as in a whole-program link. All other uses (declarations, weak definitions, every COMDAT member, also one defined in this module: the group is selected as a whole, not per pair) become `llvm.cbc.image.addr.of(ptr @g)` plus the constant offset `c`. That intrinsic keeps `@g` as an operand, so these globals are **not** erased: declarations stay declarations, definitions stay definitions with their placement recorded in `!cbc.image.placement`.
+3. Initializers are serialized per image as in a whole-program link, but pointer-valued constants become object-file relocations (`R_CBC_ABS64 sym + addend`), because the target image is known only after linking. The pass does **not** generate `__cbc_image_init`; the linker synthesizes it (A.6).
+
+**Backend** (`06-backend.md` §4.4, §6.6): `LEA_IMAGE` would get an image-number operand `(ins i32imm:$img)` (0 = the whole program's image today; in module-local mode the module's own, aligned or group image). `LEA_IMAGEOF (outs GPR:$d, GPR:$baseref), (ins cbcdatasym:$g)` gives the base of "the image holding `g`" (or `g`'s native static); the address of `g + c` is that base plus the displacement operand `IMGOFF(g) + c`, an `MO_CBC_IMGOFF` target-global-address operand. `SelectAddrRegImm` folds it into the displacement of raw loads and stores like a constant; when the address itself is needed it is materialized as `ADDI64ri $d, $base, IMGOFF(g) + c`. `LEA_IMAGEOF` is rematerializable like `LEA_IMAGE`; two uses of the same `g` share one base, uses of different external symbols do not. `llvm.cbc.image.addr.of(ptr @g) → i64` (`readnone`, module-local mode only) selects to `LEA_IMAGEOF Rb, Rdead, @g` with `IMGOFF(g)` folded into the user's displacement.
+
+**Native-library rules.** A separately compiled object does not know which undefined functions are native. Today that distinction needs no compile-time knowledge (calls to declarations are by-name C calls resolved by the link, §3.1), so phase 2 would add nothing for it beyond the Level-2 classifier, which already runs in `clang -c` as well as in lld (`CBCUnsupported.h`), and the `pthread_atfork` check on the final symbol.
+
+### A.5 What the linker synthesizes
+
+The entry functions (`__cbc_lib_start`, `__cbc_entry`; §4.1) and image initialization, generated as bytecode from templates; in a whole-program link these come from IR passes (`07-ir-passes.md` §4, §3.3–§3.5).
+
+`__cbc_image_init` and its chunks:
+
+1. **One blob for all images**: the initialized bytes of every surviving image, each padded to 8, concatenated into one string-pool blob `B` (one `InitString` gives its address). For each image `k` with initialized bytes: `lea.s` (or `ld.static` of the base for an aligned image), then a native `memcpy(image_k, B + start_k, len_k)`; images whose initialized part is under 64 bytes get constant stores instead.
+2. **Relocations**, after all copies (every image already holds its blob bytes, which contain `off(target) + addend` or just the addend). For an `R_CBC_ABS64` at offset `o` of image `i` against symbol `S` + `a`:
 
    | `S` resolves to | Image relocation | Applied by |
    |---|---|---|
-   | CBC data in image `j` | `IMAGE_ABS64(i, o → j)` | relative lists, one per pair `(i, j)`: `__cbc_apply_image_relocs(image_i, offsets, n, base_j)` adds `base_j` to every listed slot. Phase 1 is the special case `i = j`. |
-   | CBC function | `FNPTR64` | straight-line `ld.fnptr Rx, @S` + `st.raw.64 Rx, [image_i + o]` |
-   | native function | `NATIVE_FNPTR64` | straight-line `ld.fnptr Rx, @aot(S)` (+ `addi a`) + store |
-   | native data | `NATIVE_ABS64` | straight-line `lea.s Rx, Rdead, @aot(S)` (+ `addi a`) + store |
+   | CBC data in image `j` | `IMAGE_ABS64(i, o → j)` | relative lists, one per pair `(i, j)`: `__cbc_apply_image_relocs(image_i, offsets, n, base_j)` adds `base_j` to every listed slot (the whole-program case is `i = j`) |
+   | CBC function | `FNPTR64` | straight-line `ld.fnptr Rx, @S` + `st.raw.64 Rx, [image_i + o]` (or the chain encoding of `07-ir-passes.md`) |
+   | native function | `NATIVE_FNPTR64` | straight-line `ld.native`/`ld.fnptr` of the native symbol (+ `addi a`) + store |
+   | native data | `NATIVE_ABS64` | straight-line `lea.s Rx, Rdead, @native(S)` (+ `addi a`) + store |
 
-   The relative lists of all pairs are one blob `R` of `(u32 offset)` runs. Straight-line
-   relocations are split into functions `__cbc_image_init.<n>` of at most 1 000
-   relocations each (literal budget, `07-ir-passes.md` §3.5).
-3. **Base-pointer images** are allocated (`aligned_alloc`, zero-filled) and their base
-   statics written before step 1.
+   The relative lists of all pairs are one blob `R` of `(u32 offset)` runs. Straight-line relocations are split into `__cbc_image_init.<n>` functions of at most 1 000 relocations each (the RT literal budget, `07-ir-passes.md` §5.1).
+3. **Base-pointer images** are allocated (`aligned_alloc`, zero-filled) and their base statics written **before** step 1.
 
-The relocation targets may live in any image because every image's address is a
-rewrite-time constant available through its own field reference; there is no ordering
-constraint between images.
+Relocation targets may live in any image, because every image's address is a rewrite-time constant available through its own field reference: there is no ordering constraint between images.
 
-### 4.5 Native-library rules in phase 2
+### A.6 Worked example
 
-In phase 1 `CBCNativeCallLegalizer` knows which callees are native. A separately compiled
-object does not: an undefined function may be defined by another object or be native.
-The rules of §5.4 and §5.5 are therefore split between compiler and linker:
-
-* **Transformations** (`long double` renames, `div` family expansion, address wrappers,
-  §5.4) are applied by the compiler to calls of **declarations** whose names are C library
-  names in `CBCNativeLibc.def`. These names are reserved identifiers (C17 7.1.3), so a
-  program cannot portably define them itself. If the linker finds a CBC **definition** of a
-  name that the compiler transformed calls to (it is listed in `.cbc.notes`), it reports
-  `error: 'ldiv' is a C library function and was compiled as the native one; defining it
-  in CBC code requires LTO`.
-* **Unsupported functions** (§5.5) are checked by the linker after `--gc-sections`: every
-  remaining reference to a symbol of the unsupported list that resolves to a native
-  library is an error, with the referencing function and the source location from
-  `.cbc.notes`. A CBC definition of such a name (the program brings its own `qsort`) is an
-  ordinary CBC function and is accepted.
-* **Function pointers passed to native code** (§5.6): the compiler records in `.cbc.notes`
-  every call to a declaration that passes a function-pointer-typed argument, classified as
-  "the address of function symbol `f`" / "null" / "unknown". Once the callee resolves to a
-  native symbol, the linker reports an error for the first kind when `f` resolves to a CBC
-  function (nothing when `f` is native), nothing for null, and a warning for unknown.
-
-## 5. The C library: native libc, a minimal runtime, and compiler rules
-
-### 5.1 Principle
-
-* **Native libc implements the C library.** Every libc function the program calls is the
-  host's native function, reached by an AOT direct call (`04-architecture.md` §8.1). There
-  is no overlay archive that shadows libc with CBC re-implementations.
-* **Callback-taking libc functions are unsupported.** Native code calling CBC code is out of
-  scope (`13-engine-changes.md` §8), and the toolchain does not re-implement such functions
-  in CBC. They are rejected at link time (§5.5) instead of failing at run time. A program
-  that needs one brings its own C implementation (for example musl's `qsort.c`); it is
-  then ordinary CBC code.
-* **Exactly one exception**: the exit-handler family (`exit`, `atexit`, `__cxa_atexit`, …).
-  Its handlers are called by CBC code (the CBC `exit`), never by native code, so it does not
-  need native→CBC calls; and C++ static and `thread_local` destructors, which clang
-  registers with `__cxa_atexit`/`__cxa_thread_atexit`, cannot work without it. It lives in
-  `crt-cbc.bc` (§5.2).
-* **Other native signature problems** (two-register results, `long double`, floating-point
-  variadic arguments) are solved at compile time by the rules of §5.4, or rejected.
-* **One table drives everything**: `llvm/lib/Target/CBC/CBCNativeLibc.def`, read by
-  `CBCNativeCallLegalizer` (phase 1, `07-ir-passes.md` §6), by the phase-2 compiler and
-  linker (§4.5), and by `TargetLibraryInfo` (`05-llvm-core-changes.md` §10).
-
-### 5.2 What the CBC runtime libraries define
-
-The only libc-named symbols with CBC definitions:
-
-| Symbols | Library | Behaviour |
-|---|---|---|
-| `exit`, `atexit`, `at_quick_exit`, `quick_exit`, `on_exit`, `__cxa_atexit`, `__cxa_finalize`, `__cxa_thread_atexit`, `__cxa_thread_atexit_impl`, `__dso_handle` (data) | `crt-cbc.bc` | handler lists in the image (fixed table of 64 entries, then `malloc`-grown); `exit(s)` runs `__cbc_exit_handlers()` (§6.1) and then native `exit(s)`; `quick_exit` runs the `at_quick_exit` list and then native `_exit`; `__cxa_thread_atexit*` record per-fiber destructors in the FCB, run when the fiber's entry returns or `exit` is called; `__cxa_finalize(dso)` runs the handlers registered with that `dso` (only `&__dso_handle` exists) |
-| `signal`, `bsd_signal`, `sysv_signal`, `__sysv_signal`, `sigset`, `sigaction` | `crt-cbc.bc` | **guards**, not implementations: if the new handler value is `SIG_DFL` or `SIG_IGN` (for `sigset` also `SIG_HOLD`), forward to the native function unchanged; any other value (which can only be a CBC function pointer, or a native handler being re-installed) fails: `signal`-style functions return `SIG_ERR` with `errno = EINVAL`, `sigaction` returns −1 with `errno = EINVAL`. For `sigaction` the checked value is the `sa_handler`/`sa_sigaction` union of `*act` (when `act != NULL`), independent of `SA_SIGINFO`. Querying (`act == NULL`) always forwards. No message is printed at run time; the compile-time warning is in §5.6 |
-| `longjmp`, `_longjmp`, `siglongjmp`, `__longjmp_chk` | `crt-cbc.bc` | the marker-exception implementation (`08-exceptions-and-sjlj.md` §8.4); `siglongjmp` restores the signal mask natively first |
-| `setjmp`, `_setjmp`, `sigsetjmp`, `__sigsetjmp` | **none** | direct calls are lowered by `CBCLowerSjLj`; taking the address of one is a compile-time error (`08-exceptions-and-sjlj.md` §8.5) |
-| `__cbc_*` helpers (`__cbc_fcb`, `__cbc_args`, `__cbc_apply_image_relocs`, `__cbc_raise`, …), `__emutls_get_address`, `__cxa_get_globals` | `crt-cbc.bc`, except `__cxa_get_globals` and `__cbc_can_catch` which are libc++abi | runtime internals, not libc entry points |
-
-Why the guards are needed although handler installation is unsupported: the handler often
-reaches `sigaction` inside a `struct sigaction`, where no compile-time rule can see it, and
-`signal(SIGPIPE, SIG_IGN)` / `sigaction` with `SIG_IGN` are common and must keep working.
-Without the guard, a descriptor address would be installed as a real signal handler and
-the process would crash (on the non-executable descriptor page) as soon as the signal
-arrives.
-
-Known limitation of the guards: a program that saves a *native* handler installed by a
-native library (`old = signal(SIGINT, SIG_IGN)`) and re-installs it (`signal(SIGINT, old)`)
-gets `SIG_ERR`, because the guard accepts only `SIG_DFL`/`SIG_IGN`. The native handler then
-stays replaced by `SIG_IGN`. (C code cannot ask the engine whether a value is a descriptor,
-so the guard does not try to tell native handlers apart.)
-
-### 5.3 Fiber control block and TLS
-
-* `__cbc_fcb()` is `always_inline` and returns `llvm.cbc.fcb()`, which is `ld.fcb`
-  (`04-architecture.md` §5.7). The engine allocated the block when the fiber started.
-* `__emutls_get_address(struct __emutls_control *c)`: index lazily assigned with an atomic
-  counter; `fcb->tls_blocks` grown with `realloc`; the block is `aligned_alloc(c->align,
-  c->size)` initialized from `c->value` or zeroed.
-* `__cxa_get_globals()` → `&__cbc_fcb()->cxa_globals`.
-
-### 5.4 Compile-time rules for native libc calls (`CBCNativeLibc.def`)
-
-The table has one macro per rule kind:
+Two translation units compiled separately:
 
 ```cpp
-// llvm/lib/Target/CBC/CBCNativeLibc.def
-CBC_LIBC_RENAME(sinl, sin)                 // long double = double on CBC
-CBC_LIBC_RENAME(strtold, strtod)
-CBC_LIBC_EXPAND_DIV(ldiv, 64)              // two-register result, expanded inline
-CBC_LIBC_VARIANT(printf, vprintf, 1)       // only for &printf: the CBC wrapper calls vprintf
-CBC_LIBC_GUARDED(signal, 1)                // defined by crt as a guard; handler = arg 1
-CBC_LIBC_CRT(atexit)                       // defined by crt-cbc
-CBC_LIBC_UNSUPPORTED(qsort, Callback, "comparator is called by native code")
+// a.cpp
+int counter = 5;                                // own image of a.o
+inline int &shared() { static int s = 7; return s; }   // s: COMDAT group of shared()
+int *pick();
+int bump() { ++counter; return ++shared() + *pick(); }
+
+// b.cpp
+extern int counter;                              // defined in a.o
+inline int &shared() { static int s = 7; return s; }
+int *table[] = { &counter };                     // own image of b.o, pointer into a.o's image
+int *pick() { ++shared(); return table[0]; }
 ```
 
-`CBCNativeCallLegalizer` applies the rules to every call to, and every address use of, a
-**native** function (phase 1: a declaration left after linking; phase 2: §4.5), in this
-order:
+Placement by the module-local `CBCLowerGlobals`:
 
-1. **Unsupported** (§5.5): error, with the referencing function and the debug location of
-   the use if the input has any (`-g`, `-gline-tables-only`, `-gmlt`; the engine has no
-   line tables, but the LLVM metadata survives until this pass).
-2. **`long double` renames.** Clang marks every function declaration whose prototype
-   contains `long double`, `long double *` or `_Complex long double` with the function
-   attribute `"cbc-long-double"` (`09-clang.md` §3.4). For such a native callee:
-   * if the table has `CBC_LIBC_RENAME(name, target)`, the call (or address use) is
-     redirected to `target`. This is exact because on CBC `long double` *is* `double`:
-     the IR types already match the `double` function, only the native symbol differs;
-   * otherwise: error `native function 'foo' has 'long double' in its prototype; on CBC
-     long double is double and does not match the native ABI`.
+| Object | Image section | Contents |
+|---|---|---|
+| `a.o` | `.cbc.image.self` | `counter` at 0 (initial bytes `05 00 00 00`) |
+| `a.o` | `.cbc.image.g._ZZ6sharedvE1s` | `_ZZ6sharedvE1s` (`s`) at 0, initial `07 00 00 00`; in the COMDAT group of `shared()` |
+| `b.o` | `.cbc.image.self` | `table` at 0: 8 bytes `00…`, relocation `R_CBC_ABS64 counter + 0` |
+| `b.o` | `.cbc.image.g._ZZ6sharedvE1s` | its own copy of `s` |
 
-   The rename list is generated from the glibc symbol lists: every `<f>l` in libm whose
-   `double` counterpart `<f>` has the same parameter structure (`acosl` … `y1l`,
-   `frexpl → frexp`, `ldexpl → ldexp`, `modfl → modf`, `remquol → remquo`,
-   `sincosl → sincos`, `lgammal_r → lgamma_r`, `nanl → nan`, `nexttowardl → nextafter`,
-   `nexttoward → nextafter`), plus `strtold → strtod`, `wcstold → wcstod`,
-   `strtold_l → strtod_l`, `wcstold_l → wcstod_l`, `strfroml → strfromd`,
-   `qecvt → ecvt`, `qfcvt → fcvt`, `qgcvt → gcvt`, `qecvt_r → ecvt_r`,
-   `qfcvt_r → fcvt_r`, and the classification helpers glibc macros may call
-   (`__finitel → __finite`, `__isinfl → __isinf`, `__isnanl → __isnan`,
-   `__signbitl → __signbit`, `__fpclassifyl → __fpclassify`,
-   `__issignalingl → __issignaling`, `__iseqsigl → __iseqsig`). `nexttowardf(float,
-   long double)` has no exact `double` counterpart and is left to the error.
-3. **`div` family expansion.** `div`, `ldiv`, `lldiv`, `imaxdiv` (and only when the
-   declaration has the expected prototype: two integer parameters of the right width) are
-   replaced inline: `q = sdiv a, b`, `r = srem a, b`; the result is built by storing
-   `{q, r}` into a temporary of the C struct layout and loading the call's IR return type
-   from it (whatever coercion clang chose: `i64` for `div_t` on both hosts, `{i64, i64}`
-   on x86-64 and `[2 x i64]` on AArch64 for `ldiv_t`). SROA removes the temporary.
-   Division by zero and `INT_MIN / -1` are undefined in C, as natively. `ldiv`, `lldiv`
-   and `imaxdiv` return two registers and could not be called natively; `div` could, but
-   the inline form is cheaper than any call.
-4. **Two-register results** left after rules 2 and 3 (for example `_Complex double`
-   functions such as `csqrt`, `cexp`, `cpow`; AArch64 `_Complex float` functions, which
-   return an HFA in `s0`/`s1`; any third-party function returning a 16-byte struct in
-   registers): error `native function 'csqrt' returns its value in two registers; the
-   CBC engine returns only one`. Functions returning one register work natively, including
-   `cabs`, `carg`, and on x86-64 `_Complex float` functions (packed into `xmm0`).
-   `creal`, `cimag`, `conj` are clang builtins and are inlined.
-5. **Floating-point variadic arguments: no rule.** E7 makes the engine set `al = 8`
-   before every native call (`13-engine-changes.md` §10), so `printf("%d %f", i, d)` is a
-   plain native variadic call with `d` in `xmm0`, exactly as a native compiler emits it.
-   `CBC_LIBC_VARIANT` entries are used only when the *address* of a native variadic
-   function is taken: the address is replaced by a CBC wrapper that calls the `v*` variant
-   (`07-ir-passes.md` §4 step 1), because CBC indirect variadic calls use the buffer
-   convention. Without a `v*` variant, taking the address is an error.
-6. **Function-pointer arguments** (§5.6).
-
-Guarded and crt-defined names (`CBC_LIBC_GUARDED`, `CBC_LIBC_CRT`) are CBC functions, not
-native ones, so rules 1–6 do not apply to calls to them; the legalizer only emits the
-signal-handler warning of §5.6.
-
-`TargetLibraryInfo` (`05-llvm-core-changes.md` §10) marks every unsupported name and every
-renamed `long double` name unavailable, so no optimization creates new calls to them.
-
-### 5.5 Unsupported functions
-
-A reference that remains after LTO (phase 1) or after `--gc-sections` (phase 2) to any of
-these names, resolving to a native library, is a link error for **standalone `.cbc` emit**:
-`error: 'qsort' is not supported on CBC: its comparator would be called by native code
-(referenced from 'sort_entries' at util.c:42)`.
-
-**Native shared libraries** (`-fcbc -shared`, `25b`): every CBC method gets an N2C stub, so
-callback-taking libc (`qsort`, `qsort_r`, `bsearch`, `lfind`/`lsearch`, `tsearch*`,
-`ftw*`, `pthread_create`, `pthread_once`) and passing CBC function pointers to native
-code are **allowed**. Still rejected: `pthread_atfork` (fork, not attach) and
-`signal`/`sigaction` CBC handlers (async — existing crt guard).
-
-| Group | Functions | Reason | What to use instead |
-|---|---|---|---|
-| sorting and searching | `qsort`, `qsort_r`, `bsearch`, `lfind`, `lsearch`, `tsearch`, `tfind`, `tdelete`, `twalk`, `twalk_r`, `tdestroy` | comparator/action callback | `.cbc`: `std::sort` / own C impl. Shared library: native `qsort` with CBC comparator OK |
-| file-tree walking | `ftw`, `nftw`, `ftw64`, `nftw64` | per-entry callback | `.cbc`: `opendir`/`readdir`. Shared library: OK via N2C |
-| threads and once-initialization | `pthread_create`, `pthread_once`, `pthread_atfork`, `call_once`, `thrd_create`, `__pthread_register_cancel`, `_pthread_cleanup_push`, `_pthread_cleanup_push_defer` (what `pthread_cleanup_push` expands to) | start routine / init routine / cleanup handler | Shared library: `pthread_create`/`pthread_once` OK; `pthread_atfork` still unsupported |
-| thread-specific data | `pthread_key_create`, `pthread_key_delete`, `pthread_getspecific`, `pthread_setspecific`, `tss_create`, `tss_delete`, `tss_get`, `tss_set` | destructor callback; and native per-OS-thread storage is wrong for a fiber the scheduler may move between OS threads | `thread_local`/`_Thread_local` (emulated TLS on the fiber control block, §5.3) |
-| custom streams and hooks | `fopencookie`, `funopen`, `register_printf_function`, `register_printf_specifier`, `register_printf_modifier`, `register_printf_type`, `argp_parse`, `dl_iterate_phdr`, `ssignal`, `sigvec` | callbacks | — |
-| execution contexts | `getcontext`, `setcontext`, `makecontext`, `swapcontext`, `vfork` | operate on the native stack and control flow | — |
-| process startup | `__libc_start_main` | the entry is the CBC entry method | — |
-
-Functions whose callback parameter is **optional** stay supported natively, provided no
-CBC function is passed (§5.6): `glob`/`glob64` (`errfunc`), `scandir`, `scandirat`,
-`scandir64`, `scandirat64` (`filter`, `compar` — note that `alphasort`/`versionsort` are
-native functions and may be passed), `_obstack_begin`/`_obstack_begin_1` (the allocation
-functions are normally native `malloc`/`free`). Functions taking struct-borne callbacks
-that no rule can see — `timer_create`, `mq_notify`, `aio_*`, `lio_listio`,
-`getaddrinfo_a` with `SIGEV_THREAD` notification — are supported only with
-`SIGEV_NONE`/`SIGEV_SIGNAL`; `SIGEV_THREAD` with a CBC function is undefined behaviour for
-this toolchain and is not diagnosed.
-
-A program that **defines** one of these names itself (in phase 1, or in phase 2 for names
-that the compiler does not transform) gets its own CBC function; the rule applies only to
-references that resolve to native libraries.
-
-### 5.6 Function pointers passed to native code
-
-Clang adds the call attribute `"cbc-fnptr-args"="i,j"` listing the parameters whose
-declared type is a pointer to function (`09-clang.md` §3.4). For each such argument of a
-call to a native function, the legalizer classifies the value by looking through casts,
-`select` and `phi`:
-
-| Argument value | Result |
-|---|---|
-| a CBC function (`ptr @f` of a defined function, including compiler-generated wrappers), or a `select`/`phi` that may be one | **`.cbc` emit**: **error**. **Native shared library**: accepted (N2C stub; CBC `call.indirect` of `&foo` is I2I via `FunctionDescriptors::Lookup`) |
-| null, or a native function | accepted |
-| unknown (loaded from memory, a parameter, a call result) | warning `-Wcbc-native-fnptr` (on by default): `function pointer passed to native function 'foo' may be a CBC function` |
-
-Arguments whose parameter type is not a function pointer (`void *` context arguments,
-`printf("%p", f)`) are not diagnosed: native code may legitimately store or print a
-function address without calling it.
-
-For the crt **signal guards**, the same classification gives a warning instead of an error
-(`-Wcbc-signal-handler`: `signal handlers are not supported on CBC; this call fails with
-SIG_ERR/EINVAL at run time`), because the guarded call is well defined: it fails and the
-program continues. This keeps programs that install an optional `SIGINT` handler (the Lua
-and SQLite shells, for example) working without a handler.
-
-Diagnostics outside the legalizer:
-
-* **`%L` floating conversions** in a constant `printf`/`scanf`-family format string are a
-  clang error (`09-clang.md` §2): native `printf` would read a 16-byte `long double`, and
-  native `scanf` would write one into an 8-byte `double`.
-* **`setjmp` address taken**: compile-time error (`08-exceptions-and-sjlj.md` §8.5).
-
-### 5.7 Consequences for programs and test suites
-
-* Everything that does not involve callbacks works natively and unchanged: stdio, strings,
-  memory, time, files, sockets, `dlopen`/`dlsym` (a native function pointer from `dlsym`
-  is called through `call.indirect`), locale functions, `getopt`, `hsearch`, `iconv`.
-* C++ is barely affected: `std::sort` and the other algorithms are templates compiled as
-  CBC; libc++ and libc++abi are built with threads off (§7) and never call
-  `pthread_once`/`pthread_key_*`; static destructors use the crt `__cxa_atexit`;
-  `std::signal` reaches the guards.
-* C programs calling `qsort`/`bsearch` must be ported: either replace the call or compile
-  a C implementation into the program.
-* Test suites: the end-to-end harness (`11-testing-and-roadmap.md` §2.5) records the
-  link-time "not supported on CBC" error as **UNSUPPORTED**, not FAIL, and checks the list
-  of such tests into the repository so that changes are visible in review.
-
-## 6. Startup and shutdown
-
-### 6.1 Sequence
-
-See `04-architecture.md` §13 and `07-ir-passes.md` §2. Before anything runs, the engine
-rewrites the entry method; its `ld.fnptr Rdead, @native(abort)` probe makes an engine
-without E5 stop in the bytecode parser (the group switch's
-`FATAL("Should not reach here")`) instead of misbehaving later (`13-engine-changes.md` §1).
-The functions:
-
-| Function | Implementation |
-|---|---|
-| `__cbc_check_host()` | `uname(&u)`; compare `u.machine` with `"x86_64"`/`"aarch64"` per the flavour baked in at link time; mismatch → message, `_exit(127)` |
-| `__cbc_apply_image_relocs(img, offs, n, base)` | `for (i < n) *(uint64_t *)(img + offs[i]) += base;` — `base == img` for relocations inside one image (always the case in phase 1); in phase 2 `base` is the target image's address (§4.4) |
-| `__cbc_args(&argv)` | §6.3 |
-| `__cbc_exit_handlers()` | run `__cxa_atexit`/`atexit` lists in reverse registration order, then `llvm.global_dtors` entries, then `fflush(NULL)` |
-
-### 6.2 `exit()` from user code
-
-The crt's `exit(status)` (§5.2) runs `__cbc_exit_handlers()` then calls native
-`exit(status)`; native `atexit` handlers registered by native libraries still run.
-`_Exit`/`_exit`/`abort` are native and run no handlers, as in C. A native library that
-calls native `exit` itself bypasses the CBC handlers (CBC `atexit` handlers and C++ static
-destructors do not run); this is inherent in having no native→CBC calls.
-
-### 6.3 Program arguments
-
-The launcher passes its own `argv` to the Cangjie runtime, not to the CBC entry. On Linux
-`__cbc_args` (crt) reads `/proc/self/cmdline` (NUL-separated) with native `open`/`read`,
-then:
-
-* skips launcher options (`--cbc-path <p>`, `--dasm`, `--raw-dasm`, and anything up to and
-  including the first argument ending in `.cbc`),
-* sets `argv[0]` to that `.cbc` path, `argv[1..]` to the remaining arguments,
-* allocates the vector with `malloc` and NUL-terminates it.
-
-`environ` is the native one. On Darwin `_NSGetArgc()`/`_NSGetArgv()` (native) give the same
-data.
-
-## 7. Building the runtimes
-
-Authoritative detail is `[14-libcxx.md](14-libcxx.md)`: which files of libc++abi are
-compiled, why libunwind is not a CBC runtime, why the unwind entry points live in
-`crt-cbc.bc` rather than a separate archive,
-and the host cmake failure (`LIBCXXABI_USE_LLVM_UNWINDER` defaults `ON` and refuses to
-configure unless `libunwind` is in `LLVM_ENABLE_RUNTIMES` — that configure is the native
-`x86_64` library, not the CBC one). The flags below match `14` §13. Where this section
-and `14` disagree, `14` wins.
-
-All CBC runtimes are built with the just-built clang for each CBC triple, as bitcode
-archives (`-flto`), through a separate LLVM runtimes build (not the host
-`LLVM_ENABLE_RUNTIMES` list):
+Code of `bump` in `a.o` (schematic; `counter` is in the own image, so no relocation for the offset):
 
 ```
-cmake -S llvm-project/runtimes -B build-cbc-x64 \
-  -DLLVM_ENABLE_RUNTIMES="compiler-rt;libcxx;libcxxabi" \
-  -DLLVM_DEFAULT_TARGET_TRIPLE=cbc_x86_64-unknown-linux-gnu \
-  -DCMAKE_C_COMPILER=<clang> -DCMAKE_CXX_COMPILER=<clang++> \
-  -DCMAKE_C_COMPILER_TARGET=cbc_x86_64-unknown-linux-gnu \
-  -DCMAKE_CXX_COMPILER_TARGET=cbc_x86_64-unknown-linux-gnu \
-  -DCMAKE_AR=<llvm-ar> -DCMAKE_RANLIB=<llvm-ranlib> \
-  -DCOMPILER_RT_BUILD_BUILTINS=ON -DCOMPILER_RT_BUILD_SANITIZERS=OFF \
-  -DCOMPILER_RT_BUILD_XRAY=OFF -DCOMPILER_RT_BUILD_LIBFUZZER=OFF \
-  -DCOMPILER_RT_BUILD_PROFILE=OFF -DCOMPILER_RT_BUILD_MEMPROF=OFF \
-  -DCOMPILER_RT_BAREMETAL_BUILD=OFF -DCOMPILER_RT_EXCLUDE_ATOMIC_BUILTIN=OFF \
-  -DCOMPILER_RT_LIBATOMIC_USE_PTHREAD=OFF \
-  -DLIBCXXABI_USE_LLVM_UNWINDER=OFF -DLIBCXXABI_USE_COMPILER_RT=ON \
-  -DLIBCXXABI_ENABLE_THREADS=OFF \
-  -DLIBCXXABI_ENABLE_SHARED=OFF -DLIBCXXABI_ENABLE_STATIC=ON \
-  -DLIBCXX_ENABLE_SHARED=OFF -DLIBCXX_ENABLE_STATIC=ON \
-  -DLIBCXX_ENABLE_THREADS=OFF -DLIBCXX_HAS_PTHREAD_API=OFF \
-  -DLIBCXX_USE_COMPILER_RT=ON -DLIBCXX_HAS_ATOMIC_LIB=OFF \
-  -DLIBCXX_ENABLE_ABI_LINKER_SCRIPT=OFF \
-  -DLIBCXX_CXX_ABI=libcxxabi -DLIBCXX_ENABLE_FILESYSTEM=ON \
-  -DLIBCXX_ENABLE_LOCALIZATION=ON -DLIBCXX_ENABLE_EXCEPTIONS=ON \
-  -DLIBCXX_ENABLE_RTTI=ON
+  lea.s    ir2, ir3, @image(self)      ; R_CBC_FREF_ULEB21 -> a.o own image
+  ld.raw.32 ir4, [ir2 + 0]
+  addi.w32 ir4, ir4, 1
+  st.raw.32 ir4, [ir2 + 0]
+  call.c   @_Z6sharedv                 ; callee-name relocation (padded)
+  ...
 ```
 
-Code changes in the runtimes, all guarded by `__CBC__`. The file list, the `unwind.h`
-layout, and the cmake guard that skips the `libgcc_s` probe are in `14-libcxx.md` §6, §7,
-§10 and §15. Summary:
-
-* compiler-rt: a `cbc` builtin arch list containing only generic C files (no assembly);
-  `emutls.c`, `gcc_personality_v0.c` and `enable_execute_stack.c` excluded;
-  `atomic.c` uses a CAS spin lock table (works across fibers; not pthreads).
-* libc++abi: `cxa_personality.cpp` replaced by `cbc_eh_select.cpp` (the matching logic of
-  `08` §4.3); `cxa_exception_storage.cpp` replaced by the FCB version;
-  `cxa_thread_atexit.cpp` not linked; `__cxa_guard_*` single-threaded (threads off).
-* libc++: nothing beyond the threads-off configuration. `std::thread` is unavailable
-  (configuration), `std::mutex` compiles to no-ops.
-
-## 8. Packaging
-
-`P` = `cbc.<host triple>`; the layout is specified in `14-libcxx.md` §13.
+Code of `shared()` in either object: `s` is a COMDAT member, so even the defining object uses the `IMAGEOF` path (the linker may keep the other object's copy):
 
 ```
-<prefix>/lib/clang/<ver>/lib/P/libclang_rt.builtins.a
-<prefix>/lib/P/    crt-cbc.bc  cbc_can_catch_stub.bc  libc++.a  libc++abi.a  native/libcbc-main.a
-<prefix>/include/c++/v1/        generic libc++ headers (shared with native builds)
-<prefix>/include/P/             unwind.h, bits/, compat headers (09-clang.md §5.1)
-<prefix>/include/P/c++/v1/      __config_site, module.modulemap
-P = cbc.x86_64-unknown-linux-gnu   current flavour
-P = cbc.aarch64-unknown-linux-gnu  follow-up flavour, not shipped in the current work scope
-                                   (04-architecture.md §2)
+  lea.s    ir2, ir3, @imageof(_ZZ6sharedvE1s)   ; R_CBC_FREF_ULEB21 (IMAGEOF) against s
+  ld.raw.32 ir1, [ir2 + d]                      ; d: R_CBC_IMAGE_DISP against s, addend 0
 ```
 
-## 9. Debugging aids
+Linking:
 
-* `cbc-run --dasm a.cbc` (launcher option) prints the engine's disassembly of every method
-  when it is prepared; `--raw-dasm` shows the original bytecode with the engine's parser,
-  which cross-checks the LLVM encoder.
-* `llvm-objdump -d a.cbc` with the CBC disassembler; `llvm-readobj --cbc-types
-  --cbc-methods --cbc-refs a.cbc`.
-* `cbc-ld --Map=a.map` for the image layout and the list of address-taken functions.
-  Decoding a function pointer value seen in a debugger: if it lies in the engine's
-  descriptor region (one anonymous 16 MiB mapping, visible in `/proc/<pid>/maps`), the
-  first 8 bytes at that address are the `DynamicFunctionHandle*` of the CBC function;
-  otherwise it is a native address (`dladdr` names it). The engine's `--dasm` output of
-  the method containing the `ld.fnptr` shows the baked-in value.
-* `-mllvm -cbc-trace-calls` inserts a native `fprintf(stderr, …)` at each function entry.
+1. Images in input order: `Data.0` = `a.o` own image, `Data.1` = `b.o` own image, `Data.2` = the group image of `s` from `a.o` (first seen). `b.o`'s copy of the group is discarded whole, with `b.o`'s copy of `shared()`.
+2. `IMAGEOF(s)` everywhere becomes the field reference `$cbc.<p>:Data.2.image`, displacement 0, so `bump`, `pick` and `shared` all address the one surviving `s`.
+3. `b.o`'s `table[0]`: `counter` resolves to `Data.0` offset 0, so the image relocation is `IMAGE_ABS64(1, 0 → 0)`: the blob holds `0`, and start-up adds `base(Data.0)`.
+4. Start-up (synthesized `__cbc_image_init`): one blob `B` = `05 00 00 00 00 00 00 00 | 00 00 00 00 00 00 00 00 | 07 00 00 00 00 00 00 00`; copies of 8 bytes into each of `Data.0`, `Data.1`, `Data.2` (all under 64 bytes, so constant stores instead of `memcpy`); then `__cbc_apply_image_relocs(Data.1, {0}, 1, base(Data.0))`.
+
+Had `b.cpp` declared `extern FILE *stdout` and used it, the same `IMAGEOF` pair would have resolved to the native static of `stdout` and displacement 0: identical code, different relocation results.

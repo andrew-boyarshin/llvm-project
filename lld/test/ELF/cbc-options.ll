@@ -1,5 +1,5 @@
 ; REQUIRES: x86
-;; Every linker option has a verdict in a CBC link (agents/37): forwarded to the deferred native link, consumed by the CBC
+;; Every linker option has a verdict in a CBC link (agents/24): forwarded to the deferred native link, consumed by the CBC
 ;; link, irrelevant (silent), or reported. The deferred link needs the engine libraries, so the lit test looks at its
 ;; command line (--cbc-print-deferred-link) and at the CBC link's own diagnostics.
 ; RUN: rm -rf %t && split-file %s %t && cd %t

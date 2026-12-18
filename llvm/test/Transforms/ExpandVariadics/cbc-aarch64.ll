@@ -1,6 +1,6 @@
 ; RUN: opt -S -passes=expand-variadics -expand-variadics-override=lowering %s | FileCheck %s
 
-; CBC AArch64 flavour (agents/28-aarch64-flavour-plan.md): variadic arguments are
+; CBC AArch64 flavour (agents/26-cbc-as-native-flavor.md): variadic arguments are
 ; packed into one buffer laid out like the AAPCS64 stack-argument area, and the
 ; va_list { __stack, __gr_top, __vr_top, __gr_offs, __vr_offs } is initialised so
 ; clang's inline va_arg always takes the on-stack path.

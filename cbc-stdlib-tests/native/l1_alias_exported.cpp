@@ -1,5 +1,5 @@
 // An exported alias of a native function: the constructor's C1 name is exported (default visibility) and its C2
-// body is native. The alias moves into the native module, so dlsym finds it and calling it works (agents/36 D2).
+// body is native. The alias moves into the native module, so dlsym finds it and calling it works (agents/31 §5.7).
 #include <dlfcn.h>
 #include <stdio.h>
 #include <string.h>

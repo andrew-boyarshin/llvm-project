@@ -7251,7 +7251,7 @@ ExprResult Sema::BuildResolvedCallExpr(Expr *Fn, NamedDecl *NDecl,
 
   // CBC: an always_inline native function is inlined before the bytecode /
   // native partition can keep the two apart, so its caller would become
-  // native too. That is automatic (agents/32) unless the caller is not
+  // native too. That is automatic (agents/31) unless the caller is not
   // allowed to be native.
   if (FDecl && isCBCCompilation())
     if (const auto *CA = FDecl->getAttr<CBCModeAttr>())

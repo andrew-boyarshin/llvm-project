@@ -1,5 +1,5 @@
 ; REQUIRES: x86
-;; --cbc-short-names (agents/40 phase A) and --icf (agents/45 level 1) under --cbc. The deferred native link is not
+;; --cbc-short-names (agents/03 phase A) and --icf (agents/24 level 1) under --cbc. The deferred native link is not
 ;; available in the lit environment; the link map and the image are written before it.
 ; RUN: rm -rf %t && split-file %s %t && cd %t
 ; RUN: llvm-as a.ll -o a.bc

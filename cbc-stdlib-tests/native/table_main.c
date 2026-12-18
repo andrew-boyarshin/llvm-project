@@ -1,4 +1,4 @@
-// The product's native symbols through the table (agents/34): a native comparator whose address is passed to qsort, a
+// The product's native symbols through the table (agents/30): a native comparator whose address is passed to qsort, a
 // native variable written by native code, read and written by CBC, and read again by native code (a PIE executable
 // needs no copy relocation: the table entry is the address).
 #include <stdio.h>

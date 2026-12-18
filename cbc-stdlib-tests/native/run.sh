@@ -37,7 +37,7 @@ check native-archive 0 ./t3
 $CLANG -fcbc -O1 "$HERE/main2.c" -L. -lvendor -o t4
 check native-archive-l 0 ./t4
 
-# 3. hidden native symbols are reached through the host's native table (agents/34): no error, and no name in .dynsym
+# 3. hidden native symbols are reached through the host's native table (agents/30): no error, and no name in .dynsym
 $CLANG -fcbc -c "$HERE/hidden.S" -o hidden.o
 $CLANG -fcbc "$HERE/main3.c" hidden.o -o t5 > err 2>&1
 check hidden-native-links 0 test -x t5
@@ -50,7 +50,7 @@ for O in -O0 -O1 -O2; do
 done
 check hidden-table-not-exported 0 bash -c "! $PREFIX/bin/llvm-nm -D --defined-only ht-O1 | grep -q 'nat_'"
 check hidden-table-uses-ld-native 0 bash -c "python3 /home/user/dev/cbc-engine/tools/extract_cbc.py ht-O1 -o ht.cbc >/dev/null && /home/user/dev/hotfix-sdk/cangjie/tools/bin/disasm ht.cbc | grep -q 'ld.native'"
-# a host or image of another toolchain version, or a relinked native table, is a clean error (agents/34 §3.6)
+# a host or image of another toolchain version, or a relinked native table, is a clean error (agents/30 §5.7)
 python3 - ht-O1 <<'EOT'
 import sys
 d = open(sys.argv[1], 'rb').read()
@@ -92,7 +92,7 @@ if [[ -f libra.so && -f librb.so ]]; then
   check table-remote-paired 0 bash -c "./remote_t ./libra.so ./ra.cbc | tail -1 | grep -q '^OK$'"
   check table-remote-reordered-incompatible 0 bash -c "! ./remote_t ./libra.so ./rb.cbc 2>&1 | tail -1 | grep -q '^OK$'"
 else echo "FAIL table-remote-build"; cat err; fail=1; fi
-# --version-script reaches the deferred native link (agents/36 D1 step 4): a native input's symbol that the script makes
+# --version-script reaches the deferred native link (agents/24 §6 step 4): a native input's symbol that the script makes
 # local is not exported, the node's version is in the product (.gnu.version_d), and the product still loads
 $CLANG -fno-cbc -fPIC -O1 -c "$HERE/vs4_native.c" -o vs4_native.o
 $CLANG -fcbc -O1 -fvisibility=default -shared -fPIC "$HERE/../standalone/lib_a.c" vs4_native.o -Wl,--version-script="$HERE/vs4.map" -o liba_vs4.so > err 2>&1
@@ -167,7 +167,7 @@ $PREFIX/bin/clang++ -fcbc -fno-exceptions -O1 "$HERE/l1_alias.cpp" -o l1al
 check native-ctor-alias 0 ./l1al
 $PREFIX/bin/clang++ -fcbc -fno-exceptions -O2 "$HERE/l1_alias.cpp" -o l1al2
 check native-ctor-alias-o2 0 ./l1al2
-# native constructors/destructors: the C1/D1 alias of a native body (agents/36 D2)
+# native constructors/destructors: the C1/D1 alias of a native body (agents/31 §5.7)
 for O in -O0 -O1 -O2; do
   $PREFIX/bin/clang++ -fcbc -fno-exceptions -fno-rtti $O "$HERE/l1_alias_native.cpp" -o l1an$O
   check "native-ctor-dtor-body$O" 0 ./l1an$O
@@ -180,17 +180,17 @@ check native-alias-exported-symbol 0 bash -c "$PREFIX/bin/llvm-nm -D --defined-o
 $CLANG -fcbc -O1 -shared -fPIC -Wl,--version-script="$HERE/vs_lib.map" "$HERE/vs_lib.c" -o libvs.so
 check version-script-links 0 test -f libvs.so
 check version-script-exports-one 0 bash -c "$PREFIX/bin/llvm-nm -D --defined-only libvs.so | grep -q ' vs_exported\$' && ! $PREFIX/bin/llvm-nm -D --defined-only libvs.so | grep -q vs_hidden_by_script"
-# --version-script: the CBC image exports what a native lld link exports (agents/36 D1)
+# --version-script: the CBC image exports what a native lld link exports (agents/24 §6)
 "$HERE/vs_diff.sh" > vsd.out 2>&1; vsd=$?
 if [[ $vsd -eq 0 ]]; then echo "PASS version-script-differential ($(grep -c '^PASS' vsd.out) scripts)"; else echo "FAIL version-script-differential"; cat vsd.out; fail=1; fi
-# linker options (agents/37): the ELF facts equal a native link's, and every named option does its job
+# linker options (agents/24): the ELF facts equal a native link's, and every named option does its job
 for sc in flags_diff flags; do
   "$HERE/$sc.sh" > $sc.out 2>&1; rc=$?
   if [[ $rc -eq 0 ]]; then echo "PASS $sc ($(grep -c '^PASS' $sc.out) checks)"; else echo "FAIL $sc"; cat $sc.out; fail=1; fi
 done
 $PREFIX/bin/clang++ -fcbc "$HERE/l1_eh.cpp" -o l1z > err 2>&1
 if grep -q "cannot contain C++ exception handling" err; then echo "PASS l1-eh-error"; else echo "FAIL l1-eh-error"; cat err; fail=1; fi
-# 8. Level 2: automatic fallback (agents/32)
+# 8. Level 2: automatic fallback (agents/31)
 for t in auto_cpuid auto_fp; do
   $CLANG -fcbc -O1 "$HERE/$t.c" -o $t
   check "l2-$t" 0 ./$t
@@ -215,12 +215,12 @@ if [[ "$(uname -m)" == x86_64 ]]; then
 fi
 $CLANG -fcbc -O1 "$HERE/auto_ifunc.c" -o auto_ifunc
 check l2-ifunc 0 ./auto_ifunc
-# 9. Mode consistency across files (agents/31 §4.3)
+# 9. Mode consistency across files (agents/31 §5.5)
 $CLANG -fcbc "$HERE/l1_mode_decl_a.c" "$HERE/l1_mode_decl_b.c" -o x > err 2>&1
 if grep -q "'f' is declared native in .*l1_mode_decl_a.c but defined as bytecode" err; then echo "PASS l1-mode-mismatch-error"; else echo "FAIL l1-mode-mismatch-error"; cat err; fail=1; fi
 $CLANG -fcbc "$HERE/l1_mode_decl_a.c" "$HERE/l1_mode_decl_b_native.c" -o l1md
 check l1-mode-decl-agrees 0 ./l1md
-# 10. A hidden CBC function that native code calls keeps its stub: internalization (agents/47 §8, the default) must not
+# 10. A hidden CBC function that native code calls keeps its stub: internalization (agents/39 §10.4, the default) must not
 # take it away, and --no-cbc-internalize must behave the same.
 $CLANG -fno-cbc -fPIC -O1 -c "$HERE/hid_native.c" -o hid_native.o
 $CLANG -fcbc -O1 -fvisibility=hidden "$HERE/hid_cbc.c" hid_native.o -o hid1

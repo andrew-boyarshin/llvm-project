@@ -279,7 +279,7 @@ struct Partitioner {
                    : origin(F).empty() ? "attribute"
                                        : origin(F);
     }
-    // ifunc resolvers run at load time and are host code (agents/32 §4).
+    // ifunc resolvers run at load time and are host code (agents/31 §5.10).
     for (GlobalIFunc &GI : C.ifuncs()) {
       auto *R = dyn_cast_or_null<Function>(
           GI.getResolver() ? GI.getResolver()->stripPointerCasts() : nullptr);
@@ -614,7 +614,7 @@ struct Partitioner {
 
 } // namespace
 
-/// agents/31 §4.3: a declaration annotated in one file must agree with the
+/// agents/31 §5.5: a declaration annotated in one file must agree with the
 /// definition (or with the absence of a bytecode definition) in the link.
 static bool checkModeDecls(Module &C) {
   NamedMDNode *Decls = C.getNamedMetadata("cbc.mode.decls");
@@ -764,7 +764,7 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
   }
 
   // A native loop that calls bytecode on every iteration pays a native ->
-  // bytecode transition each time (agents/32 §10, measured costs).
+  // bytecode transition each time (agents/31 §12.1, measured costs).
   if (Opts.warnHot) {
     SmallPtrSet<const Function *, 16> StubSet(Stubs.begin(), Stubs.end());
     auto check = [&](Function *F) {
@@ -784,7 +784,7 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
                 warn("CBC: native function " + describeFn(*F) +
                      " calls bytecode function " + describeFn(*Callee) +
                      " inside a loop; every call crosses from native to "
-                     "bytecode code (see agents/32 §10); move the callee "
+                     "bytecode code (see agents/31 §12.1); move the callee "
                      "into native code or batch the work "
                      "[-Wcbc-native-hot]");
                 return;
@@ -797,7 +797,7 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
       check(F);
   }
 
-  // Aliases of native functions (agents/36 D2). The alias must not stay in C: deleteBody() below would leave it
+  // Aliases of native functions (agents/31 §5.7). The alias must not stay in C: deleteBody() below would leave it
   // pointing at a declaration (invalid IR, and LazyCallGraph then runs the inliner pipeline on the body-less
   // aliasee). Instead the alias moves into N, next to its aliasee, where the native link defines the same exported
   // name; C reaches the function through the aliasee's name (every use is redirected below).
@@ -890,7 +890,7 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
   };
   N = CloneModule(C, VMap, Keep);
 
-  // The names the bytecode side uses for native functions are reached through the host's native table (agents/34),
+  // The names the bytecode side uses for native functions are reached through the host's native table (agents/30),
   // so they need no dynamic symbol: hide them. A native function that kept its own plain name is the product's API
   // and stays as it is.
   for (Function *F : P.Native)
@@ -1025,7 +1025,7 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
     F->setComdat(nullptr);
   }
   // Every native function that bytecode calls is reached through the host's native table, whatever its name: an
-  // executable that does not export its symbols (agents/37 §4.4) must not be searched by name for it.
+  // executable that does not export its symbols (agents/24 §5.5.4) must not be searched by name for it.
   for (Function *F : NativeUsedByC)
     F->addFnAttr("cbc-native-slot");
   for (GlobalVariable *G : P.NativeData) {
@@ -1034,7 +1034,7 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
   }
 
   // Both halves must be valid IR, and native code must not name a bytecode definition that has no stub
-  // (agents/36 D2: the failure otherwise surfaces as a crash in a later pass or as a dlopen error).
+  // (agents/31 §5.7: the failure otherwise surfaces as a crash in a later pass or as a dlopen error).
   for (Module *M : {&C, N.get()}) {
     std::string Msg;
     raw_string_ostream OS(Msg);
@@ -1063,7 +1063,7 @@ bool cbc::partitionComposite(Module &C, std::unique_ptr<Module> &N,
       }
     error("CBC: native code references the bytecode " + Kind.str() + " '" +
           demangle(D.getName()) + "'" + From +
-          ", which has no stub; this is a partitioner bug (agents/36 D2)");
+          ", which has no stub; this is a partitioner bug (agents/31 §5.7)");
     return false;
   };
   bool Ok = true;

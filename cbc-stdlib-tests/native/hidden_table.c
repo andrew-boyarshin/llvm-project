@@ -1,4 +1,4 @@
-// Calls, address-taken calls and data accesses of hidden native symbols (agents/34).
+// Calls, address-taken calls and data accesses of hidden native symbols (agents/30).
 #include <stdio.h>
 extern int nat_hidden_add(int);
 extern int nat_hidden_data;

@@ -1,295 +1,254 @@
 # 05 — Changes Outside `lib/Target/CBC`
 
-Paths are relative to `llvm-project-upstream/llvm` unless they start with `clang/` or
-`lld/`. Each item lists the file, the change, and the in-tree precedent to copy.
+What the CBC toolchain changes in LLVM outside `llvm/lib/Target/CBC`: the private `cbc` architecture in `Triple`, two calling-convention IDs, the `CBC` MC object format, the CBC configuration of `ExpandVariadics`, shared support code, build registration and tests, the decisions not to touch other core components, and what `llvm-objdump` can and cannot do with CBC today (with the options for improving it). Paths are relative to `llvm-project-upstream/llvm` unless they start with `clang/` or `lld/`. The clang and lld touch points are only listed (§9); they are specified in `09-clang.md` and `24-lld-integration.md`. The backend itself is `06-backend.md`, the IR passes are `07-ir-passes.md`.
 
-## 1. Target triple (`TargetParser`)
+Related: `26-cbc-as-native-flavor.md` (why the user-facing triple is the host triple), `06-backend.md` (target machine, asm printer, file writer), `07-ir-passes.md`, `03-cbc-file-format.md` (what the writer produces), `09-clang.md`, `24-lld-integration.md`, `10-linker-and-runtime.md` (Appendix A: the postponed phase-2 ELF objects).
 
-### 1.1 `include/llvm/TargetParser/Triple.h`
+## 1. Footprint
 
-* `enum ArchType`: add `cbc,  // CBC bytecode (Cangjie engine): cbc_x86_64, cbc_aarch64`
-  and update `LastArchType` if it is placed last.
-* `enum SubArchType`: add `CBCSubArch_x86_64`, `CBCSubArch_aarch64`.
-* `enum ObjectFormatType`: add `CBC` (alphabetical position after `COFF`; update every
-  `switch` over it — the compiler will list them: `MCContext`, `MCObjectFileInfo`,
-  `MCAsmBackend::createObjectWriter`, `TargetRegistry`, `TargetLoweringObjectFile`
-  selection, `Triple::getObjectFormatTypeName`).
-* Helpers:
+The footprint outside the target directory is small on purpose: the CBC pipeline runs from `llc -march=cbc` and from `lld/CBC` (which builds a `CBCTargetMachine` by name), and the target emits the whole `.cbc` file itself (`06-backend.md`).
 
-```cpp
-bool isCBC() const { return getArch() == Triple::cbc; }
-bool isCBCHostX86_64() const { return isCBC() && getSubArch() == CBCSubArch_x86_64; }
-bool isCBCHostAArch64() const { return isCBC() && getSubArch() == CBCSubArch_aarch64; }
-bool isOSBinFormatCBC() const { return getObjectFormat() == Triple::CBC; }
-```
+| Area | Files | State |
+|---|---|---|
+| Triple: architecture `cbc`, sub-architectures, object format `CBC` | `include/llvm/TargetParser/Triple.h`, `lib/TargetParser/Triple.cpp`, `lib/TargetParser/TargetDataLayout.cpp` | exists, private spelling (§2) |
+| Module-flag key | `include/llvm/TargetParser/CBCABI.h` | exists (§2.4) |
+| Calling conventions `cbc_nativecc`, `cbc_entrycc` | `include/llvm/IR/CallingConv.h`, `AsmParser/*`, `lib/IR/AsmWriter.cpp` | IDs exist, nothing uses them (§3) |
+| MC object format | `include/llvm/MC/MC{CBCStreamer,CBCObjectWriter,SectionCBC}.h`, `lib/MC/{MCCBCStreamer,CBCObjectWriter}.cpp`, hooks in `MCContext`, `MCObjectFileInfo`, `MCAsmBackend`, `TargetRegistry`, `MCParser/AsmParser.cpp` | exists, minimal (§4) |
+| Exception model plumbing | `lib/TargetParser/Triple.cpp`, `lib/CodeGen/CodeGenTargetMachineImpl.cpp` | exists (§4.4) |
+| `ExpandVariadics` | `lib/Transforms/IPO/ExpandVariadics.cpp` | two CBC ABIs (§5) |
+| Mode list (`__attribute__((cbc_mode))`, `-fcbc-mode-list=`) | `include/llvm/Support/CBCModeList.h`, `lib/Support/CBCModeList.cpp` | exists, shared by clang and lld (§6) |
+| `llc` | `tools/llc/lib/llcdriver.cpp` | `-march=cbc` handling (§6) |
+| Runtime bitcode | `tools/cbc-ld` | builds crt bitcode only (§6) |
+| `BinaryFormat`, `Object`, `ObjectYAML`, `llvm-objdump`, `llvm-readobj` | — | no CBC support (§10) |
+| `RuntimeLibcalls`, `TargetLibraryInfo`, `TargetLoweringObjectFileImpl`, `AsmPrinter` EH handlers | — | untouched (§8) |
 
-### 1.2 `lib/TargetParser/Triple.cpp`
+## 2. Target triple
 
-| Function | Change |
+### 2.1 The user-facing triple is the host triple
+
+CBC is not a clang architecture. Bitcode compiled with `-fcbc` carries the host triple (`x86_64-unknown-linux-gnu`, `aarch64-linux-android23`) and the host data layout; the module flag marks it as CBC (§2.4); `ld.lld --cbc` builds the image from it. The driver rejects `--target=cbc_*` (`err_drv_cbc_not_an_arch`, `clang/lib/Driver/Driver.cpp`). Reasons and the rejected alternatives (object-format suffix, a rewriting driver, double preprocessing): `26-cbc-as-native-flavor.md`. The registry cannot attach a second backend to `x86_64` or `aarch64`, so the CBC target is registered under the name `cbc` (`RegisterTarget<Triple::cbc>` in `lib/Target/CBC/TargetInfo/CBCTargetInfo.cpp`) and found by name: `llc -march=cbc` (§6), `lld/CBC/CBCLink.cpp` (`findCBCTarget`) and clang's `BackendUtil.cpp`.
+
+### 2.2 The private architecture `cbc`
+
+`Triple::cbc` with the sub-architectures `CBCSubArch_x86_64`, `CBCSubArch_aarch64` (spelled `cbc_x86_64`, `cbc_aarch64`; plain `cbc` is the x86-64 flavour) and the object format `Triple::CBC` (suffix `cbc`) remain as private spellings. Clang never emits them and users never type them. What exists:
+
+| Place | Content |
 |---|---|
-| `getArchTypeName` | `case cbc: return "cbc";` |
-| `getArchName(ArchType, SubArchType)` | `cbc` + `CBCSubArch_x86_64` → `"cbc_x86_64"`, `CBCSubArch_aarch64` → `"cbc_aarch64"` (precedent: the SPIR-V sub-arch spelling block) |
-| `getArchTypePrefix` | `"cbc"` (intrinsic prefix `llvm.cbc.*`) |
-| `getArchTypeForLLVMName` | `"cbc"` |
-| `parseArch` | `.Cases("cbc_x86_64", "cbc_aarch64", "cbc", Triple::cbc)` |
-| `parseSubArch` | `cbc_x86_64` → `CBCSubArch_x86_64`, `cbc_aarch64` → `CBCSubArch_aarch64`; plain `cbc` → `NoSubArch` (rejected later by `TargetInfo` and the TargetMachine) |
-| `getDefaultFormat` | `case Triple::cbc: return Triple::CBC;` |
-| `getArchPointerBitWidth` | 64 |
-| `get32BitArchVariant` | `UnknownArch` |
-| `get64BitArchVariant` | `cbc` |
-| `getBigEndianArchVariant` | `UnknownArch` |
-| `isLittleEndian` | true |
-| `getObjectFormatTypeName` | `"cbc"` |
-| `isCompatibleWith`/`merge` | different sub-arches are incompatible (blocks linking x86-64-flavour bitcode with AArch64-flavour bitcode) |
+| `Triple.h` | `ArchType::cbc` (`LastArchType`), `SubArchType` values, `ObjectFormatType::CBC`; helpers `isCBC()`, `isCBCHostX86_64()`, `isCBCHostAArch64()`, `isOSBinFormatCBC()` |
+| `Triple.cpp` | name/prefix/parse tables (`cbc`, `cbc_x86_64`, `cbc_aarch64`, object format `cbc`), `getDefaultFormat` → `CBC`, pointer width 64, little endian, no 32-bit and no big-endian variant, `get64BitArchVariant` is itself |
+| `TargetDataLayout.cpp` | `case Triple::cbc`: AArch64 sub-arch `e-m:e-p:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128`, otherwise `e-m:e-p:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128` |
+| `Triple.cpp` | `getDefaultExceptionHandling()` returns `ExceptionHandling::Wasm` for `isCBC()` (§4.4) |
+| `lib/Bitcode/Writer/BitcodeWriter.cpp` | object format `CBC` uses the section name `.llvmbc` (a switch that must be exhaustive) |
 
-### 1.3 `lib/TargetParser/TargetDataLayout.cpp`
+These data-layout strings are used only for the private triples. A module compiled with `-fcbc` carries the host layout (`04 §2`), and `CBCTargetMachine` keeps the host architecture, OS and ABI and forces only the object format (`makeCBCMachineTriple`, `06-backend.md`).
 
-`Triple::computeDataLayout` (line ~592) gets a `case Triple::cbc:` returning the strings
-in `04-architecture.md` §2.1 by sub-arch (`m:o` for Darwin). Precedent: the
-`computeWebAssemblyDataLayout` helper.
+### 2.3 Who still uses `Triple::cbc`
 
-### 1.4 Unit tests
+* `llc -mtriple=cbc_x86_64-unknown-linux-gnu` / `cbc_aarch64-unknown-linux-android`: the private spellings used by `llvm/test/CodeGen/CBC` (§7).
+* `ExpandVariadics` (§5.1) and `CBCTargetMachine::isSupportedCBCTriple`.
+* Clang: `Sema::isCBCCompilation` and the module-flag emission test `getTriple().isCBC() || LangOpts.CBC`; the driver's `err_drv_cbc_not_an_arch`; `ToolChains/CBC.cpp` and `lld/ELF/InputFiles.cpp` (`getMachine`: `Triple::cbc` → `EM_X86_64` or `EM_AARCH64`, so every ELF that contains CBC has a host `e_machine`).
+* Exhaustive `switch`es over the object format in clang (`BackendUtil.cpp`, `CodeGenModule.cpp`) and `MCObjectFileInfo::getDwarfComdatSection`, where `CBC` is an unreachable or error case.
 
-`unittests/TargetParser/TripleTest.cpp`: parsing, normalization (`cbc_x86_64-linux-gnu`
-→ `cbc_x86_64-unknown-linux-gnu`), object format default, pointer width, data layout.
+There are no unit tests for the `Triple` additions (`unittests/TargetParser/TripleTest.cpp` has no CBC case).
 
-## 2. Calling conventions (`include/llvm/IR/CallingConv.h`)
+### 2.4 The module flag
 
-Add two target-specific IDs after the last allocated one (`CHERIoT_LibraryCall = 127`
-in this tree):
+`include/llvm/TargetParser/CBCABI.h` defines `llvm::CBCModuleFlagKey = "CBC"`. The presence of the key `!{i32 1, !"CBC", i32 1}` (merge behaviour Error) marks CBC bitcode; the ABI flavour is the module triple. Consumers: `lld/ELF/Driver.cpp`, `lld/CBC/CBCLink.cpp`, `llc` (§6), `ExpandVariadics` (§5.1), clang `CodeGenModule.cpp`. Table of consumers and behaviours: `26-cbc-as-native-flavor.md`.
 
-Calls between CBC methods use `CallingConv::C`; only the special conventions need IDs:
+## 3. Calling-convention IDs
+
+`include/llvm/IR/CallingConv.h` defines two target-specific IDs after `CHERIoT_LibraryCall = 127`:
 
 ```cpp
-/// Call to a native (AOT) function: clobbers only IR1/FR0.
-CBC_Native = 128,
-/// Entry method generated by the linker (no arguments, i64 result).
-CBC_Entry = 129,
+CBC_Native = 128,  // "Call to a native (AOT) function from CBC: clobbers only IR1/FR0."
+CBC_Entry  = 129,  // "CBC entry method generated by the linker (no arguments, i64 result)."
 ```
 
-Indirect calls need no ID: every indirect call is `CALL_INDIRECT` (E6) with the ordinary C
-convention and the full CBC clobber set (`04-architecture.md` §9.6). An earlier version of
-this plan had a third ID for per-signature dispatchers; dispatchers no longer exist.
-
-Update `llvm/lib/AsmParser/LLLexer.cpp`/`LLParser.cpp` (`cbc_nativecc`, `cbc_entrycc`
-keywords), `lib/IR/AsmWriter.cpp` (printing), and `docs/LangRef.rst` (calling-convention
-list). Precedent: the `RISCV_VLSCall_*` and `CHERIoT_*` additions.
-
-Alternative without core IR changes: string function attributes (`"cbc-native"`,
-`"cbc-entry"`) interpreted by `CBCISelLowering`. The enum is preferred because calling
-conventions survive inlining/cloning/merging and are checked by the verifier.
-
-## 3. `BinaryFormat`
-
-New `include/llvm/BinaryFormat/CBC.h`:
-
-```cpp
-namespace llvm::cbc {
-inline constexpr char Magic[4] = {'C', 'B', 'C', 1};
-inline constexpr uint32_t HeaderSize = 57;          // pool must start here
-enum class TermTag : uint8_t { Nil = 0x00, Ref = 0x01, AotRef = 0x02, CangjieArray = 0x03,
-  VArray = 0x04, CPointer = 0x06, Functional = 0x0C, Rec = 0x0D, AotRec = 0x0E,
-  Tuple = 0x12, Box = 0x13, Fst = 0x14 /* … all tags of 03-cbc-file-format.md §4.2 */ };
-enum BuiltinTerm : uint32_t { Nil = 0, Void, Unit, Nothing, Bool, I8, U8, I16, U16, I32,
-  U32, UChar32, I64, U64, IAddr, UAddr, BString, F16, F32, F64, FirstNonPrimitive = 20 };
-enum MethodFlags : uint16_t { /* 03 §9.2 */ };
-enum MethodRefFlags : uint8_t { /* 03 §5 */ };
-enum TypeFlags : uint16_t { /* 03 §9.3 */ };
-enum FieldFlags : uint8_t { /* 03 §7 */ };
-enum class FieldRefTag : uint8_t { Single = 0, ConstIndex = 1, Multi = 2, None = 3 };
-enum class Opcode : uint8_t { /* 02 §2, generated from CBCInstrInfo.td? no: hand-written */ };
-uint32_t hashName(StringRef);                         // h = h*31 + byte
-}
-```
-
-Also `include/llvm/BinaryFormat/Magic.h`/`lib/BinaryFormat/Magic.cpp`: add
-`file_magic::cbc_object` recognized by the `CBC\x01` signature, so `llvm-objdump` and
-`llvm-readobj` can dispatch to the CBC reader.
+The IR text keywords are `cbc_nativecc` and `cbc_entrycc` (`include/llvm/AsmParser/LLToken.h`, `lib/AsmParser/LLLexer.cpp`, `LLParser.cpp`, `lib/IR/AsmWriter.cpp`). **Nothing in the tree creates or tests these IDs**: no pass in `lib/Target/CBC`, clang or lld sets or reads `CBC_Native`/`CBC_Entry`. Calls between CBC methods, calls to native functions and indirect calls all use `CallingConv::C`; the argument placement is `CBCCallingConv.td` and the call-clobber set is decided by the backend (`06-backend.md`, `04-architecture.md`). `docs/LangRef.md` does not list the two conventions. They are candidates for removal (§11).
 
 ## 4. MC layer: the `CBC` object format
 
-Precedents: SPIR-V (`lib/MC/MCSPIRVStreamer.cpp`, `lib/MC/SPIRVObjectWriter.cpp`,
-`include/llvm/MC/MCSectionSPIRV.h`) and DXContainer (`MCDXContainerStreamer`,
-`MCDXContainerWriter`, `MCSectionDXContainer`). CBC is closer to SPIR-V: a module-level
-container whose global tables are built by the AsmPrinter.
+CBC is a module-level container written once, at the end of the module, by the target's `CBCFileWriter` (`06-backend.md`). The MC layer therefore only has to carry one opaque text section from the asm printer to the output stream.
 
-### 4.1 New files
+### 4.1 Files
 
 | File | Content |
 |---|---|
-| `include/llvm/MC/MCSectionCBC.h`, `lib/MC/MCSectionCBC.cpp` | `MCSectionCBC : MCSection`. One code section per method (`cbc.code.<method>`), plus one `cbc.meta` section. `printSwitchToSection` prints `.section cbc.code.<name>`. |
-| `include/llvm/MC/MCSymbolCBC.h` | Symbols carry a kind (method code start, local label, pool entity) |
-| `include/llvm/MC/MCCBCStreamer.h`, `lib/MC/MCCBCStreamer.cpp` | `MCCBCStreamer : MCObjectStreamer`. Delegates instruction encoding to the code emitter; forwards CBC directives to the target streamer; owns no tables. |
-| `include/llvm/MC/MCCBCObjectWriter.h`, `lib/MC/CBCObjectWriter.cpp` | `MCCBCObjectTargetWriter` (target hook, mostly empty) and `CBCObjectWriter : MCObjectWriter`, which serializes the module (`03-cbc-file-format.md`) in `writeObject()`. |
-| `include/llvm/MC/MCAsmInfoCBC.h`, `lib/MC/MCAsmInfoCBC.cpp` | `MCAsmInfoCBC`: comment string `//`, no `.type`/`.size` directives, private label prefix `.L`, `HasDotTypeDotSizeDirective = false`, `SupportsDebugInformation = false`. |
+| `include/llvm/MC/MCSectionCBC.h` | `MCSectionCBC : MCSection`, one unnamed text section |
+| `include/llvm/MC/MCCBCStreamer.h`, `lib/MC/MCCBCStreamer.cpp` | `MCCBCStreamer : MCObjectStreamer`; `emitSymbolAttribute` returns false, `emitCommonSymbol` is a no-op; `createCBCStreamer` |
+| `include/llvm/MC/MCCBCObjectWriter.h`, `lib/MC/CBCObjectWriter.cpp` | `MCCBCObjectTargetWriter` (format `Triple::CBC`, no hooks) and `CBCObjectWriter : MCObjectWriter` |
 
-### 4.2 Where the module tables live
+`CBCObjectWriter::writeObject` writes the section data of every MC section in order. `CBCAsmPrinter` puts the complete file image (header, pool, code blocks, tables) into the text section, so the writer needs nothing else from MC: no symbols, relocations, fixups or layout. There is no `MCAsmInfoCBC` in `lib/MC`; the asm info is `CBCAsmInfo` in the target (`06-backend.md`).
 
-The module-level data (strings, terms, references, AOT entries, types, field definitions,
-per-method headers, exception regions, liveness positions) is accumulated in a
-`CBCModuleBuilder` object owned by the CBC **target streamer**
-(`CBCTargetObjectStreamer`, `06-backend.md` §8.7) and handed to `CBCObjectWriter` at
-`finish()`. `CBCObjectWriter` only needs from MC: the finished bytes of each code section
-and the section offsets of MC symbols (exception region bounds, state-point labels), which
-`MCAssembler` provides after layout.
-
-To keep `lib/MC` free of CBC semantics, `CBCObjectWriter` is generic over an interface:
-
-```cpp
-class MCCBCObjectTargetWriter : public MCObjectTargetWriter {
-public:
-  Triple::ObjectFormatType getFormat() const override { return Triple::CBC; }
-  /// Produce the file. Called after layout; sections and symbol values are final.
-  virtual void writeModule(raw_pwrite_stream &OS, const MCAssembler &Asm) = 0;
-};
-```
-
-and the CBC target implements `writeModule` in
-`lib/Target/CBC/MCTargetDesc/CBCObjectWriter.cpp` with the `CBCModuleBuilder`. (Same split
-as `MCWasmObjectTargetWriter` vs `WasmObjectWriter`, but with the serializer on the target
-side because the format is target-specific by nature.)
-
-### 4.3 Hooks to update
+### 4.2 Hooks in generic MC code
 
 | File | Change |
 |---|---|
-| `lib/MC/MCContext.cpp` | constructor `switch (TheTriple.getObjectFormat())`: `case Triple::CBC: Env = IsCBC;`; add `getCBCSection(StringRef Name, SectionKind K)` |
-| `include/llvm/MC/MCContext.h` | `enum Environment { …, IsCBC }`, `getCBCSection` declaration, a `StringMap<MCSectionCBC *> CBCUniquingMap` |
-| `lib/MC/MCObjectFileInfo.cpp` | `initCBCMCObjectFileInfo(const Triple &)`: `TextSection = getCBCSection("cbc.code", SectionKind::getText())`, no data/BSS/debug sections (the backend never emits MC data; globals are lowered before codegen) |
-| `lib/MC/MCAsmBackend.cpp` | `createObjectWriter`: `case Triple::CBC: return createCBCObjectWriter(cast<MCCBCObjectTargetWriter>(std::move(TW)), OS);` |
-| `lib/MC/TargetRegistry.cpp` | `createMCObjectStreamer`: `case Triple::CBC: S = createCBCStreamer(Ctx, std::move(TAB), std::move(OW), std::move(Emitter));` |
-| `lib/MC/MCParser/AsmParser.cpp` / `createMCAsmParser` | use the generic `AsmParser` (no new object-format directive parser; CBC directives are target directives) |
-| `include/llvm/MC/MCSection.h` | add `SV_CBC` to `SectionVariant` |
+| `include/llvm/MC/MCContext.h`, `lib/MC/MCContext.cpp` | `Environment::IsCBC` chosen from `Triple::CBC`; `getCBCSection()` allocates the section (no name, no uniquing); `createSymbol` returns a plain `MCSymbol` |
+| `lib/MC/MCObjectFileInfo.cpp` | `case IsCBC: TextSection = Ctx->getCBCSection();` (no data, BSS or debug sections: globals are lowered before codegen) |
+| `lib/MC/MCAsmBackend.cpp` | `createObjectWriter`: `case Triple::CBC` → `createCBCObjectWriter` |
+| `include/llvm/MC/TargetRegistry.h`, `lib/MC/TargetRegistry.cpp` | `createCBCStreamer` declaration; `createMCObjectStreamer`: `case Triple::CBC` |
+| `lib/MC/MCParser/AsmParser.cpp` | `case IsCBC`: an empty `CBCPlatformAsmParser` (the generic parser is used) |
+| `lib/MC/CMakeLists.txt` | `MCCBCStreamer.cpp`, `CBCObjectWriter.cpp` |
 
-### 4.4 Phase 2: relocatable ELF objects (deferred)
+### 4.3 Object file lowering
 
-> **Deferred — not in the work scope.** Separate code generation is postponed
-> indefinitely (`04-architecture.md` §3); none of the changes in this subsection are part
-> of the current plan. In the current scope `clang -c` always emits bitcode, and
-> `-fno-lto -c` is rejected by the driver (`09-clang.md` §4.1).
+`CBCTargetObjectFile` (`lib/Target/CBC/CBCTargetObjectFile.cpp`) is a minimal `TargetLoweringObjectFile`: `Initialize` sets `TextSection = Ctx.getCBCSection()`, and every global selects that section. `lib/CodeGen/TargetLoweringObjectFileImpl.cpp` is not touched.
 
-Separate code generation (`10-linker-and-runtime.md` §4) writes ordinary ELF relocatable
-objects instead of `.cbc` files, so no new container is needed there, only an ELF machine:
+### 4.4 Exception model
 
-| File | Change |
-|---|---|
-| `include/llvm/BinaryFormat/ELF.h` | `EM_CBC` (a locally reserved value until one is assigned) and `#include "ELFRelocs/CBC.def"` |
-| `include/llvm/BinaryFormat/ELFRelocs/CBC.def` | `R_CBC_NONE`, `R_CBC_MREF_ULEB21`, `R_CBC_FREF_ULEB21` (with an `IMAGEOF` flag bit), `R_CBC_STR_ULEB28`, `R_CBC_IMAGE_DISP`, `R_CBC_ABS64` |
-| `lib/Object/ELF.cpp`, `include/llvm/Object/ELFObjectFile.h` | relocation type names, `getArch()` → `Triple::cbc` |
-| `lib/MC/MCObjectFileInfo.cpp` | for phase 2 (object format ELF with `Triple::cbc`): image sections `.cbc.image.self`, `.cbc.image.aligned`, `.cbc.image.g.<group>` (`SHT_PROGBITS`, group sections via `getELFSection(..., GroupName, IsComdat)`), `.cbc.code.<sym>`, `.cbc.meth.<sym>`, `.cbc.refs`, `.cbc.fninfo`, `.cbc.notes` |
-| `lld/CBC` | consumes these objects (phase 2 linking) |
+CBC lowers exceptions itself (`CBCLowerEH`, `08-exceptions-and-sjlj.md`) and keeps `invoke` instructions through instruction selection, so it declares the Wasm exception model, which `WinEHPrepare` and `DwarfEHPrepare` do not rewrite:
 
-The triple's object format stays `Triple::CBC`; phase 2 is selected by the driver
-(`-fno-lto` with `-c`) through `TargetOptions`, and `CBCTargetMachine` then creates the ELF
-object file lowering and the `CBCELFObjectWriter` (`06-backend.md` §8.6).
+* `CBCAsmInfo` sets `ExceptionsType = ExceptionHandling::Wasm`;
+* `Triple::getDefaultExceptionHandling()` returns `Wasm` for `isCBC()`;
+* `CodeGenTargetMachineImpl::initAsmInfo` skips the assertion "MCAsmInfo and Triple disagree on default exception handling type" when the target is named `cbc`, because the machine triple of an `-fcbc` module is a host triple (`x86_64-*-linux-gnu`) whose default is DWARF.
 
-## 5. CodeGen: object file lowering
+No `AsmPrinter` EH handler is added, and `ExceptionHandling` has no `CBC` value.
 
-`include/llvm/CodeGen/TargetLoweringObjectFileImpl.h`,
-`lib/CodeGen/TargetLoweringObjectFileImpl.cpp`: add
-`TargetLoweringObjectFileCBC : TargetLoweringObjectFile` whose
-`SelectSectionForGlobal` returns the text section for functions and asserts for data
-(no global variable may reach the AsmPrinter on CBC: `CBCLowerGlobals` removes them).
-`getExplicitSectionGlobal` errors on `__attribute__((section))` for data (allowed and
-ignored for functions). Precedent: `TargetLoweringObjectFileWasm`.
+### 4.5 Phase-2 relocatable objects
 
-`lib/CodeGen/AsmPrinter/AsmPrinter.cpp`: `AsmPrinter::doInitialization` creates the
-exception handler with `case ExceptionHandling::CBC: ES = new CBCException(this);` if the
-generic EH-streamer route of `08-exceptions-and-sjlj.md` §4 is chosen (requires adding
-`ExceptionHandling::CBC` to `include/llvm/MC/MCTargetOptions.h`/`MCAsmInfo` and to
-`TargetPassConfig::addPassesToHandleExceptions`, which must treat it like
-`DwarfCFI` without CFI: run `DwarfEHPrepare`). Precedent: `ExceptionHandling::Wasm` and
-`lib/CodeGen/AsmPrinter/WasmException.cpp`.
+Separate code generation (ELF relocatable objects with `EM_CBC`, `ELFRelocs/CBC.def`, `.cbc.image.*` sections) is postponed. Its LLVM-side changes (`BinaryFormat/ELF.h`, `Object/ELF.cpp`, `MCObjectFileInfo`, `CBCELFObjectWriter`) are specified in `10-linker-and-runtime.md` Appendix A. None exists; `clang -c` always emits bitcode and `-fno-lto -c` is rejected by the driver.
 
-## 6. Object reading (tools)
+## 5. `ExpandVariadics` (`lib/Transforms/IPO/ExpandVariadics.cpp`)
 
-`include/llvm/Object/CBCObjectFile.h`, `lib/Object/CBCObjectFile.cpp`: a read-only
-`ObjectFile` subclass exposing:
+CBC passes variadic arguments in one buffer built by the call site, so `CBCPassConfig::addIRPasses` runs `createExpandVariadicsPass(ExpandVariadicsMode::Lowering)` early (after `CBCNameAnonFunctions` and `CBCRejectUnsupportedIR`) (`lib/Target/CBC/CBCTargetMachine.cpp`; pass order and the pass's effect: `07-ir-passes.md`). The pass has two CBC `VariadicABIInfo` subclasses.
 
-* one section per method code block (name `<Type>.<method>`), with symbols at method
-  starts,
-* section contents = original bytecode,
-* no relocations.
+### 5.1 Selection
 
-Enough for `llvm-objdump -d` (with the CBC `MCDisassembler`) and `llvm-nm`. A dedicated
-`llvm-readobj --cbc-*` dumper (types, methods, terms, references, AOT tables, liveness)
-prints what `cbc-engine-initial-stage/tools/dis` prints, in LLVM style. Precedent:
-`lib/Object/WasmObjectFile.cpp` (much larger; CBC needs a small subset).
+`VariadicABIInfo::create` maps `Triple::cbc` to `CBCAArch64` (sub-arch `CBCSubArch_aarch64`) or `CBC` (x86-64). `ExpandVariadics::runOnModule` first calls `create` with the module triple; the host triples `x86_64` and `aarch64` have no ABI there, so for them it falls back to the module flag: if the module has `CBCModuleFlagKey` (or `isCBC()`), it builds the ABI from `cbc_aarch64-unknown-unknown` when the arch is `aarch64` and from `cbc-unknown-unknown` otherwise. A module without the flag and without a CBC triple is untouched.
 
-`lib/Object/ObjectFile.cpp`: `createObjectFile` dispatch on `file_magic::cbc_object`.
+### 5.2 Hooks
 
-## 7. `ExpandVariadics` (`lib/Transforms/IPO/ExpandVariadics.cpp`)
-
-Add `struct CBC final : public VariadicABIInfo` and `case Triple::cbc:` in
-`VariadicABIInfo::create` (line ~1127):
-
-| Hook | CBC implementation |
-|---|---|
-| `enableForTarget()` | true |
-| `vaListPassedInSSARegister()` | false (the host `va_list` is a struct on x86-64/AArch64 Linux) |
-| `vaListType(Ctx)` | the host `va_list` type: x86-64 `[1 x {i32, i32, ptr, ptr}]`; AArch64 Linux `{ptr, ptr, ptr, i32, i32}`; Apple arm64 `ptr` |
-| `vaListParameterType(M)` | `ptr` |
-| `initializeVaList(M, Ctx, Builder, VaList, Buffer)` | store the exhausted-register-area constants and `Buffer` as overflow area (`04-architecture.md` §10.1) |
-| `slotInfo(DL, Ty)` | host stack-slot rules: size rounded to 8, alignment `max(8, ABI align)` capped at 16; aggregates > 16 bytes (AArch64) passed indirectly |
-| `ignoreFunction(F)` | true for declarations (native functions keep the native variadic convention); **false for `nullptr`** — `expandCall` passes `CB->getCalledFunction()`, which is null for indirect calls, and those must be expanded |
-
-The pass must also skip call sites whose callee is a declaration (a native variadic call).
-If the existing pass rewrites all call sites of variadic function *types*, add a
-`VariadicABIInfo::ignoreCallSite(CallBase &)` hook returning true for direct calls to
-declarations. The pass runs inside the CBC link-time pipeline (`06-backend.md` §10),
-**after** `CBCPrepareFunctionAddresses` (whose native-variadic wrappers must be expanded)
-and after `CBCNativeCallLegalizer`. Direct calls to native variadic functions are left
-untouched and use the plain host ABI (the engine sets `al`, E7).
-
-Indirect variadic calls are expanded like direct ones by the existing loop over indirect
-calls in `ExpandVariadics::runOnModule` (`CB->isIndirectCall() && FTy->isVarArg()`). This
-is correct because every function pointer of variadic type that the program can form
-points to an *expanded* function: CBC variadic definitions are expanded, and the address of
-a native variadic function is replaced by the address of a CBC wrapper
-(`07-ir-passes.md` §4 step 1). A variadic native function pointer that native code hands
-back to the program (for example a `printf` address returned by a native library) would be
-called with the buffer convention and is unsupported, like other native-originated
-function pointers to variadic functions.
-
-## 8. Runtime libcalls (`include/llvm/IR/RuntimeLibcalls.td`)
-
-Add a `CBCSystemLibrary` with `IsCBC = LibcallPredicate<[{TT.isCBC()}]>`:
-
-* default C library names for `memcpy`, `memmove`, `memset`, `memcmp` (native libc),
-  libm entries (`fmod`, `floor`, `ceil`, `trunc`, `round`, `rint`, `nearbyint`,
-  `copysign` (only as fallback), `exp`, `log`, …) — the `LibmLibcallImpls` defaults,
-* compiler-rt integer routines for `i128`: `__multi3`, `__divti3`, `__udivti3`,
-  `__modti3`, `__umodti3`, `__ashlti3`, `__ashrti3`, `__lshrti3` (CBC-compiled builtins),
-* `__extendhfsf2`, `__truncsfhf2`, `__truncdfhf2` for `half`,
-* `__atomic_*` sized and generic libcalls for > 8-byte atomics,
-* no `__stack_chk_fail` (stack protector off by default), no `_Unwind_Resume` (CBC EH
-  lowers `resume` itself; `08-exceptions-and-sjlj.md` §4.4).
-
-Which libcalls are native and which are CBC-compiled does not matter to the backend: the
-linker resolves each name and the AsmPrinter emits an `AOT` or a CBC method reference
-accordingly (`06-backend.md` §8.3).
-
-## 9. Build system and registration
-
-| File | Change |
-|---|---|
-| `llvm/CMakeLists.txt` | add `CBC` to `LLVM_ALL_EXPERIMENTAL_TARGETS` (experimental first; promote to `LLVM_ALL_TARGETS` once stable) |
-| `llvm/lib/Target/CBC/CMakeLists.txt` | standard target CMake (`add_llvm_target(CBCCodeGen …)`, tablegen invocations: `-gen-register-info`, `-gen-instr-info`, `-gen-asm-writer`, `-gen-asm-matcher`, `-gen-disassembler`, `-gen-emitter`, `-gen-callingconv`, `-gen-dag-isel`, `-gen-subtarget`, `-gen-compress-inst-emitter`) |
-| `llvm/lib/Target/CBC/LLVMBuild` | not needed (removed in modern LLVM) |
-| `llvm/include/llvm/IR/IntrinsicsCBC.td` + include in `Intrinsics.td` | `llvm.cbc.*` intrinsics (`06-backend.md` §9) |
-| `llvm/test/CodeGen/CBC/lit.local.cfg`, `llvm/test/MC/CBC/lit.local.cfg` | `if not "CBC" in config.root.targets: config.unsupported = True` |
-| `llvm/utils/gn/secondary/...` | optional GN files |
-
-Use `-DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD=CBC` during development.
-
-## 10. Other target-independent touch points
-
-| Area | File | Change |
+| Hook | x86-64 `CBC` | AArch64 `CBCAArch64` |
 |---|---|---|
-| Jump tables | — | none in core; `CBCTargetLowering` returns `false` from `areJTsAllowed` |
-| Tail calls | — | none; `CBCTargetLowering::mayBeEmittedAsTailCall` false, `musttail` diagnosed |
-| Emulated TLS default | `include/llvm/TargetParser/Triple.h` `hasDefaultEmulatedTLS()` | return true for `isCBC()` |
-| Stack protector | clang driver default (`09-clang.md` §4) | — |
-| `TargetLibraryInfo` | `lib/Analysis/TargetLibraryInfo.cpp` `initializeLibCalls` | for `isCBC()`, generated from `CBCNativeLibc.def` (`10-linker-and-runtime.md` §5.4): mark unavailable every `CBC_LIBC_UNSUPPORTED` function (`qsort`, `bsearch`, …), every `long double` function that has a rename entry (`sinl`, `expl`, …; the optimizer must use the `double` names directly), the `_Complex double` library functions (they return two registers), and the `__float128` routines. This stops the optimizer from introducing calls to them (`printf → puts` is fine; forming `exp10l` or a `qsort` call must not happen). Functions handled by inline rules (`div`, `ldiv`, …) stay available: the legalizer expands calls to them |
-| `SimplifyLibCalls` | — | none; `TargetLibraryInfo` gating suffices |
-| Debug info | — | `CBCTargetMachine` drops debug info except function names/files (`StripDebugInfo` in the pipeline, keep `DISubprogram` file names for `sourceFile`). The strip runs **after** `CBCNativeCallLegalizer`, whose diagnostics use the debug locations (`07-ir-passes.md` §6) |
+| `enableForTarget()` | true | true |
+| `vaListPassedInSSARegister()` | false (the host `va_list` is a struct, passed by pointer) | false |
+| `vaListType(Ctx)` | `[1 x {i32, i32, ptr, ptr}]` | `{ptr, ptr, ptr, i32, i32}` |
+| `vaListParameterType(M)` | `ptr` | `ptr` |
+| `initializeVaList` | `gp_offset = 0`, `fp_offset = 48`, `overflow_arg_area = Buffer + 176`, `reg_save_area = Buffer` | `__stack = Buffer`, `__gr_top = __vr_top = null`, `__gr_offs = __vr_offs = 0` (clang's inline `va_arg` then always takes the stack path) |
+| buffer layout | a register-save-area image: 6 integer slots of 8 bytes (0..47), 8 FP/vector slots of 16 bytes (48..175), then the overflow area from 176; filled by `assignRegisterSaveSlot` | AAPCS64 stack-argument area: 8-byte slots, 16 for 16-byte-aligned types |
+| `slotInfo(DL, Ty)` | alignment `max(8, ABI)` capped at 16; structs larger than 16 bytes are passed indirectly | same, except homogeneous floating-point aggregates (at most four members) |
+| `ignoreFunction(F)` | `!F \|\| F->isDeclaration()` | same |
+
+`hasRegisterSaveArea()`, `resetRegisterSave()` and `assignRegisterSaveSlot()` are hooks added to the generic `VariadicABIInfo` (default: no save area, so other targets are unchanged); the x86-64 CBC ABI implements them so that coerced aggregates land in the slots clang's inline x86-64 `va_arg` reads. The buffer alignment (16) and the effect on `va_copy`/`vfprintf`: `07-ir-passes.md`. The variadic ABI of calls (host `al`, E7): `13-engine-changes.md`.
+
+### 5.3 `ignoreFunction`
+
+`ignoreFunction(F)` is `!F || F->isDeclaration()`. `expandCall` passes `CB->getCalledFunction()`, which is null for an indirect call, so:
+
+* direct calls to declarations (native variadic functions) keep the host convention;
+* **indirect calls keep the host convention too** (a pointer to `sprintf` passes a `double` in a float register); they reach the thin wrapper that keeps the original name of every defined variadic function, which forwards to the expanded `<name>.valist` body;
+* direct calls to CBC variadic definitions are expanded.
+
+A variadic function pointer therefore always points to a function with the host convention, whether it is CBC or native.
+
+### 5.4 Test
+
+`llvm/test/Transforms/ExpandVariadics/cbc-aarch64.ll` (`opt -passes=expand-variadics -expand-variadics-override=lowering`) checks the AArch64 buffer layout and `va_list` initialization. There is no x86-64 lit test for the pass; the end-to-end tests in `cbc-stdlib-tests` exercise variadic calls (not re-verified which cases; `11-testing-and-roadmap.md`).
+
+## 6. Shared support code and tools
+
+* **`CBCModeList`** (`include/llvm/Support/CBCModeList.h`, `lib/Support/CBCModeList.cpp`): the `SpecialCaseList`-based file that assigns `Bytecode`, `Native`, `Auto` or `NativeHint` to functions; used by clang (`clang/include/clang/AST/CBCModeResolver.h`, `lib/AST/CBCModeResolver.cpp`, `Sema/SemaCBC.cpp`, `CodeGenModule`) and lld (`lld/CBC/CBCLink.cpp`, `CBCPartition.cpp`). Specified in `31-native-functions.md`.
+* **`llc`** (`tools/llc/lib/llcdriver.cpp`): `-march=cbc` looks the target up by name in the registry instead of by triple and keeps the module's host triple (the CBC machine uses it for the data layout); CBC-flagged bitcode without `-march=cbc` is an error ("CBC bitcode cannot be codegen'd without -march=cbc"), so an ordinary `llc` cannot run X86 or AArch64 instruction selection on CBC IR.
+* **`tools/cbc-ld`**: only builds the runtime bitcode per flavour (`crt-cbc.bc`, `cbc_can_catch_stub.bc`) and the native `libcbc-main.a` (`10-linker-and-runtime.md`). `add_llvm_tool_subdirectory(cbc-ld)` in `tools/CMakeLists.txt`. The CBC link is `ld.lld --cbc`.
+
+## 7. Build system, registration and tests
+
+* CBC is **not** in `LLVM_ALL_TARGETS` or `LLVM_ALL_EXPERIMENTAL_TARGETS`. The repository's `configure.sh` passes `-DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD=CBC` (together with the `CBC_FLAVORS` list for the runtimes); a hand-configured build must do the same. `lld/CMakeLists.txt` adds `lld/CBC` (`lldCBC`, linked into `lldELF`).
+* The target's own CMake (`lib/Target/CBC/CMakeLists.txt`) runs TableGen only for the asm writer, calling convention, DAG ISel (hand-written selection, no patterns), instr info, register info and subtarget; there is no `-gen-disassembler`, `-gen-emitter` or `-gen-asm-matcher`. Components: `CBCCodeGen`, `LLVMCBCDesc`, `LLVMCBCDisassembler`, the asm parser, `CBCInfo`.
+* Tests: `llvm/test/CodeGen/CBC/*.ll` (13 files, `llc -march=cbc` and `llc -mtriple=cbc_*`; several use `-filetype=obj -cbc-print-instructions=<file>`; see `06-backend.md`), `llvm/test/Transforms/ExpandVariadics/cbc-aarch64.ll`, `lld/test/ELF/cbc-*` (`24-lld-integration.md`), `clang/test/{CodeGen,Driver,Sema,Preprocessor}/cbc-*` (`09-clang.md`). The directories have no `lit.local.cfg`, so a build without CBC in the experimental target list fails them instead of skipping (a gate `if not "CBC" in config.root.targets: config.unsupported = True` would fix this, §11). `llvm/test/MC/CBC` does not exist. Run a single test: `build-release/bin/llvm-lit -v llvm/test/CodeGen/CBC/<name>.ll`.
+
+## 8. Core components that are deliberately untouched
+
+| Component | How CBC gets by |
+|---|---|
+| `RuntimeLibcalls.td` | no CBC library; `CBCSubtarget::initLibcallLoweringInfo` installs the libm names (`ceil`, `floor`, `trunc`, `round`, `nearbyint`, `rint`, `fmod`, ...) that the default set lacks for this triple. Every libcall name is resolved by the link as a CBC method or a native symbol (`06-backend.md`) |
+| `TargetLibraryInfo`, `SimplifyLibCalls` | no CBC gating in core; the native/bytecode classification is done by the link (`31-native-functions.md`) |
+| `Triple::hasDefaultEmulatedTLS` | not extended; `-femulated-tls` is passed by the driver and `lld/CBC/CBCLink.cpp` sets `Options.EmulatedTLS = true` (`07-ir-passes.md`) |
+| `TargetLoweringObjectFileImpl`, `AsmPrinter` EH handlers | §4.3, §4.4 |
+| Jump tables, stack protector | per-function attributes `no-jump-tables` and no `ssp*` emitted by clang (`26-cbc-as-native-flavor.md`) |
+| `ELF.h`, `Magic`, `Object`, `ObjectYAML` | no `EM_CBC`, no `file_magic` value, no `ObjectFile` subclass (§10) |
+| `LangRef.md` | the two calling conventions are undocumented (§3) |
+
+## 9. Touch points in clang and lld (list only)
+
+* **clang** (`09-clang.md`): `include/clang/Basic/{Attr.td,AttrDocs.td,LangOptions.def,LangOptions.h,Diagnostic*Kinds.td,DiagnosticGroups.td}`, `include/clang/Options/Options.td`, `include/clang/Sema/Sema.h`, `include/clang/AST/CBCModeResolver.h`; `lib/AST/CBCModeResolver.cpp`; `lib/Basic/TargetInfo.cpp` (atomic widths); `lib/CodeGen/{BackendUtil,CodeGenModule,CodeGenFunction}.cpp` (module flag, per-function attributes); `lib/Driver/{Driver.cpp,ToolChains/CBC.cpp,ToolChains/Linux.cpp}` (the `-fcbc` link job comes from the Linux tool chain; there is no `CBCToolChain`); `lib/Frontend/{CompilerInvocation,InitPreprocessor}.cpp`; `lib/Parse/ParseDecl.cpp`; `lib/Sema/{SemaCBC,SemaChecking,SemaDecl,SemaDeclAttr,SemaExpr,SemaStmtAsm}.cpp`. Tests: `clang/test/CodeGen/cbc-*.c`, `Driver/cbc-*`, `Sema/cbc-*`, `Preprocessor/cbc-aarch64-no-neon.c`.
+* **lld** (`24-lld-integration.md`, `25-cbc-native-libraries.md`): `lld/CBC/*` (`CBCLink`, `CBCGC`, `CBCNative`, `CBCPartition`, `CBCWrap`); `lld/ELF/{Driver.cpp,Driver.h,DriverUtils.cpp,Config.h,Options.td,CBCOptions.{h,cpp},InputFiles.cpp,SymbolTable.cpp,VersionScriptMatcher.h}` (the `--cbc` mode and its options, host-runtime library list, native archive classification, version-script matching shared with the CBC link); `lld/include/lld/{CBC/CBCLink.h,Common/DeferredNativeLink.h}`; `lld/test/ELF/cbc-*`.
+
+## 10. `llvm-objdump` and the CBC disassembler
+
+### 10.1 Current state
+
+| Piece | State |
+|---|---|
+| Target registration `cbc` | `LLVMInitializeCBCDisassembler`, `CBCInstPrinter`, MC code emitter: registered; the installed `llvm-objdump --version` lists the `cbc` target (it links `AllTargetsDisassemblers`) |
+| Encoder | `encodeCBCInst` (`lib/Target/CBC/MCTargetDesc/CBCEncoding.cpp`): a hand-written switch over the `CBC::` opcodes; the opcode constants in `CBCOpcodes.h` are generated from the engine's `isa_opcodes.h` by `cbc-engine/tools/gen_cbc_opcodes.py` |
+| Decoder | `decodeCBCInst` (same file) decodes **only** `mov` (`0x15`), `movi` (`0x17`) and `ret` (`0x45` group, selector `0x11`); everything else returns false and `CBCDisassembler::getInstruction` answers `Fail` (`06-backend.md`) |
+| `.td` | `CBCInstrInfo.td` has no encoding bits, formats or `TSFlags`; there is no `-gen-disassembler` |
+| Object layer | no `file_magic::cbc_object`, no `CBCObjectFile`, no `BinaryFormat/CBC.h`, no `EM_CBC`, no `ELFRelocs/CBC.def`, no ObjectYAML support |
+
+Consequences:
+
+| Command | Result |
+|---|---|
+| `llvm-objdump -d x.cbc`, `llvm-readobj x.cbc` | "The file was not recognized as a valid object file" (checked on the output of `llc -march=cbc -filetype=obj`); `--triple=cbc` does not help |
+| `llvm-objdump -d product.so` | disassembles only the host `.text` (trampolines, the loader); the CBC image is data |
+| `llvm-objdump -D product.so` | also decodes `.rodata` as host instructions: garbage over the image (by construction, not re-run) |
+| `llvm-objdump -D --triple=cbc -j .rodata product.so` | the stub decoder over the whole container: mostly failures, because the header and the pool precede the code |
+
+CBC reaches an ELF only as a **data blob**: `__cbc_blob`, a private constant in `.rodata` of the host ELF (`lld/CBC/CBCWrap.cpp`, `25-cbc-native-libraries.md`). The `e_machine` is the host's and must stay so (`ld.so` and the trampolines need it); `Triple::cbc` maps to `EM_X86_64`/`EM_AARCH64` in `lld/ELF/InputFiles.cpp`. The blob is not a raw instruction stream: a 65-byte header, a unified pool, per-method code blocks (a preamble, then `codeSize` bytes of bytecode, then exception, liveness and stack-pointer tables), the type index and offset arrays (`03-cbc-file-format.md`). A method's code is reachable only through its method definition in the pool. There are no CBC relocations in a linked image: method, field and string indices are baked into the operands, so symbolization is a table lookup.
+
+### 10.2 What works today
+
+* `cbc-engine/tools/dis` (target `disasm`; `disasm [--no-resolve] file.cbc`): the full disassembler with resolved names, types and region references, built from the engine's `src/cbc/isa_parser.cpp`, `isa_disasm.cpp` and `isa_opcodes.h`. It is the reference (oracle) for any LLVM-side decoder.
+* `cbc-engine/tools/extract_cbc.py product -o x.cbc`: pulls the image out of a wrap ELF (the blob is `CBC\x01`-magic data with a 65-byte header).
+* `llc -march=cbc -filetype=obj -cbc-print-instructions=<file>` lists methods, blocks and instructions (MIR opcodes with encoded sizes, before final displacement patching), `llc -S` prints a debugging listing without branches (`06-backend.md`), and the link map `-Map=<f>.cbc` lists the image (`25-cbc-native-libraries.md`).
+
+### 10.3 Options for `llvm-objdump -d`
+
+Two different products have to be told apart. They do not share the ELF machine-type path.
+
+| Option | Work | Result | Cost (estimate) |
+|---|---|---|---|
+| **0. Keep the engine tools** | nothing; document `extract_cbc.py` + `disasm` | works today, full decoder, no LLVM dependency | none |
+| **1. Complete `decodeCBCInst`** | port the engine parser into the decoder (or a format switch); unknown bytes must return `Fail` with a sensible `Size` (never abort); add the missing opcodes to `CBCInstrInfo.td` so `CBCInstPrinter` has names; tests under `test/MC/Disassembler/CBC` comparing with the engine's `isa_disasm` | needed by every option below; alone it enables `llvm-mc --disassemble` on raw method bytes | the engine side is ~1250 lines (`isa_parser.cpp`) plus a 221-line opcode table; several days |
+| **2. `CBCObjectFile` for bare `.cbc`** | `file_magic::cbc_object` on `CBC\x01` (`BinaryFormat/Magic.h`, `lib/BinaryFormat/Magic.cpp`); `include/llvm/BinaryFormat/CBC.h` (magic, 65-byte header size, tags); `include/llvm/Object/CBCObjectFile.h`, `lib/Object/CBCObjectFile.cpp`: a read-only `ObjectFile`, one `isText()` section per method named `<Type>.<method>`, symbols at method starts, contents = bytecode only, `getArch() → Triple::cbc`, no relocations; dispatch in `lib/Object/ObjectFile.cpp` and `Binary.cpp`; CMake | `llvm-objdump -d x.cbc`, `llvm-nm x.cbc`; precedent `WasmObjectFile`/`DXContainer` (custom `ObjectFile`, not `EM_*`); optionally `tools/llvm-objdump/CBCDump.cpp` for a header dump | needs option 1 and a parser of the pool down to code blocks (the code-block preamble is ULEB/u8 fields: slot counts, masks, `codeSize`); about a week |
+| **3. CBC inside a wrap ELF** | on top of option 2: find `__cbc_blob` (or a `PROGBITS` slice beginning with `CBC\x01`) in `llvm-objdump` or the `Object` layer, parse it with the same reader and disassemble the method bodies with the CBC target (not the host one); a complete dump shows host `.text` and CBC methods | `llvm-objdump -d product.so` shows both ISAs | small once option 2 exists; must not set `SHF_EXECINSTR` on the blob |
+| **4. Listing from the writer** | `CBCFileWriter` already knows every `MCInst`; extend `-cbc-print-instructions` (or add `--cbc-emit-listing`) to print final bytes and resolved targets | no decoder needed for compiler-produced images; useless for third-party images | small; does not help objdump of linked products |
+| **5. `EM_CBC` relocatable objects** | `10-linker-and-runtime.md` Appendix A (`EM_CBC`, `CBC.def`, `CBCELFObjectWriter`, ObjectYAML, lld stops mapping `Triple::cbc` to the host machine); raw bytecode in `SHF_EXECINSTR` sections, without the header and the code-block prefixes | closest analogue is BPF (`EM_*`, executable `.text`, complete decoder) | postponed with phase 2; do **not** retarget wrap DSOs to `EM_CBC` (breaks `ld.so` and the trampolines) |
+
+Minimal useful product: options 1 + 2 (+ 3 for shipped products). SPIR-V is the warning example: it has a magic and a target but `createBinary` rejects it, so registering the target is not enough.
+
+Optional quality on top: `CBCInstPrinter` with an object context that symbolizes `@mref(N)` / `@image` operands; `CBCMCInstrAnalysis` for branch targets within a method; tests `test/tools/llvm-objdump/CBC/`.
+
+### 10.4 Decoder pitfalls
+
+1. **Bytecode is not at section offset 0** of the blob (§10.1).
+2. **Variable length**: fixed nibbles plus ULEB/SLEB tails; the decoder must report the exact `Size` (`02-isa-encoding.md`). On failure skip one byte (or implement `suggestBytesToSkip`).
+3. **Grouped opcodes**: `RegSymGroup` (`0x44`) and `RegGroup` (`0x45`), the float groups and the memory ops use a second nibble or selector to choose `ret`, `alloca`, `call.indirect`, ...
+4. **Split immediates** (`lo4` in the nibble byte plus `sleb << 4`) and the **`WidePrefix` (`0x13`)** that widens the *following* instruction.
+5. **Whole file in one MC section**: the asm printer emits the entire image into one text section (§4.1), so an objdump-side reader must slice methods itself (options 2 and 3); only phase 2 would put methods into separate sections.
+6. **Two ISAs in one DSO**: a complete product dump interleaves host and CBC code.
+
+### 10.5 Can TableGen generate the decoder?
+
+Not with stock `-gen-disassembler`. `FixedLenDecoderEmitter` assumes a fixed-width bit pattern in `Inst{...}`, a size known before decoding and bitfield operands; CBC has variable length, split immediates, group opcodes and a prefix, and `CBCInstrInfo.td` has no `Inst` bits at all (`Size = 1`, no `TSFlags`; the encoding lives in the `encodeCBCInst` switch). `DisassemblerEmitter.cpp` special-cases WebAssembly for the same reason. What can be automated:
+
+| Approach | What it gives | Remaining hand-written code |
+|---|---|---|
+| Format class + `TSFlags` (`FmtRR`, `FmtMovImm`, `FmtRegGrp`, ...) in `CBCInstrInfo.td` | opcode, format and operand metadata shared by encoder and decoder; adding `ADD64rr` means declaring its format once | about 15 per-format parsers and printers |
+| Wasm-style custom emitter (`CBCDisassemblerEmitter`) | byte/selector → `CBC::Opcode` plus operand descriptors (`NibbleReg`, `SplitSlebImm`, `U16`, ...) | LEB and nibble merge, wide prefix, group dispatch; worth it only after formats exist in `.td` |
+| Generate tables from the engine (script, as `gen_cbc_opcodes.py` already does for the opcode names) | decode tables from `isa_opcodes.h`/`isa_parser.cpp`, the single source of truth, without fighting the bit-pattern model | the decode loop |
+
+Recommendation: port `isa_parser.cpp` into a format-driven `decodeCBCInst` first (option 1), add formats and `TSFlags` to the `.td` so that encoder and decoder share one format enum, and consider a custom emitter last. TableGen can keep opcode, format and operand metadata in sync; it cannot replace the LEB/nibble/group decode loop as it does for RISC-V or AArch64.
+
+## 11. Open items and potential improvements
+
+* **Unused calling-convention IDs** `CBC_Native` and `CBC_Entry` (§3): remove them (and the two keywords) from `CallingConv.h`, the lexer/parser and the writer, or give them a user; either way document in `LangRef.md`. Small.
+* **lit gating**: add `lit.local.cfg` to `llvm/test/CodeGen/CBC` (`config.unsupported` when `CBC` is not in `config.root.targets`) so builds without the experimental target skip the tests instead of failing. Trivial.
+* **Triple unit tests**: `unittests/TargetParser/TripleTest.cpp` has no case for `cbc_x86_64`/`cbc_aarch64` parsing, normalization, object format, pointer width and data layout. Small.
+* **x86-64 `ExpandVariadics` lit test** (register-save-area layout, `initializeVaList`, aggregates): only the AArch64 flavour has one (§5.4). Small.
+* **Private triples**: `Triple::cbc` could be dropped entirely if the `llc -mtriple=cbc_*` tests used `-march=cbc` with host triples and `ExpandVariadics` relied only on the module flag; it would remove the `Triple.cpp`/`TargetDataLayout.cpp` footprint and the exhaustive-switch cases in clang. Not done because the private spellings are harmless and keep the tests short.
+* **`llvm-objdump` support** (§10.3): full `decodeCBCInst` (option 1) and `CBCObjectFile` (option 2), then wrap ELF slicing (option 3); formats and `TSFlags` in the `.td` (§10.5). Until then `cbc-engine/tools/dis` and `extract_cbc.py` are the tools.
+* **Phase 2** (`EM_CBC` objects, `10-linker-and-runtime.md` Appendix A): postponed; nothing of it exists in the LLVM tree.
+* **`LangRef.md`** and `docs/` have no CBC text (calling conventions, the `"CBC"` module flag); only needed if CBC is ever proposed upstream.

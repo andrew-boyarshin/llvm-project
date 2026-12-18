@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// The single predicate behind Level 2 (agents/32): "must this function be
+// The single predicate behind Level 2 (agents/31): "must this function be
 // compiled to host code?". Used by the classifier (clang -c and lld), by the
 // fallback=error diagnostics and by CBCRejectUnsupportedIR.
 //

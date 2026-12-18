@@ -82,7 +82,7 @@ bool isTargetSIMDIntrinsic(const Function *Callee) {
 void checkFunction(Function &F) {
   if (F.isDeclaration())
     return;
-  // One predicate for fallback and rejection (agents/32 §1.1): what reaches
+  // One predicate for fallback and rejection (agents/31 §3.3): what reaches
   // this pass is a function that stayed bytecode and still contains
   // something CBC cannot represent.
   CBCUnsupportedReason Why;
@@ -93,7 +93,7 @@ void checkFunction(Function &F) {
 
 // Globals of long double / fp80 / fp128 type are plain bytes in the data
 // image (CBCLowerGlobals writes the constant); only code that computes with
-// them is unsupported, and that code is native (agents/32).
+// them is unsupported, and that code is native (agents/31).
 
 class CBCRejectUnsupportedIRLegacy : public ModulePass {
 public:

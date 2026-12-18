@@ -18,7 +18,7 @@
 #   <prefix>/include/P/c++/v1/__config_site, module.modulemap
 # P = cbc.aarch64-unknown-linux-android for aarch64 (the API level is not part of it).
 # The aarch64 flavor needs a CBC compiler that implements it (CBCTargetMachine
-# currently rejects it; agents/28-aarch64-flavour-plan.md).
+# currently rejects it; agents/26-cbc-as-native-flavor.md).
 set -euo pipefail
 
 if [[ $# -lt 2 || $# -gt 3 || -z "${1:-}" || -z "${2:-}" ]]; then

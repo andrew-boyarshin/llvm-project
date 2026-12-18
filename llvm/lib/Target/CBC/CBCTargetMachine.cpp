@@ -41,7 +41,7 @@ static Reloc::Model getReloc(std::optional<Reloc::Model> RM) {
 
 static bool isSupportedCBCTriple(const Triple &TT) {
   // Host-triple bitcode (-fcbc) or legacy cbc_<arch>-* private triples.
-  // AArch64: the Android flavour (agents/28); the backend itself is OS-neutral.
+  // AArch64: the Android flavour (agents/26); the backend itself is OS-neutral.
   return TT.isCBCHostX86_64() || TT.getArch() == Triple::x86_64 ||
          TT.isCBCHostAArch64() || TT.getArch() == Triple::aarch64;
 }
@@ -77,7 +77,7 @@ MachineFunctionInfo *CBCTargetMachine::createMachineFunctionInfo(
 }
 
 void CBCTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
-  // Level 2 (agents/32): decide before any inliner runs, in clang's prelink
+  // Level 2 (agents/31): decide before any inliner runs, in clang's prelink
   // pipeline and in lld's.
   PB.registerPipelineStartEPCallback(
       [](ModulePassManager &MPM, OptimizationLevel) {

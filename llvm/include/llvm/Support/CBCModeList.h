@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// A mode list (agents/31 §2.2) assigns the CBC mode of functions from outside
+// A mode list (agents/31 §2.3) assigns the CBC mode of functions from outside
 // the source: sections [native], [native-hint], [bytecode], [auto]; entries use the prefixes
 // src:, mainfile:, fun: (IR name) and name: (demangled name). Shared by clang
 // (-fcbc-mode-list=) and lld (--cbc-mode-list=). Later entries win.

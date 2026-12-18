@@ -1,4 +1,4 @@
-// CBC on Android arm64 (agents/28-aarch64-flavour-plan.md, P0): install layout names and
+// CBC on Android arm64 (agents/26-cbc-as-native-flavor.md, P0): install layout names and
 // driver acceptance only. Code generation for this flavour is not implemented yet, so
 // every RUN line here uses -### (no compilation).
 

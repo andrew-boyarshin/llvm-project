@@ -1,6 +1,6 @@
 ; REQUIRES: x86
 ;; --version-script under --cbc: a definition is exported exactly when a native lld link would export it
-;; (agents/36 D1). Exact patterns beat wildcards, `local:` patterns count, named version nodes count.
+;; (agents/24 §6). Exact patterns beat wildcards, `local:` patterns count, named version nodes count.
 ;; The deferred native link is not available in the lit environment; the list of exports is printed before it.
 ; RUN: rm -rf %t && split-file %s %t && cd %t
 ; RUN: llvm-as a.ll -o a.bc

@@ -227,7 +227,7 @@ Linux::Linux(const Driver &D, const llvm::Triple &Triple, const ArgList &Args)
     : Generic_ELF(D, Triple, Args),
       CBCMode(Args.hasFlag(options::OPT_fcbc, options::OPT_fno_cbc, false)) {
   if (CBCMode) {
-    // x86-64 Linux, and AArch64 Android (agents/28; AArch64 glibc is deferred).
+    // x86-64 Linux, and AArch64 Android (agents/26; AArch64 glibc is deferred).
     const bool Supported =
         (Triple.getArch() == llvm::Triple::x86_64 && Triple.isOSLinux()) ||
         (Triple.getArch() == llvm::Triple::aarch64 && Triple.isAndroid());
@@ -604,8 +604,8 @@ void Linux::addClangTargetOptions(const llvm::opt::ArgList &DriverArgs,
       CC1Args.push_back("-fvisibility=hidden");
     // -fcbc-simd: portable hides the SIMD feature macros (and on AArch64
     // disables NEON) so portable code takes its scalar paths; native keeps
-    // them and SIMD functions fall back to host code (agents/32 §2.2).
-    // Default: native on both (measured call costs, agents/32 §10).
+    // them and SIMD functions fall back to host code (agents/31 §3.4).
+    // Default: native on both (measured call costs, agents/31 §12.1).
     {
       bool Portable = false;
       if (const llvm::opt::Arg *A =

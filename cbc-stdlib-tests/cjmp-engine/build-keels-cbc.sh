@@ -114,7 +114,7 @@ stage_link() {
   export CANGJIE_HOME="$KEELS_WORK/cjhome" KEELS_LINKSET="$KEELS_WORK/linkset.json"
   [[ -f "$KEELS_LINKSET" ]] || KEELS_LINKSET="$HERE/linkset.json"
   bash "$HERE/link.sh" -L"$KEELS_WORK/stublibs" -Wl,--version-script="$MAP" -fcbc-mode-list="$HERE/variadic-exports.modelist" -Wl,--gc-sections \
-    -Wl,--cbc-short-names -Wl,--icf=all -Wl,--pack-dyn-relocs=android   # agents/40 phase A, agents/45 level 1; android packing as the original library (no RELR)
+    -Wl,--cbc-short-names -Wl,--icf=all -Wl,--pack-dyn-relocs=android   # agents/03 phase A, agents/24 level 1; android packing as the original library (no RELR)
   [[ -f "$W/libkeels_cbc.so" ]] || { tail -20 "$W/link.log"; die "link failed (see $W/link.log)"; }
   ls -l "$W/libkeels_cbc.so"
 }

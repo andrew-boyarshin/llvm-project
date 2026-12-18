@@ -1,5 +1,5 @@
 ; REQUIRES: x86
-;; --cbc-internalize (agents/47) is the default: a hidden definition that nothing outside the image names gets
+;; --cbc-internalize (agents/39) is the default: a hidden definition that nothing outside the image names gets
 ;; internal linkage before the whole-program optimization, so the last call is inlined and the out-of-line copy is
 ;; deleted. --no-cbc-internalize keeps it. Names that something else refers to stay: native inputs (also under
 ;; --wrap), llvm.used, aliases, -u, the entry symbol, and native-mode functions.

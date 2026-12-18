@@ -381,7 +381,7 @@ static void addDependentLibrary(Ctx &ctx, StringRef specifier,
                                 const InputFile *f) {
   if (!ctx.arg.dependentLibraries)
     return;
-  // The toolchain's own bitcode (libc++abi.a ...) asks for pthread, m, ...: the host ELF has them already (agents/37 §4.5).
+  // The toolchain's own bitcode (libc++abi.a ...) asks for pthread, m, ...: the host ELF has them already (agents/24 §3.5).
   if (ctx.arg.cbcMode && cbcIsHostRuntimeLib(specifier))
     return;
   if (std::optional<std::string> s = searchLibraryBaseName(ctx, specifier))

@@ -487,7 +487,7 @@ public:
   /// (files, functions, variables) should not be instrumented.
   std::vector<std::string> NoSanitizeFiles;
 
-  /// -fcbc-mode-list= files and -fcbc-default-mode= (agents/31 §2.2).
+  /// -fcbc-mode-list= files and -fcbc-default-mode= (agents/31 §2.3).
   std::vector<std::string> CBCModeListFiles;
   std::string CBCDefaultMode;
 

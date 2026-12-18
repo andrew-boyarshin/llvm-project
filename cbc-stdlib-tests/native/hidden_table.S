@@ -1,4 +1,4 @@
-// Hidden native function and variable (agents/34): reachable from CBC only through the host's native table.
+// Hidden native function and variable (agents/30): reachable from CBC only through the host's native table.
 #if defined(__x86_64__)
   .text
   .globl nat_hidden_add

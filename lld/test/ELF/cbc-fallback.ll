@@ -1,5 +1,5 @@
 ; REQUIRES: x86
-;; Level 2 (agents/32): functions CBC cannot represent are compiled natively.
+;; Level 2 (agents/31): functions CBC cannot represent are compiled natively.
 ; RUN: rm -rf %t && split-file %s %t && cd %t
 ; RUN: llvm-as asm.ll -o asm.bc
 ; RUN: llvm-as intrin.ll -o intrin.bc

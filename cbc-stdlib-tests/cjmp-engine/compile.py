@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """See agents/35-cjmp-engine-port.md.
-Compile every Android arm64 TU of the CJMP-Engine (keels) GN build with the CBC toolchain (agents/33 features).
+Compile every Android arm64 TU of the CJMP-Engine (keels) GN build with the CBC toolchain (agents/31 features).
 C/C++ -> CBC bitcode (clang -fcbc, native fallback on), .S -> native object (assembler is not affected by -fcbc).
 usage: run.py JOBS [only-failed-from res.json]"""
 import json, shlex, subprocess, sys, os, concurrent.futures as cf, time, re

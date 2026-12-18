@@ -7,7 +7,7 @@
 //===----------------------------------------------------------------------===//
 //
 // Decides whether a function is native, bytecode or auto under -fcbc
-// (agents/31 §2.2): mode list > [[clang::cbc]] attribute > -fcbc-default-mode.
+// (agents/31 §2.3): mode list > [[clang::cbc]] attribute > -fcbc-default-mode.
 // Shared by CodeGen (the "cbc-mode" IR attribute) and Sema (warnings are not
 // issued in native functions).
 //

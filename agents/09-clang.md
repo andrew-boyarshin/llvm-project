@@ -1,330 +1,218 @@
 # 09 — Clang Support
 
-Paths are relative to `llvm-project-upstream/clang`.
+This document specifies what clang does for CBC: how `-fcbc` selects the target, what is host and what is overlaid
+in the front end, the code-generation rules (ABI, per-function attributes, module flags, exceptions), the Sema
+diagnostics, the driver defaults, the headers CBC installs, and the clang tests. Paths are relative to
+`llvm-project-upstream/clang` unless they start with another top-level directory. It does not repeat the policy
+documents: the user interface and the flavours are in `26-cbc-as-native-flavor.md`, the per-function native/bytecode
+choice (the `cbc` attribute, `-fcbc-mode-list`, the classifier) in `31-native-functions.md`, the link command line
+in `24-lld-integration.md`.
 
-**Work scope.** Only the x86-64 Linux flavour (`cbc_x86_64-unknown-linux-gnu`) is in the
-current work scope. The AArch64 Linux columns and notes below are the design for the
-follow-up flavour (`04-architecture.md` §2): `CBCTargetInfo` accepts the AArch64
-sub-architecture (so that `-dM -E` and the type model can be tested early and cheaply), but
-the driver and the backend reject code generation for it until the follow-up. The Darwin
-cases are listed for completeness and are not planned.
+Related: `26-cbc-as-native-flavor.md` (host triple + `-fcbc`, flavours), `31-native-functions.md` (modes,
+classifier, diagnostics), `24-lld-integration.md` (the link job), `25-cbc-native-libraries.md` (what a link
+produces), `06-backend.md` (calling-convention tables, aggregate placement), `08-exceptions-and-sjlj.md`,
+`10-linker-and-runtime.md` (crt, runtime layout), `14-libcxx.md`.
 
-## 1. `lib/Basic/Targets/CBC.{h,cpp}` — `CBCTargetInfo`
+## 1. Selection and the target model
 
-Registered in `lib/Basic/Targets.cpp` `AllocateTarget`:
+### 1.1 `-fcbc` on the host triple
 
-```cpp
-case llvm::Triple::cbc:
-  if (Triple.getSubArch() != llvm::Triple::CBCSubArch_x86_64 &&
-      Triple.getSubArch() != llvm::Triple::CBCSubArch_aarch64)
-    return nullptr;
-  switch (os) {
-  case llvm::Triple::Linux:  return std::make_unique<LinuxTargetInfo<CBCTargetInfo>>(Triple, Opts);
-  case llvm::Triple::Darwin: case llvm::Triple::IOS: case llvm::Triple::MacOSX:
-                             return std::make_unique<DarwinTargetInfo<CBCTargetInfo>>(Triple, Opts);
-  default:                   return std::make_unique<CBCTargetInfo>(Triple, Opts);
-  }
-```
+CBC is not a clang architecture. The only spelling is `-fcbc` (`-fno-cbc` negates it) on the host triple
+(`--target=x86_64-unknown-linux-gnu -fcbc`, `--target=aarch64-linux-android23 -fcbc`); `--target=cbc_*` is the error
+`err_drv_cbc_not_an_arch` (`lib/Driver/Driver.cpp`, `getToolChain`). `LangOptions::CBC` (`LANGOPT(CBC …)`) is set by
+`-fcbc` and carried into cc1 by `Linux::addClangTargetOptions` (§4.1). The supported combinations are `x86_64` +
+Linux and `aarch64` + Android (`Linux::Linux`); anything else is `err_drv_cbc_unsupported_target`; `-fopenmp` is
+`err_drv_cbc_fopenmp`. User interface, flavours and what each product is: `26 §1.1`, `26 §4`, `25 §1.1`.
 
-Wrapping with `LinuxTargetInfo`/`DarwinTargetInfo` gives the OS macros (`__linux__`,
-`__gnu_linux__`, `__unix__`, `__APPLE__`, …) and OS type conventions automatically.
+### 1.2 Host `TargetInfo`, overlaid
 
-### 1.1 Type model (must equal the host ABI)
+There is no `CBCTargetInfo` (no file under `lib/Basic/Targets` is CBC specific). The compilation uses the host's
+`X86_64TargetInfo`/`AArch64leTargetInfo` unchanged, so the type model, struct layouts, `va_list`, `long double`,
+`__int128`, bit-field rules and the host-header macros are exactly the host's: that is what makes host headers and
+native libraries usable (`26 §2.1`). Everything CBC-specific is keyed on `LangOpts.CBC` and lives in these places:
 
-| Property | x86-64 flavour | AArch64 Linux flavour |
-|---|---|---|
-| `PointerWidth/Align` | 64/64 | 64/64 |
-| `long`, `long long` | 64 | 64 |
-| `SizeType`, `PtrDiffType`, `IntPtrType`, `IntMaxType`, `Int64Type` | `unsigned long`, `long`, `long`, `long`, `long` | same |
-| `char` signedness | signed | **unsigned** (driver default, §4.3) |
-| `WCharType` | `int` | `unsigned int` |
-| `WIntType` | `unsigned int` | `unsigned int` |
-| `Char16Type`/`Char32Type` | `uint_least16_t`/`uint_least32_t` | same |
-| `SuitableAlign`, `NewAlign` | 128 | 128 |
-| `LongDoubleWidth/Align/Format` | **64 / 64 / IEEEdouble** | **64 / 64 / IEEEdouble** |
-| `HasFloat128`, `HasIbm128` | false | false |
-| `HasFloat16` (storage-only `_Float16`) | true | true |
-| `HasLegalHalfType` | false | false |
-| `HasInt128Type()` | true | true |
-| `MaxAtomicPromoteWidth`, `MaxAtomicInlineWidth` | 64 | 64 |
-| `UseZeroLengthBitfieldAlignment`, `UseBitFieldTypeAlignment` | host values | host values (AArch64 sets `UseZeroLengthBitfieldAlignment = true`) |
-| `getBuiltinVaListKind()` | `X86_64ABIBuiltinVaList` | `AArch64ABIBuiltinVaList` (Darwin: `CharPtrBuiltinVaList`) |
-| data layout | `04-architecture.md` §2.1 | |
-
-Copy the bit-field and alignment flags from `X86_64TargetInfo` /
-`AArch64leTargetInfo` constructors (`lib/Basic/Targets/X86.h`, `AArch64.cpp`) so struct
-layouts match native code exactly; this is what makes host headers and native libraries
-usable.
-
-### 1.2 Predefined macros (`getTargetDefines`)
-
-Always:
-
-```
-__CBC__ 1        __cbc__ 1        __CBC_ENGINE_ABI__ 1
-__CBC_HOST_X86_64__ 1   or   __CBC_HOST_AARCH64__ 1
-__CBC_SHADOW_STACK__ 1
-__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1/_2/_4/_8 1
-__FLT_EVAL_METHOD__ 0
-```
-
-Host identity macros needed by host headers (glibc selects word size, struct layouts and
-syscall numbers from them):
-
-* x86-64: `__x86_64__`, `__x86_64`, `__amd64__`, `__amd64`, `__LP64__`, `_LP64`.
-* AArch64: `__aarch64__`, `__AARCH64EL__`, `__ARM_64BIT_STATE`, `__ARM_PCS_AAPCS64`,
-  `__ARM_ARCH 8`, `__ARM_ARCH_PROFILE 'A'`, `__LP64__`, `_LP64`.
-
-**Not** defined (there are no such instructions; code guarded by them must take the
-portable path): `__SSE__`, `__SSE2__`, `__SSE_MATH__`, `__MMX__`, `__AVX*`, `__ARM_NEON`,
-`__ARM_FEATURE_*`, `__ARM_FP`, `__SEG_FS`, `__SEG_GS`, `__GCC_ASM_FLAG_OUTPUTS__`.
-Some portable code assumes x86-64 implies SSE2 and includes `<emmintrin.h>` under
-`__x86_64__`; that code fails to compile and needs `#if !defined(__CBC__)`. This is the
-price of reusing host headers; `09` §5.1 lists the mitigations.
-
-### 1.3 Other `TargetInfo` hooks
-
-| Hook | Behaviour |
+| Place | What it does under `-fcbc` |
 |---|---|
-| `getTargetBuiltins` | `__builtin_cbc_gcpoint()`, `__builtin_cbc_fcb()` (the fiber control block, `ld.fcb`) |
-| `getGCCRegNames`, `getGCCRegAliases` | empty |
-| `validateAsmConstraint` | false (inline asm rejected, §3.3) |
-| `getClobbers` | `""` |
-| `isCLZForZeroUndef` | false (expansion defines `clz(0)`) |
-| `hasBitIntType` | true (`_BitInt(N)` up to 128 lowered by LLVM; larger via `ExpandLargeDivRem`) |
-| `getABI`/`setABI` | `"cbc-sysv"` / `"cbc-aapcs"` |
-| `hasFeature("cbc")` | true |
-| `checkCallingConvention` | `CC_C` only (reject `vectorcall`, `regcall`, `ms_abi`, `sysv_abi`, `preserve_*`, `swiftcall`) |
-| `getStaticInitSectionSpecifier` | none |
-| `hasSjLjLowering` | false |
-| `getUnwindWordWidth` | 64 |
+| `lib/Basic/TargetInfo.cpp` (`adjust`) | caps `MaxAtomicPromoteWidth` and `MaxAtomicInlineWidth` at 64 (the engine's atomics are at most 64 bits; 16-byte atomics become compiler-rt `__atomic_*` calls even where the host advertises `cx16`) |
+| `lib/Frontend/InitPreprocessor.cpp` | the CBC macros (§1.3), `-fcbc-simd=portable` undefinitions |
+| `lib/CodeGen/BackendUtil.cpp` | always creates the CBC `TargetMachine` (found in the target registry by name, without rewriting the host triple), with an empty CPU and feature string, so that `-c` bitcode, TTI and any `-S` use CBC and never the host's backend |
+| `lib/CodeGen/CodeGenFunction.cpp`, `CodeGenModule.cpp` | per-function attributes and module flags (§3.4) |
+| `lib/Sema/SemaCBC.cpp` and the call sites in `SemaDecl.cpp`, `SemaExpr.cpp`, `SemaStmtAsm.cpp`, `SemaDeclAttr.cpp` | the `cbc` attribute and the diagnostics (§2) |
+| `lib/Driver/ToolChains/Linux.cpp`, `CBC.cpp` | the driver (§4) |
 
-## 2. `long double`
+`Triple::cbc` still exists in LLVM (`llvm/lib/Target/CBC` is registered under that name, `26 §1.3`), but a clang
+compilation never has it as its triple.
 
-`long double` is IEEE double. Effects:
+### 1.3 Predefined macros
 
-* `sizeof(long double) == 8`, `LDBL_MANT_DIG == 53`. Code that relies on extended
-  precision loses it (common in some numerical code; rare elsewhere).
-* Calls to native `*l` math functions and `strtold` would pass a double where native code
-  expects x87/quad data. Clang marks such declarations (§3.4) and `CBCNativeCallLegalizer`
-  renames the calls to the `double` functions (`sinl` → `sin`, `strtold` → `strtod`;
-  table in `10-linker-and-runtime.md` §5.4); a native function with `long double` in its
-  prototype and no rename entry is a link-time error.
-* **Format strings.** Native `printf` reads a 16-byte `long double` for `%Lf`, and native
-  `scanf` writes one for `%Lf`, so `%L` with a floating conversion (`a A e E f F g G`) is
-  wrong on CBC. In `Sema::CheckFormatArguments` (the existing printf/scanf format checker,
-  `clang/lib/Sema/SemaChecking.cpp`, which parses the string with
-  `analyze_format_string::ParsePrintfString`/`ParseScanfString`), when the target is CBC:
-  * a constant format string containing such a conversion is an **error**
-    `err_cbc_format_long_double`: `'%Lf' is not supported on CBC: long double is double;
-    use '%f'` (printf family) or `use '%lf'` (scanf family), with a fix-it that removes
-    the `L` (printf) or replaces it with `l` (scanf). Wide-character variants
-    (`wprintf(L"%Lf")`) are checked the same way;
-  * a non-constant format string in a call that passes a `long double` or `long double *`
-    variadic argument is a warning `-Wcbc-format-long-double` (on by default).
+Always defined under `-fcbc`: `__CBC__`, `__cbc__`, `__CBC_ENGINE_ABI__`, `__CBC_SHADOW_STACK__` (the last two are not
+tested anywhere in the tree). The host's macros stay: `__x86_64__`, `__SSE2__`, `__SIZEOF_LONG_DOUBLE__ 16`,
+`__LDBL_MANT_DIG__ 64` (x87) on x86-64; on AArch64 Android `__CHAR_UNSIGNED__`, `__WCHAR_UNSIGNED__`,
+`__LDBL_MANT_DIG__ 113` (fp128), `__ARM_NEON`. `-fcbc-simd=portable` (cc1 `-fcbc-simd-portable`) additionally
+undefines the vector feature macros: on x86-64 SSE3 and above, AVX*, FMA, F16C, BMI*, POPCNT, LZCNT, PCLMUL, AES,
+SHA, VAES, GFNI (the SSE2 baseline stays, the ABI and libc headers need it); on AArch64 `__ARM_NEON*`, the
+`__ARM_FEATURE_*` vector/crypto/SVE macros, and the driver adds `-target-feature -neon`. The default is `native`
+(keep the macros; functions that use SIMD become native, `31-native-functions.md`). `__CBC_HOST_*` macros do not exist.
 
-  The format checker applies to the functions clang knows as format functions: the
-  builtin printf/scanf family and every declaration with `__attribute__((format))`.
-  Rewriting the string at compile time was considered and rejected: the literal may be
-  shared, and silently changing user strings is surprising.
-* `-Wcbc-long-double` (on by default) warns on the first use of `long double` in a
-  translation unit.
+## 2. `long double`, inline asm, target builtins: Sema
 
-## 3. `lib/CodeGen`
+`long double` is the host's (80-bit x87 on x86-64, fp128 on AArch64); there is no format-string check and no renaming
+of `*l` library calls. A function that computes with it, contains inline asm or a target builtin, or has an
+unsupported signature is classified native (`26 §3`, `31-native-functions.md`); the policy, with the
+use/declaration table, is not repeated here. What clang adds is diagnostics, all in `lib/Sema/SemaCBC.cpp`, group
+`-Wcbc-unsupported`, and only when **`-fcbc-fallback=error`** is given (without it these constructs are fine: the
+function goes native), never in system headers, never inside a function that resolves to native by attribute,
+mode list or `-fcbc-default-mode`:
 
-### 3.1 ABI lowering delegates to the host
+| Warning | Where raised |
+|---|---|
+| `warn_cbc_long_double` ("'long double' operations are not available in CBC code") | floating literal, variable definition, function definition whose type involves `long double` (also `_Complex long double`, pointers and arrays of it), `va_arg` |
+| `warn_cbc_inline_asm` | `asm` statements (`SemaStmtAsm.cpp`) |
+| `warn_cbc_target_builtin` | calls to target builtins |
+| `warn_cbc_target_attr` | `__attribute__((target(...)))` |
 
-`X86_64ABIInfo` and `AArch64ABIInfo` are file-local classes today. Expose factories:
+Mode errors independent of the fallback option: `err_cbc_mode_mismatch` (conflicting `cbc(...)` on redeclarations),
+`err_cbc_always_inline_native` (an `always_inline` function that is `cbc(native)` and would be inlined into bytecode
+or the reverse), `err_cbc_native_main` (`main` is the entry and cannot be native). The attribute's parsing
+(`cbc(auto)` although `auto` is a keyword), `-fcbc-mode-list=`, `-fcbc-default-mode=` and the remark
+`-Rcbc-native` (`remark_cbc_native`) are specified in `31 §2.2`–`§2.3`, `31 §3.4`, `31 §7`.
 
-```cpp
-// lib/CodeGen/TargetInfo.h
-std::unique_ptr<ABIInfo> createX86_64ABIInfo(CodeGenTypes &CGT, X86AVXABILevel AVXLevel);
-std::unique_ptr<ABIInfo> createAArch64ABIInfo(CodeGenTypes &CGT, AArch64ABIKind Kind);
-std::unique_ptr<TargetCodeGenInfo> createCBCTargetCodeGenInfo(CodeGenModule &CGM);
-```
+## 3. Code generation
 
-`lib/CodeGen/Targets/CBC.cpp`:
+### 3.1 ABI: the host's, unchanged
 
-```cpp
-class CBCTargetCodeGenInfo : public TargetCodeGenInfo {
-public:
-  CBCTargetCodeGenInfo(CodeGenTypes &CGT, std::unique_ptr<ABIInfo> Host)
-      : TargetCodeGenInfo(std::move(Host)) {}
-  bool isNoProtoCallVariadic(const CallArgList &, const FunctionNoProtoType *) const override {
-    return false;   // unprototyped calls use the fixed-argument convention (no buffer)
-  }
-  unsigned getSizeOfUnwindException() const override { return 32; }
-  // No x86/AArch64 target attributes ("target-features", "branch-target-enforcement", …).
-};
+Clang has **no CBC-specific `ABIInfo` or `TargetCodeGenInfo`**. Because the triple is the host triple, `createTargetCodeGenInfo`
+builds the host's (`X86_64TargetCodeGenInfo` with `X86AVXABILevel::None` for the baseline feature set;
+`AArch64TargetCodeGenInfo` with AAPCS). All coercion and classification (`{i64, i64}`, `{double, double}`,
+`byval`, `sret`, HFAs, `[2 x i64]` blocks on AArch64, `__int128`) and `va_arg` against the host `va_list` are the
+host's. The backend then places what clang produced (`CC_CBC_X64`/`CC_CBC_A64` and the two-register result
+convention, `06-backend.md`; the C2 contract, `01 §3.5`), and a C2 call to native code is an ordinary host C call.
+The consequence is a rule:
 
-std::unique_ptr<TargetCodeGenInfo> CodeGen::createCBCTargetCodeGenInfo(CodeGenModule &CGM) {
-  const auto &T = CGM.getTarget().getTriple();
-  auto Host = T.isCBCHostX86_64()
-      ? createX86_64ABIInfo(CGM.getTypes(), X86AVXABILevel::None)
-      : createAArch64ABIInfo(CGM.getTypes(), T.isOSDarwin() ? AArch64ABIKind::DarwinPCS
-                                                            : AArch64ABIKind::AAPCS);
-  return std::make_unique<CBCTargetCodeGenInfo>(CGM.getTypes(), std::move(Host));
-}
-```
+> **The IR clang emits for a `-fcbc` compile must be byte-identical to the IR it emits for the same host triple
+> without `-fcbc`** in everything that concerns calling conventions (types of parameters and results, `sret`,
+> `byval`, coercions). Native code, CBC code and the engine's trampolines all assume the host classification; a CBC
+> overlay of the ABI would silently break every native call that passes or returns a struct.
 
-Hook it up in `lib/CodeGen/CodeGenModule.cpp` `createTargetCodeGenInfo`:
-`case llvm::Triple::cbc: return createCBCTargetCodeGenInfo(*this);`.
+### 3.2 Native struct returns (`div_t`, `lldiv_t`)
 
-What this gives, unchanged from native compilation: struct/union classification and
-coercion (`{i64, i64}`, `{double, double}`, `byval`, `sret`, HFAs), `__int128` passing,
-`va_arg` code generation against the host `va_list` (`X86_64ABIInfo::EmitVAArg`,
-`AArch64ABIInfo::EmitAAPCSVAArg`), which reads from the overflow area that
-`ExpandVariadics` points at (`04-architecture.md` §10). `X86_64ABIInfo` classifies
-`long double` by its `fltSemantics` (IEEE double → SSE), so `long double` arguments go to
-`FR` registers, consistent with §2.
+The rule matters because a target without its own `ABIInfo` gets clang's `DefaultABIInfo`, which returns every
+aggregate through a hidden `sret` pointer; `div(7, 3)` was once miscompiled that way. glibc's `div` returns
+the 8-byte `div_t` (one INTEGER eightbyte: `quot` in the low half, `rem` in the high half) in `rax` and never writes
+the slot, so the caller read garbage. With the host ABI the call is `i64 @div(i32, i32)`; `quot` is a truncate and
+`rem` a shift of 32, operations the backend already selects. The same classification covers arguments (a native
+function taking a `div_t` receives it in a register), CBC-to-CBC calls (one `ABIInfo` for both), and every other host
+function returning a small aggregate (`ldiv`, `lldiv`: two eightbytes in `rax:rdx` = `IR1:IR2`; `struct timespec`
+and larger stay `sret`/`byval` as on the host). Do not special-case `div` in the backend. On AArch64 Android a 16-byte
+`{long, long}` is `[2 x i64]`.
 
-### 3.2 Exceptions
+Guards: `cbc-stdlib-tests/c/divt.c` (`div(7, 3)`, `div(-7, 3)`) and `cbc-stdlib-tests/abi-parity/run.sh`
+(`run-android.sh`): about forty signatures (`S8` = `div_t`-shaped, `S16` = `lldiv`-shaped, HFAs, `__int128`, `byval`
+aggregates, mixed int/float) called natively→CBC, CBC→native and CBC→CBC at `-O0` and `-O2` (`06-backend.md`, tests;
+`01 §5.3`).
 
-Personality functions stay `__gxx_personality_v0`/`__gcc_personality_v0`; clang emits
-ordinary `invoke`/`landingpad`/`resume`. `CBCLowerEH` (`08-exceptions-and-sjlj.md` §4.2)
-interprets them. `-fexceptions` and `-fcxx-exceptions` keep their usual defaults;
-`-fasynchronous-unwind-tables`/`-funwind-tables` are irrelevant and ignored.
+### 3.3 Exceptions and `unwind.h`
 
-### 3.3 Inline assembly
+Personality functions stay `__gxx_personality_v0`/`__gcc_personality_v0`; clang emits ordinary
+`invoke`/`landingpad`/`resume`, which `CBCLowerEH` interprets (`08-exceptions-and-sjlj.md` §5.5). `-fexceptions` and
+`-fcxx-exceptions` keep their usual defaults; `-funwind-tables` is passed and irrelevant. `getSizeOfUnwindException`
+is not overridden: the LP64 default of 32 bytes is what libc++abi's `cxa_exception.h` computes with the CBC
+`unwind.h` (`llvm/tools/cbc-ld/crt/unwind.h`, installed to `include/cbc.<triple>/`, §5); that header must win over
+the host's, which the driver ensures by adding the directory first (§4.1).
 
-`CodeGenFunction::EmitAsmStmt`: if the target is CBC, emit
-`error: inline assembly is not supported on the CBC target` (an `err_` diagnostic in
-`DiagnosticFrontendKinds.td`, CBC group). Symbol renaming with asm labels
-(`extern int stat(...) __asm__("stat64")`, used heavily by glibc headers) is **not** inline
-assembly and works (it changes the IR symbol name; `CBCResolveSymbols` strips the `\01`
-prefix).
+### 3.4 Per-function attributes, module flags, TU-wide flags
 
-### 3.4 Prototype facts for native calls
+* Every function definition gets the attribute `"cbc"` and `"no-jump-tables"="true"` (`CodeGenFunction.cpp`): the
+  backend refuses indirect branches. No `-fno-jump-tables` is passed TU-wide.
+* Stack protector attributes (`ssp*`) are omitted (`CodeGenModule::StackProtectorAttribute`): the backend has no
+  lowering. An explicit `-fstack-protector*` is accepted and has no effect.
+* Each function gets `"cbc-mode"` (`bytecode`/`native`/`auto`) and `"cbc-mode-origin"` from the resolver
+  (`clang/lib/AST/CBCModeResolver.cpp`); declarations without a body are listed in the named metadata
+  `cbc.mode.decls` (`31 §2.4`).
+* Module flag `!{i32 1, !"CBC", i32 1}` (merge behaviour Error) marks bitcode compiled with `-fcbc`; the flavour is the
+  module triple (`26 §2.2`). With `-fcbc-fallback=error` there is also `"cbc-fallback-error"` (Max).
+* TU-wide cc1 options added by the driver: `-femulated-tls` (TLS through `__emutls_get_address`, `10-linker-and-runtime.md`),
+  `-fno-common`, and `-fvisibility=hidden` unless the command line has a `-fvisibility=` (§4.1).
 
-The IR type of a declaration loses two facts that `CBCNativeCallLegalizer`
-(`07-ir-passes.md` §6) needs, so clang records them as string attributes. Opt-in by triple;
-no effect elsewhere.
+### 3.5 Inline assembly and asm labels
 
-* **Function-pointer parameters.** When emitting a call to a function **declaration**
-  (potentially native), clang adds the call attribute `"cbc-fnptr-args"="i,j"` listing
-  the parameters whose declared type is a pointer to function (after typedefs, including
-  `sighandler_t`, `__compar_fn_t`). The legalizer turns a provable CBC function passed in
-  such a position into an error and an unknown one into a warning
-  (`10-linker-and-runtime.md` §5.6). For calls through a function pointer the attribute is
-  computed from the pointee's `FunctionProtoType`.
-* **`long double` in the prototype.** On every function declaration whose
-  `FunctionProtoType` has `long double`, `long double *` (one level, any qualifiers) or
-  `_Complex long double` in its return type or parameter types, clang adds the function
-  attribute `"cbc-long-double"`. In IR these types are already `double`/`ptr`, so without
-  the attribute the legalizer could not tell `sinl(double)` from a function that really
-  takes a `double`. Variadic `long double` arguments are covered by the format check
-  (§2), not by this attribute.
-
-Unprototyped declarations (`int f();` in C17) get neither attribute and are not
-diagnosed.
+Inline asm is not rejected by clang under `-fcbc`: the function that contains it is compiled to host code
+(`31-native-functions.md`), or with `-fcbc-fallback=error` diagnosed (§2). Symbol renaming through asm labels
+(`extern int stat(...) __asm__("stat64")`, used by glibc headers) is not inline asm and changes only the IR symbol name.
 
 ## 4. Driver
 
-### 4.1 Tool chain (`lib/Driver/ToolChains/CBC.{h,cpp}`)
+### 4.1 The Linux tool chain under `-fcbc`
 
-`class CBCToolChain : public Generic_ELF` (Linux flavour; a Darwin variant derives from
-`DarwinClang` later). Selected in `lib/Driver/Driver.cpp` `getToolChain` for
-`Triple::cbc`.
+There is no separate CBC tool chain class: `Linux` (`lib/Driver/ToolChains/Linux.cpp`) has a `CBCMode` flag, and the
+link job is `tools::cbc::Linker` (`ToolChains/CBC.cpp`, program `ld.lld`), returned by `Linux::buildLinker`. What it
+changes:
 
-| Concern | Behaviour |
+| Aspect | Behaviour under `-fcbc` (as implemented) |
 |---|---|
-| default triple completion | `--target=cbc` (no sub-arch) → `cbc_<host arch>-<host os>-<host env>` |
-| sysroot | `--sysroot` or the host root; CBC runtime files under `<prefix>/lib/cbc.<host triple>/` (see `14-libcxx.md` §13) |
-| C include order | clang resource headers → `<prefix>/include/cbc.<host triple>` (compat headers, §5.1) → host system headers (`/usr/include/<multiarch>` from the **host** triple: `x86_64-linux-gnu` / `aarch64-linux-gnu`, then `/usr/include`) |
-| C++ standard library | libc++ only: `<prefix>/include/cbc.<host triple>/c++/v1` then `<prefix>/include/c++/v1` (headers configured for CBC: `_LIBCPP_HAS_NO_THREADS`, `_LIBCPP_HAS_NO_MONOTONIC_CLOCK` off, …). `-stdlib=libstdc++` is an error |
-| object output | LLVM bitcode (`-c` implies `-flto=full`; `isUsingLTO()` returns true by default). `-fno-lto` with `-c` is an error (`separate code generation is not supported for the CBC target`): phase 2 is postponed indefinitely (`10-linker-and-runtime.md` §4) |
-| AArch64 flavour | `--target=cbc_aarch64-…` is accepted for preprocessing (`-E`, `-dM -E`) and `-fsyntax-only`; any compilation to bitcode or linking is an error until the follow-up flavour is implemented (`04-architecture.md` §2) |
-| `-S` | CBC assembly of the single TU (module-local mode, for inspection/tests) |
-| `-emit-llvm` | as usual |
-| link | `tools::cbc::Linker` → `cbc-ld` (§4.2) |
-| default output | `a.cbc` |
-| relocation model / PIC | static; `-fPIC` accepted and ignored |
+| cc1 options (`addClangTargetOptions`) | `-fcbc`; every `-fcbc-mode-list=` and `-fcbc-default-mode=`; `-femulated-tls`; `-fno-common`; `-fvisibility=hidden` **unless** the command line contains `-fvisibility=` (a DSO's exports are opt-in with `visibility("default")`, for shared libraries and PIE alike); `-fcbc-simd-portable` (+ `-target-feature -neon` on AArch64) for `-fcbc-simd=portable` (default `native`); `-fcbc-fallback-error` for `-fcbc-fallback=error` |
+| LTO | always full: `-c` writes bitcode (`-flto=full -flto-unit` in cc1); `-fno-lto` is `err_drv_unsupported_opt` ("separate CBC code generation is not supported", `10 §Appendix A`) |
+| PIC / PIE | `isPICDefault`, `isPIEDefault` are false; the PIE of an executable is built by the wrap (`25 §1.1`) |
+| C++ library | libc++ only (`-stdlib=` anything else is an error); headers `include/cbc.<triple>/c++/v1` then `include/c++/v1` (`__config_site`) |
+| C headers | `<prefix>/include/cbc.<triple>` is added as a system include in front of the resource directory and the system headers (§5) |
+| sysroot (Android) | with no `--sysroot`, the NDK sysroot of `ANDROID_NDK_ROOT`/`ANDROID_NDK_HOME`, else the newest NDK under `ANDROID_HOME`/`ANDROID_SDK_ROOT`/`~/Android/Sdk`; none found is `err_drv_cbc_android_no_ndk` (never the host's `/usr/include`) |
+| default linker | `ld.lld`; `-fuse-ld=` naming another linker is an error |
+| assembler inputs | `-fcbc -c x.s` is an ordinary `-cc1as` object, not an LTO action (`30 §2.1`) |
 
-### 4.2 Linker invocation
+### 4.2 The link job
 
-```
-cbc-ld --target=<triple> -o a.cbc
-       <prefix>/lib/cbc.<host triple>/crt-cbc.bc
-       <inputs: .o (bitcode), .a (bitcode archives)>
-       [C++: -lc++ -lc++abi | else: cbc_can_catch_stub.bc] -lclang_rt.builtins
-       --native-lib=c --native-lib=m [user -l<name> for names not found as CBC archives]
-       --native-search-path=<host lib dirs>          (validation only)
-       -O<n>
-```
+`Linker::ConstructJob` builds the `ld.lld --cbc …` command line (crt, library search paths per flavour,
+`-lc++ -lc++abi` or the stub, compiler-rt builtins, `-u __emutls_get_address`, forwarding of `-z`, `-rdynamic`, `-s`,
+`-u`, `-fcbc-fallback=`, `-fcbc-mode-list=`, `-Rcbc-native`, `-Wno-cbc-native-hot`): specified in
+`24 §2`. Driver-level checks that it makes: `CANGJIE_HOME` must be set
+(`err_drv_cbc_missing_cangjie_home`; it supplies `$CANGJIE_HOME/tools/lib` and the Cangjie runtime directory for the
+flavour); on Android a link without `-shared` is `err_drv_cbc_android_shared_only`; `-static`, `-static-pie` and (for
+executables) `-no-pie` are unsupported-option errors; on Android the NDK's `libclang_rt.builtins-aarch64-android.a` is
+passed as `--cbc-host-builtins=` (`30 §3.3`). A C link (no libc++) adds `cbc_can_catch_stub.bc`
+(`08-exceptions-and-sjlj.md` §5.5).
 
-A `-l<name>` is resolved first as a CBC bitcode archive `lib<name>.a` in the CBC library
-paths; otherwise it is recorded as a native library: added to the `aotDeps` header string
-(unless it is `c`, `m`, `pthread`, `dl` which the launcher process already provides) and
-used for symbol validation.
+### 4.3 What the driver does not do
 
-### 4.3 Default flags added by the tool chain
-
-| Flag | Reason |
-|---|---|
-| `-femulated-tls` | TLS via the fiber control block (`04-architecture.md` §6.4) |
-| `-fno-stack-protector` (diagnose explicit `-fstack-protector*` as unsupported, or map to `-mstack-protector-guard=global`) | x86-64 SSP reads `%fs:0x28` |
-| `-fno-jump-tables` | no indirect branch (the backend also refuses jump tables) |
-| `-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0` | fortified glibc entry points (`__printf_chk`, `__memcpy_chk`, …) would need their own entries in `CBCNativeLibc.def` (the `_chk` variants of the `long double` and `v*` tables) for no benefit in an interpreter; with fortification off, calls go to the plain native entry points |
-| `-fno-common` (explicit `-fcommon` is an error) | common symbols cannot be placed in an image before link time (`07-ir-passes.md` §3.6); clang's default is already `-fno-common` |
-| `-fno-signed-char` | AArch64 flavour only (host ABI) |
-| `-mlong-double-64` semantics | implied by the target, reported by `-dM -E` |
-| `-fno-omit-frame-pointer` / `-momit-leaf-frame-pointer` | ignored |
-| `-g` | accepted; only file and function names survive (warning `-Wcbc-debug-info`) |
-| `-fopenmp` | error (no OpenMP runtime) |
-| `-pthread` | accepted; threads unsupported at run time (`04-architecture.md` §14) |
-
-### 4.4 Running
-
-The driver does not run programs. A `cbc-run` wrapper (shipped with the engine) invokes the
-launcher: `cbc-run a.cbc args…`. For `lit` tests, `%cbc-run` substitutes the launcher path.
+The driver does not run programs: a CBC product is a host ELF (a PIE executable or a shared object with the engine
+loading the embedded image) that is run like any other program, with `libcbcengine.so` on the loader path
+(`25 §1.1`). It does not define or undefine `_FORTIFY_SOURCE`, does not pass `-fno-signed-char` (the AArch64 Android host
+ABI already has unsigned `char`), and has no CBC-specific handling of `-g` or frame-pointer options (what the backend keeps of debug information is not re-verified).
 
 ## 5. Headers
 
-### 5.1 Compat headers (`<prefix>/include/cbc.<host triple>`)
+CBC installs, per flavour, `<prefix>/include/cbc.<triple>/` (`llvm/tools/cbc-ld/CMakeLists.txt`):
 
-Small wrappers that `#include_next` the host header and adjust what CBC cannot support:
-
-| Header | Adjustment |
+| File | Purpose |
 |---|---|
-| `bits/floatn.h`, `bits/floatn-common.h` (glibc) | force `__HAVE_FLOAT128 0`, `__HAVE_FLOAT64X 0`, `__HAVE_FLOAT64X_LONG_DOUBLE 0` so no `_Float128`/`__float128` prototypes appear |
-| `bits/long-double.h` | `__LDOUBLE_REDIRECTS_TO_FLOAT128_ABI 0`, `__NO_LONG_DOUBLE_MATH 1` (glibc then declares the `*l` functions as aliases of the double ones where it supports that configuration) |
-| `immintrin.h`, `emmintrin.h`, `xmmintrin.h`, `arm_neon.h`, `cpuid.h`, `x86intrin.h` | `#error "SIMD intrinsics are not available on the CBC target"` with a clear message |
-| `setjmp.h` | declares `setjmp`/`longjmp` with `__attribute__((returns_twice))` (already there in glibc) and checks `sizeof(jmp_buf) >= 32` |
-| `pthread.h`, `threads.h` | mark the unsupported functions (`pthread_create`, `pthread_once`, `pthread_atfork`, `pthread_key_*`, `thrd_create`, `call_once`, `tss_*`) with `__attribute__((unavailable("not supported on CBC: …")))` when `__CBC_STRICT_LIBC__` is defined (opt-in: `unavailable` fires on every reference in the translation unit, including references in functions that LTO later removes as dead, whereas the default link-time error only fires for references that survive into the program); `threads.h` defines `__STDC_NO_THREADS__` |
-| `stdlib.h`, `search.h`, `ftw.h` | the same opt-in `unavailable` attributes for `qsort`, `qsort_r`, `bsearch`, `lfind`, `lsearch`, the `tsearch` family, `ftw`, `nftw` |
-| `signal.h` | comment-only: handlers other than `SIG_DFL`/`SIG_IGN` fail at run time (crt guards, `10-linker-and-runtime.md` §5.2) |
-| `stdatomic.h`/`<atomic>` | clang's own; `ATOMIC_LLONG_LOCK_FREE` 2 |
+| `unwind.h` | the 32-byte LP64 `_Unwind_Exception` and enums that `cxa_exception.h` includes (`08-exceptions-and-sjlj.md` §5); both flavours |
+| `bits/floatn.h` | x86-64 only: glibc's version turns `__HAVE_FLOAT128` on because the target defines `__x86_64__` and then uses a machine mode the backend rejects; this one sets `__HAVE_FLOAT128`/`__HAVE_DISTINCT_FLOAT128` to 0 and includes `bits/floatn-common.h` (`26 §3.3`) |
+| `c++/v1/__config_site`, `module.modulemap` | libc++'s per-flavour configuration (`14-libcxx.md`) |
 
-### 5.2 Feature-test macros worth knowing
-
-* `__STDC_NO_THREADS__` — defined by the compat `<threads.h>` wrapper (no C11 threads).
-* `__STDC_IEC_559__` — keep (IEEE float/double). `__STDC_IEC_559_COMPLEX__` is **not**
-  defined: the `<complex.h>` library functions returning `_Complex double` are unsupported
-  (they return two registers natively, `10-linker-and-runtime.md` §5.4 rule 4). Complex
-  arithmetic in the language (compiler-rt `__muldc3`/`__divdc3`, compiled as CBC) and the
-  builtins `creal`, `cimag`, `conj`, plus native `cabs`/`carg`, work. glibc defines the
-  macro in `<stdc-predef.h>`, which clang includes implicitly on Linux; the compat headers
-  provide a `stdc-predef.h` wrapper that `#include_next`s it and `#undef`s the macro.
-* `__CBC_STRICT_LIBC__` — user opt-in; turns uses of unsupported libc functions into
-  compile-time errors through the compat headers (§5.1).
+SIMD intrinsic headers are the real ones (the SIMD policy is `-fcbc-simd`, `26 §2.4`); there are no wrappers for
+`setjmp.h`, `pthread.h`, `stdlib.h`, `signal.h` or `stdc-predef.h`, and no `__CBC_STRICT_LIBC__` mode. Unsupported libc
+behaviour is handled by the link (`10-linker-and-runtime.md`, `25-cbc-native-libraries.md`), not by headers.
 
 ## 6. Tests (`clang/test`)
 
-* `Preprocessor/cbc-target.c`: `-dM -E` for both flavours; checks presence/absence of the
-  macros in §1.2, `__SIZEOF_LONG_DOUBLE__ 8`, `__CHAR_UNSIGNED__` on AArch64 only.
-* `CodeGen/CBC/abi-x86_64.c`, `abi-aarch64.c`: IR signatures for structs of 1–4 words,
-  floats/doubles mixed, `__int128`, `sret`, `byval` — must be byte-identical to the IR clang
-  emits for `x86_64-linux-gnu`/`aarch64-linux-gnu` apart from the triple and data layout
-  (a script diffs them).
-* `CodeGen/CBC/varargs.c`: `va_arg` IR against the host `va_list`.
-* `CodeGen/CBC/inline-asm.c`: the error diagnostic.
-* `Driver/cbc-toolchain.c`: include paths, defaults, linker command line.
-* `Sema/cbc-long-double.c`: the warning.
-* `Sema/cbc-format-long-double.c`: `%Lf`, `%Le`, `%LG`, `%La` in `printf`, `fprintf`,
-  `snprintf`, `wprintf`, `scanf`, `sscanf` constant formats → error with the expected
-  fix-it; `%Lf` with a non-constant format → warning; `%Ld` (not a floating conversion,
-  glibc accepts it as `%lld`) → no CBC diagnostic.
-* `CodeGen/CBC/prototype-attrs.c`: `"cbc-long-double"` on `sinl`, `modfl`
-  (`long double *`), `csqrtl`, not on `sin`; `"cbc-fnptr-args"` positions for `qsort`,
-  `signal` (`sighandler_t`), `scandir`, `pthread_create`, and calls through function
-  pointers.
+| Test | Checks |
+|---|---|
+| `Driver/cbc-android.cpp` | `-###` only: link line per flavour (crt, `-L` directories, `--cbc`, `-shared`), the C++ include order, `--sysroot`/NDK discovery and the NDK errors, the shared-only error, `aarch64-unknown-linux-gnu` rejected, x86-64 link line (its header comment about "code generation not implemented" is stale) |
+| `Driver/cbc-simd.c` | `-fcbc-simd=` native/portable: `-fcbc-simd-portable`, `-neon` |
+| `Driver/cbc-asm.s` | an assembly input with `-fcbc` is `-cc1as`, no `-flto`, no bitcode |
+| `Preprocessor/cbc-aarch64-no-neon.c` | the AArch64 vector macros are undefined with `-fcbc-simd=portable`, defined natively |
+| `Sema/cbc-attr.c`, `cbc-attr-list.c`, `cbc-attr-nocbc.c` | the `cbc` attribute, the mode list and `-fcbc-fallback-error` diagnostics (`31-native-functions.md`) |
+| `CodeGen/cbc-mode.c`, `cbc-classify.c`, `cbc-remark.c` | `cbc-mode` attributes, the level-2 classifier at `-O0`/`-O2`, `-Rcbc-native` |
+
+End to end: `cbc-stdlib-tests/run.sh` (C, C++, GCC torture), `abi-parity/` (§3.2), `native/`, `standalone/`
+(`11-testing-and-roadmap.md`).
+
+## 7. Open items and potential improvements
+
+| Item | Estimate / reason |
+|---|---|
+| Driver tests for the defaults of §4.1 that no test pins: `-fvisibility=hidden` unless given, `-femulated-tls`, `-fno-common`, `-fno-lto` / `-static` / `-no-pie` / `-fuse-ld=` errors, include-directory order, `-fcbc-default-mode=` forwarding | small (`-###` + FileCheck) |
+| A `CodeGen` test that pins §3.1: the IR of `div_t`/`lldiv_t`/`S16` returns and parameters is identical with and without `-fcbc` | small |
+| Explicit `-fcommon` together with `-fcbc` (the driver appends `-fno-common`; whether the user's flag wins or conflicts is not diagnosed) | not re-verified; small |
+| `-g` under `-fcbc`: what debug information survives is not documented | not re-verified |
+| `__CBC_ENGINE_ABI__` and `__CBC_SHADOW_STACK__` are defined and have no consumer | remove or document a consumer |
+| AArch64 Linux (glibc), Darwin, 32-bit, Windows: `err_drv_cbc_unsupported_target` | out of scope (`26 §8`) |

@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// A mark-and-sweep over the linked module (agents/36 D3). LLVM's GlobalDCE cannot be used as is: it treats every
+// A mark-and-sweep over the linked module (agents/24 §7). LLVM's GlobalDCE cannot be used as is: it treats every
 // externally visible definition as live (a hidden definition of the CBC image is not exported), and it does not know
 // that a constructor whose `llvm.global_ctors` entry names a variable lives and dies with that variable.
 //

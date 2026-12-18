@@ -1,681 +1,385 @@
-# 25 — Native ELF/Mach-O libraries with an embedded `.cbc`
+# 25 — Shared libraries and executables with an embedded `.cbc`: wrap, launcher, trampoline table, native→CBC calls
 
-> **Superseded in part by C2 (2026-11-30, see `29-c2-calls.md`):** N2C stubs, `engine_load_buffer`, `foreignLibs`: replaced by trampoline tables and `engine_add_cbc_buffer` (29 §3).
+Specifies the products of a CBC link (`ld.lld --cbc`, `clang -fcbc`): a host ELF shared object or PIE executable that carries the finished CBC image, the code in `lld/CBC/CBCWrap.cpp` that builds it, the engine API that loads and binds the image, the trampoline table through which native code enters CBC functions, and how CBC code calls other images. It does not specify the CBC link itself (`24-lld-integration.md`), the file format (`03-cbc-file-format.md`), the native part of a product (`30-native-inputs-and-asm.md`, `31-native-functions.md`, `34`) or the interpreter's side of a call (`cbc-engine/agents/c2_calls.md`, summary in `01-cbc-platform-facts.md`).
 
+Related: `24-lld-integration.md` (the CBC link, options forwarded to the deferred link), `26-cbc-as-native-flavor.md` (host triple, `-fcbc`), `30-native-inputs-and-asm.md` and `31-native-functions.md` (native part of the product), `03-cbc-file-format.md` (`EXPORTED` flag, header, compact names), `07-ir-passes.md` (image init, function-pointer fix-ups), `39-cjmp-engine-size.md` (size of the table), `cbc-engine/agents/c2_calls.md` (engine design).
 
-Depends on `24-lld-integration.md` (CBC emit lives in `lld/CBC`, selected by
-`--cbc`). Authoritative over `24` §4 / §6.1 / §10.3 where they say CBC mode
-never runs ELF `Writer` and always writes a `.cbc`. Authoritative over
-`07-ir-passes.md` §2 for **pure** library entries (no `__cbc_main`): those
-use `__cbc_lib_start` and `mainTypeName = −1`. When the link **has** a C
-`main`, the wrapped blob keeps `Entry.main` (§4, §4.1) so the launcher can
-run it after `dlopen`. Authoritative over `04-architecture.md` §7.3 /
-`10-linker-and-runtime.md` §5.5–§5.6 / `13-engine-changes.md` §8 for
-**exported and address-taken** functions only: those become native-callable
-`@C`-style stubs. Internal CBC function pointers stay E5 descriptors.
+Paths are relative to `llvm-project-upstream` unless prefixed `cbc-engine/`.
 
-Delivery is two stages (§12): **25a** wrap blob + ctor + `launcher` on
-`.cbc`/`.so`; **25b** native ELF symbols (N2C stubs) for CBC exports.
-`26-cbc-as-native-flavor.md` extends this further (**26a** / **26b**). This
-work does **not** implement `cbc_native`. Clang invoke is `-fcbc` on the
-host triple (same as `24` §11 / `26`); do not write `--target=cbc_*`.
+## 1. Products
 
-The engine distribution’s runner is **`launcher`**
-(`cbc-engine-initial-stage/tools/launcher/`), not `cbc-run`.
+A CBC link never writes a bare `.cbc` file. The CBC bytes exist only in memory and travel inside a host-triple ELF. Both products are produced by the one `ld.lld --cbc` process that clang invokes; there is no separate wrap tool.
 
-Cangjie reference (the lowering to copy, not a dependency of the LLVM tree):
+### 1.1 Product selection
 
-* IR contract: `"cjstub"` caller, `"c2cj"` callee, `*.CJStubGV`,
-  `!CallFrameSizeForCJFFI`
-* Asm-printer: `AsmPrinter::tryGetCangjieStubCallNativeFunc`,
-  `X86AsmPrinter::emitCangjieCallStubInstImpl`,
-  `AArch64AsmPrinter::emitCangjieCallStubInstImpl`
-* Runtime: `CJ_MCC_N2CStub` / `InitCJLibraryStub` in
-  `cangjie_runtime/.../N2CStub.S`
-* Example: `/home/user/dev/dbg/c2cj` (`my_exported_func` → `jmp CJ_MCC_N2CStub`)
+`lld/ELF/Driver.cpp` (the `cbcMode` branch of `link`) chooses by the output name and `-shared`:
 
-This document does **not** port that asm-printer into upstream X86/AArch64.
-Stubs are ordinary host LLVM functions whose bodies are inline assembly
-(§7).
+| Command | Product | How it runs |
+|---|---|---|
+| `ld.lld --cbc -shared -o libfoo.so` (also `-o *.so`; without `-shared` this warns once and implies it) | ELF DSO: trampoline table, host descriptor, CBC blob, `.init_array` loader (`emitSharedWrap`) | `dlopen` (or `DT_NEEDED`); the loader runs from `.init_array` |
+| `ld.lld --cbc -o a.out` (any other name; requires a `main`) | host PIE with `libcbc-main` (`emitExecutableWrap`) | `./a.out` |
+| `-o *.cbc` | error: standalone `.cbc` output is not supported | — |
+| `-r`, `--lto-emit-llvm`, `-o *.bc`/`*.a`/`*.o`, `-dylib` | not products: `-r` is an error (`lld/ELF/CBCOptions.cpp`); the others are not implemented (§11, §15) | — |
 
-## 0. Goal
+* A link without `main` and without `-shared` is an error ("executable output requires a main function; use -shared for a library").
+* Android (AArch64) products are shared libraries only: `clang` rejects a non-`-shared` link (`err_drv_cbc_android_shared_only`), and `libcbc-main.a` is built for x86-64 only (`llvm/tools/cbc-ld/CMakeLists.txt`, `build.sh`). `-static` and `-static-pie` are rejected by the driver; a CBC executable is always PIE.
+* Debugging switches: `--cbc-emit=<file>` also writes the CBC image; `--cbc-print-exports` lists the functions that get a trampoline (`cbc-export: <name> default|hidden [address-taken]`); `--cbc-print-deferred-link` prints the argv of the deferred native link (§2.3); `-Map=<f>` writes the map of the native link and `<f>.cbc` for the image.
+* `--cbc-host-only` (with `-shared`) emits the host ELF without the blob and without the loader: the application registers the CBC itself (§5.4).
 
-**Update (standalone `.cbc` removed):** clang/lld no longer write a
-launcher `.cbc` file. CBC bytes live only in-memory inside a wrap ELF:
+### 1.2 Why `--cbc` itself produces ELF
+
+The CBC program is not an ELF (no GOT, no `PT_LOAD` of bytecode, no host `ET_REL` mixed into the IR link), so the ELF `Writer` is never run on CBC IR (`24 §1.2`). What is native-linked is a small host wrapper object that contains the CBC bytes; that is ordinary native linking. Doing both in one `ld.lld --cbc` keeps clang's link job a short argv (§12) and avoids a second tool with its own option parsing and search-path policy.
+
+`--cbc` is still what selects CBC mode; the output extension is only consulted after it is set (`24 §5.1`). There is no `--oformat=cbc`: `OUTPUT_FORMAT(elf64-x86-64)` inside linker scripts such as `libm.so` would collide with it.
+
+## 2. The wrap pipeline
+
+### 2.1 Stages
 
 ```
-ld.lld --cbc -o a.out              →  host PIE (+ libcbc-main; requires main)
-ld.lld --cbc -shared -o libfoo.so  →  ELF DSO (.init_array loads blob)
-ld.lld --cbc -o foo.cbc            →  error
+clang -fcbc [-shared] ...                      (§12)
+   │
+ld.lld --cbc -o <product> --crt crt-cbc.bc -L ... -l ...
+   │  resolve inputs with the ELF machinery (bitcode, archives, scripts, shared libraries; 24 §3.1)
+   │  no ELF LTO, no ELF Writer on CBC IR
+   ▼
+cbc::linkToMemory(CBCLinkRequest) -> CBCLinkResult        lld/CBC/CBCLink.cpp
+   │  IR link, O2, GC, internalization, native partition (31), CBC codegen
+   │  result: bytes, exports, natives, aotDeps, hasMain, stubsNeedBti, nativeForward, ...
+   ▼
+buildWrapModule: host-triple LLVM module                    lld/CBC/CBCWrap.cpp
+   │  host TargetMachine, PIC, small code model -> one object (temp file)
+   ▼
+deferred native link                                        lld/Common/DeferredNativeLink.cpp
+      DSO: re-enter ld.lld -shared on the wrap object + native inputs
+      PIE: spawn the host clang -pie ... -lcbc-main
 ```
 
-Historical text below described the earlier container product; treat the
-table in §2 as superseded by the wrap-only products above.
+`linkToMemory` runs the CBC code generator with the module flags `cbc-wrap` and `cbc-whole-program` set (every product is a wrap). It requires that the image's first export is `__cbc_lib_start` ("CBC wrap requires __cbc_lib_start as export index 0"). The CBC codegen is `Reloc::Static` (the payload is relocation-free bytes, `24 §4.2`); the wrap is PIC.
 
-```
-ld.lld --cbc -shared -o libfoo.so
-ld.lld --cbc -dylib  -o libfoo.dylib
-ld.lld --cbc --lto-emit-llvm -o libfoo.bc
-ld.lld --cbc -r -o foo.o
-                               →  host ELF / Mach-O / bitcode / relocatable
-                                  with the .cbc as a byte array,
-                                  a constructor (DSO) or libcbc-main (PIE),
-                                  and native stubs for exports
-```
+The deferred link runs after the CBC `CommonLinkerContext` has been destroyed (`lld/Common/DriverDispatcher.cpp`); the wrap therefore never inherits scripts or shared-file state of the CBC link, and the native link is built from a fresh argv.
 
-There is **no** user-visible wrap tool. Clang still calls `ld.lld --cbc`.
-The linker decides DSO vs PIE from `-shared` / `*.so` vs everything else.
+### 2.2 The wrap module
 
-**Runnable:** host PIE (`./a.out`) directly; ELF DSOs via `launcher
-libfoo.so` or `dlopen`. Host bitcode (`.bc`), static archives (`.a`), and
-relocatables (`-r`) are packaging / LTO inputs.
+`buildWrapModule` creates an LLVM module for the host triple (derived from the CBC triple's subarch: `hostTripleFromCBC`) with:
 
-Success:
+| Symbol | Content |
+|---|---|
+| `.cbc.tramp` section (module asm), `__cbc_universal_c2i`, `__cbc_tramp_begin/_end` | the trampoline table (§7) |
+| `__cbc_exported_handles` | internal `[N x ptr]`, written by the engine at bind time, read by the universal stub |
+| `__cbc_host` (+ internal alias `__cbc_host.local`) | the 56-byte host descriptor (§4.2) |
+| `__cbc_natives` | the product's native symbol table, `.data.rel.ro` (`34`; omitted when the image has none) |
+| `__cbc_blob` | the CBC bytes, private constant, align 16 (omitted with `--cbc-host-only`) |
+| `__cbc_embed_load` | hidden loader function (§5.3); a DSO also gets a pointer to it in `.init_array` |
 
-1. `clang -fcbc foo.c` produces a host PIE that runs CBC `main`.
-2. `clang --target=x86_64-unknown-linux-gnu -fcbc -shared -o libfoo.so …`
-   produces an ELF DSO whose `.cbc` payload loads on first use of the DSO,
-   and whose default-visibility / address-taken functions are C-ABI symbols
-   native code can call.
-3. If that DSO’s CBC image has a `main`, `launcher libfoo.so …` runs it
-   via `FindMain` — no exported “run main” symbol from the DSO.
-4. The same wrap module as a static archive of host bitcode (or
-   `--lto-emit-llvm`) is **LLVM LTO-ready**: unused stubs are IR functions
-   and die under internalization + GlobalDCE.
-5. Mach-O is in scope for the wrap product (`-dylib`, `__mod_init_func`).
-   Darwin **resolution** of TBD/dylib inputs is still the `24` follow-up
-   (`ld64.lld --cbc` as a mode of the Mach-O driver). Until that exists,
-   Linux ELF is the wrap that must ship; the wrapper IR is flavor-neutral.
+On AArch64 the module carries `branch-target-enforcement` so that the ELF is marked BTI-guarded when everything else it is linked with is (§7.2). The `.init_array` entry is emitted directly as a global in section `.init_array`: host codegen of `llvm.global_ctors` into a bare object left an empty `.ctors` and no `DT_INIT_ARRAY`, so `dlopen` never ran the loader.
 
-## 1. Why `--cbc` itself writes ELF (and what `24` actually forbade)
+### 2.3 The deferred native link
 
-`24` §4 listed “ELF `Writer`” as a non-goal because the **CBC program** is
-not an ELF: no GOT, no PT_LOAD of CBC bytecode, no mixing of host `ET_REL`
-into the CBC IR link. That prohibition is unchanged.
+DSO (`emitSharedWrap`), in this order: `ld.lld -shared -o <out> <wrap.o>`, the user's forwarded options (`24 §5.3`), `-u` for undefined symbols that no CBC code defines, the version script of the link (`24 §6`; `--undefined-version` is added), the generated native objects (`31`), native inputs in command-line order (`30 §6`), `-L` directories, then `-z nodelete --no-as-needed -lcbcengine -lm -ldl`, the image's `aotDeps` (by path when the shared library was given as a file, else `-l:<soname>` / `-l<stem>`), `-lc` (the wrap itself calls `abort` and `dprintf`; the NDK's default `--no-undefined` needs it) and, when native code exists, the host compiler-rt builtins (`--cbc-host-builtins`, or `clang --print-libgcc-file-name` of the sibling clang).
 
-It does **not** forbid a later, in-process step that:
+Executable (`emitExecutableWrap`): the same pieces, passed to the sibling `clang -pie` (so that crt1, the dynamic loader setup and libc come from the host toolchain) with `-lcbc-main` instead of `-lc`; the options go through `-Xlinker`. Without `--export-dynamic`, only `__cbc_host` and `__cbc_lib_start` are exported dynamically (the engine looks them up in the executable); with it, `-rdynamic` (`24 §5.5.4`).
 
-1. already has a finished `.cbc` in memory from `lld::cbc::link`,
-2. builds a **host-triple** LLVM module (blob + ctor + stubs),
-3. either emits that module as bitcode, or codegens it to a host object and
-   **then** runs the flavor `Writer` on *that* object (DSO or relocatable).
+Reasons for the flags:
 
-Running `Writer` on CBC IR would be wrong. Running `Writer` on a host
-wrapper that *contains* CBC bytes is ordinary native linking. Putting both
-in one `ld.lld --cbc` keeps clang’s `ConstructJob` the short list from `24`
-§11 and avoids a second tool’s option-parsing, search paths, and `-L`
-policy.
+* `--no-as-needed` plus the libraries of the `aotDeps`: the ELF itself references nothing from them, but the CBC's native symbols are looked up through the ELF's `DT_NEEDED` closure at run time (§5.1).
+* `-z nodelete`: the trampoline table and the registered descriptor must never be unmapped.
+* A BTI-enforcing loader needs the property note; see §7.2 for when it is present.
 
-`24` §6.1 “Do not guess CBC mode from a `.cbc` output name” also stays:
-`--cbc` is still required. A native link `-o foo.cbc` without `--cbc` must
-not silently switch. This document uses the extension only **after** `--cbc`
-is set, to choose container vs wrap.
+## 3. The image inside the wrap
 
-Do **not** add `--oformat=cbc`. `OUTPUT_FORMAT(elf64-x86-64)` inside
-`libm.so` scripts would still collide.
+The blob is the whole-program CBC of this link: one data image, one entry type and one data type (`$cbc.ex:Entry.<hash>`, `$cbc.ex:Data.<hash>`; the hash covers method names and code sizes, so two images in one process never resolve each other's members), the `aotDeps` token list, the native name list. The method definitions carry the flag `EXPORTED` for the trampoline candidates (§8.1). Header slot `mainTypeName` is the entry type when the image has a method named `main`, `-1` otherwise (`CBCFileWriter.cpp`); the engine's `foreignLibs` header slot is not read (`-1`).
 
-## 2. Product selection
+`CBCSynthesizeEntry` (`llvm/lib/Target/CBC/CBCSynthesizeEntry.cpp`) always creates the two entry points of a wrap image:
 
-`--cbc` is set. Then:
+| Function (image name) | Body | Exists |
+|---|---|---|
+| `__cbc_lib_start` | `__cbc_fcb()`, `__cbc_check_host()`, `__cbc_image_init` (static initialization of the data image, `07`/`19`), the sorted `llvm.global_ctors`; returns 0 | always; export 0 |
+| `main` (IR name `__cbc_entry`; the user's `main` is renamed `__cbc_main`) | argument setup (`__cbc_args`, `10 §4.3`), call of `__cbc_main`, `__cbc_exit_handlers` | only when the link has a `main` |
 
-| `-o` name | Other flags | Product | How to run |
-|---|---|---|---|
-| `*.cbc` | | **Error** — standalone `.cbc` emit removed | — |
-| `*.bc` or `*.ll`, or `--lto-emit-llvm` | | Host-triple LLVM bitcode of the wrapper. Static-lib LTO input. | no |
-| `*.so`, or `-shared` | ELF driver | ELF DSO. `.so` without `-shared` implies `-shared` (warn once). | `launcher lib.so` / `dlopen` |
-| `*.dylib` / `*.tbd` output, or `-dylib` | Mach-O driver | Mach-O dylib. | later (`dlopen`) |
-| `*.a` | | `llvm-ar` of one host bitcode member (LTO-ready static lib). | no |
-| `*.o` / `*.obj`, or `-r` | | Host relocatable. | no |
-| anything else (`a.out`, no extension, `*.exe`) | requires `main` | Host PIE + `libcbc-main` | `./a.out` |
+* **Image initialization runs exactly once, in `__cbc_lib_start`.** The `main` method does not initialize again. Nothing guards `__cbc_lib_start` against a second call: the loader (§5.3) or the application (§5.4) calls it once per image, before any other export is entered.
+* `__cbc_check_host` (crt) compares `uname().machine` with the flavour the crt was compiled for and `_exit(127)`s on a mismatch. `__cbc_fcb()` is the per-thread block accessor (`ld.fcb`).
+* `main` is a default-visibility CBC definition, so it has a trampoline, but its ELF symbol is always hidden (§8.2); in a DSO nobody calls it. In a PIE the trampoline of `main` is named `__cbc_entry` (`elfStubName`), because the ELF `main` belongs to `libcbc-main`.
+* Exit handlers: the crt keeps its own atexit table and `__dso_handle` per image (every image carries a copy of the crt). The table runs at the end of the `main` method and in the CBC `exit()`. The wrap emits no `.fini_array` entry, so the CBC atexit handlers and C++ static destructors of a **DSO** do not run when its native host exits through native `exit` (see §14).
 
-The CBC bytes are always produced first. The wrap is a function of the
-output kind, not a different IR-link.
+## 4. The host ELF
 
-Default `-o` in `--cbc` is `a.out` (host PIE).
+### 4.1 Contents
 
-## 3. Pipeline (one `ld.lld --cbc` process)
+The ELF contains no CBC code. It contains the blob (unless `--cbc-host-only`), the trampoline table, the handle array, the descriptor, the native table, the loader, the native part of the product (`31`) and its native inputs (`30`), and `DT_NEEDED` entries for `libcbcengine`, libm, libdl, libc, and every library the CBC's native symbols come from. The Cangjie runtime is neither linked nor needed: `libcbcengine.so` does not link it, and a CBC process does not load it unless the application hosts it (§9, `cbc-stdlib-tests/standalone/run.sh`). `CANGJIE_HOME` is still required at compile time because the clang driver takes `libcbcengine` from `$CANGJIE_HOME/tools/lib`.
 
-```
-clang --target=x86_64-unknown-linux-gnu -fcbc  -c / -shared / …
-        │
-        ▼
-ld.lld --cbc -o <product> --crt crt-cbc.bc -L … -l …
-        │
-        ▼
-lld::elf::link  (or later lld::macho::link)
-        │  resolve as 24: bitcode, archives, INPUT/GROUP, SharedFile
-        │  skip compileBitcodeFiles
-        │
-        ├─ CBCLinkRequest (24 §1)
-        ▼
-lld::cbc::linkToMemory(request)     // same body as 24, bytes not a file
-        │  IR-link, O2, policy, CBC codegen
-        │  returns { cbcBytes, exportSet, triple, aotDeps, hasMain }
-        │
-        ├─ product is .cbc  →  write bytes, return
-        │
-        ▼
-build host-triple Module            // lld/CBC, still no elf::Ctx
-        │  blob global, lib ctor, per-export naked asm stubs
-        │
-        ├─ bitcode / .a     →  BitcodeWriter / llvm-ar, return
-        │
-        ▼
-host codegen (X86/AArch64 TargetMachine; CBC bytes came from CBC TM, 24 §10.2)
-        │  one relocatable object in memory
-        ▼
-re-enter flavor Writer              // native link of 1 object
-        │  -shared / -dylib / -r
-        │  DT_NEEDED / LC_LOAD_DYLIB: libcbcengine, Cangjie runtime,
-        │  plus request.aotDeps
-        └─ write ELF / Mach-O
-```
+### 4.2 Host descriptor
 
-`lld::cbc::link` as specified in `24` (write a path) becomes a wrapper
-around `linkToMemory` + `writeFile`. The ELF driver still must not pass
-`elf::Ctx` into emit.
+Exported data symbol `__cbc_host`, default visibility, 56 bytes without padding, the same layout on both architectures; the engine's twin is `RTSupport::Trampolines::HostDescriptor` (`cbc-engine/src/interpreter/trampolines.h`, `static_assert(sizeof == 56)`), the test `LayoutIsTheWrapsLayout` in `cbc-engine/test/ld_native_test.cpp` guards it.
 
-Host codegen may use the in-process LLVM that lld already links. It must
-**not** go through `BitcodeCompiler::compile` (that path is ELF LTO of the
-*inputs*, which we skipped). The wrapper module is synthesized, not an
-input.
+| Offset | Field | Meaning |
+|---|---|---|
+| 0 | `uint32 magic` | `0x01484243`: bytes `C` `B` `H` and the host ABI version (1) |
+| 4 | `uint32 stride` | bytes per trampoline, a power of two (16, or 8 on AArch64, §7.2) |
+| 8 | `const void *trampolines` | `__cbc_tramp_begin` |
+| 16 | `void *const *handles` | `__cbc_exported_handles` |
+| 24 | `void *const *natives` | `__cbc_natives` (addresses of the product's own native symbols), or null |
+| 32 | `uint32 count` | number of trampolines == number of exports of the image |
+| 36 | `uint32 native_count` | entries of `natives` |
+| 40 | `uint64 exports_hash` | FNV-1a over the ordered export names as the image stores them (each followed by NUL); 0 = unchecked |
+| 48 | `uint64 natives_hash` | the same over the native names; 0 if none |
 
-## 4. What the `.cbc` inside a shared library is
+Bump the version byte of `magic` for any layout or semantics change; the engine refuses a descriptor with another magic.
 
-Whole-program CBC of **this** link:
+## 5. Engine API and loading
 
-* one data image, one `$cbc.<prog>` name (output stem + hash, `10` §2.3)
-* `aotDeps` from needed `SharedFile` SONAMEs (`24` §8)
-* crt, legalizer — unchanged
+### 5.1 API
 
-Whether the blob is “a program” or “a pure library” depends on whether the
-link defines `__cbc_main` (the user’s `main`):
+The wrap uses these functions of `cbc-engine/include/cbc_engine.h` (`libcbcengine.so`); no Cangjie runtime function is involved.
 
-| | Container `.cbc` (launcher file) | DSO wrap, **has** `__cbc_main` | DSO wrap, **no** `main` |
-|---|---|---|---|
-| `mainTypeName` | `Entry.main` | `Entry.main` (same) | **−1** |
-| Host ctor | n/a | `load_buffer` + N2C `__cbc_lib_start` | same |
-| `__cbc_lib_start` | n/a (folded into `Entry.main`) | probes, image init, `llvm.global_ctors` only | same |
-| `Entry.main` | probes, image init, ctors, `__cbc_main`, exit handlers | **`__cbc_args` / `__cbc_main` / exit handlers only** — no second image init / ctor pass | absent |
-| Who runs `Entry.main` | launcher trampoline after `Load(path)` | launcher trampoline after `dlopen` (§4.1) | nobody |
-| Shutdown | process exit / CBC `exit` | same when run via launcher; else `.fini_array` on `dlclose` | `.fini_array` / `__cxa_finalize` |
-| Function pointers of exports | E5 descriptor | **host stub address** (§6) | same |
+| Function | Use |
+|---|---|
+| `engine_preset_in_host_library_resolver(CbcDlsym*, void *symbolLocation)` | resolver of a DSO: `dlsym` in the library that contains the given symbol (the DSO's own `__cbc_host.local`) and, through it, its `DT_NEEDED` closure |
+| `engine_preset_in_executable_resolver(CbcDlsym*)` | resolver of a PIE (a PIE cannot be `dlopen`ed by path) |
+| `engine_preset_in_library_resolver(CbcDlsym*, void *handle)` | resolver for a `dlopen` handle (remote CBC, §5.4) |
+| `engine_add_cbc_buffer(const void *bytes, size_t size, CbcDlsym resolver)` | register a CBC held in memory; the caller keeps `bytes` alive for the life of the process; allowed at any time |
+| `engine_load()` | bind: the first call loads the file inputs and every buffer added so far, each later call binds the buffers added since (file inputs and global options stay frozen). It executes no image code |
 
-`__cbc_lib_start` still contains the dead `ld.fnptr @abort` and `ld.fcb`
-probes so an unpatched engine fails while rewriting the library entry,
-before any export (or `Entry.main`) runs.
+The resolver of a buffer replaces the old `foreignLibs` list: every native symbol the image calls (`call.c @name`, `ld.fnptr @name` of a foreign function) is looked up with it, so the dependencies of an image are exactly the `DT_NEEDED` closure of its host ELF (§2.3). An unresolved symbol is reported when the first method that references it is rewritten ("unresolved C symbol '<name>'"); `--no-undefined` / `-z defs` makes the link check this earlier (`24 §5.5.7`). `engine_load` also reads `CBCOPT` (and on Android the property `debug.cbc.opt`) once, because an ELF that carries its CBC has no launcher that passes options on.
 
-**Do not double-init.** When both `__cbc_lib_start` and `Entry.main` exist,
-image init and `llvm.global_ctors` run **only** in `__cbc_lib_start` (DSO
-ctor). `Entry.main` is the “run program” half. The container `.cbc` path
-keeps today’s single `Entry.main` that does both (no host ctor).
+`CbcStatus` values that concern images: `CBC_INCOMPATIBLE_HOST` (descriptor magic, export count, native count or either hash differs), `CBC_SYMBOL_NOT_FOUND` (the image has exports or natives but its resolver does not know `__cbc_host`), `CBC_TRAMPOLINES_EXHAUSTED` (more than 64 registered tables), `CBC_RESOLUTION_ERROR`.
 
-Per-DSO `__dso_handle`: the wrap module defines a unique object; CBC
-`__cxa_atexit` registrations from this blob use that pointer. The host
-destructor calls `__cxa_finalize` via N2C (or a small CBC helper). Today’s
-single-handle crt (`10` §5.2) is a process-wide executable assumption and
-must be generalized.
+### 5.2 Binding (`BindBuffer`, `cbc-engine/src/runtimesupport/impl/entrypoint.cpp`)
 
-### 4.1 Execution: launcher accepts `.cbc` and ELF DSOs
+For every pending buffer:
 
-Today’s launcher (`cbc-engine-initial-stage/tools/launcher/launcher.c`):
+1. The resolver is asked for `__cbc_host`. The image is added to the engine under a name derived from the file that contains the descriptor (`dladdr`, `realpath`; `<buffer#n>` without a descriptor), so `engine_set_main_cbc(<that path>)` can select it; the bytes are borrowed, not copied.
+2. The exports are collected: the methods flagged `EXPORTED`, sorted by definition offset. The image's native name list is split from its NUL-separated string.
+3. Checks against the descriptor: magic, `count`, `exports_hash`, `native_count`, `natives_hash`, `natives != null`. Any difference is `CBC_INCOMPATIBLE_HOST` with a message that names the counts. An image with neither exports nor natives needs no host.
+4. The native table pointer is stored with the image (`ld.native #i` loads `natives[i]`, `34`).
+5. For export *i*: acquire its function handle (`AcquireTagged`), set `fuh->nativePtr` to the address of trampoline *i*, store the handle in `handles[i]`.
+6. Register the table (`RTSupport::Trampolines::Register`) so that addresses in it resolve to handles (§7.4).
 
-1. `engine_set_main_cbc(path)` — first non-option argument.
-2. `InitCJRuntime` / `InitCJInterpreter` / `SetCJCommandLineArgs`.
-3. `engine_initialize()` → `Loader::Load` of that path as a CBC file, `Build`.
-4. `engine_get_entrypoint_trampoline()` → `FindMain(session, g_mainCbc)` via
-   `mainTypeName`, then `RunCJTask`.
+The pairing is by order, not by name or offset, so a CBC that was relinked with the same exports in the same order pairs with an old host ELF. The hash is over the export names, not a build id: it is the compatibility test for exactly this case (the remote-update scenario, §5.4); a changed or reordered export set is refused instead of calling the wrong function.
 
-There is **no** ELF `main` and **no** exported “run main” symbol. Entry is
-always the CBC `Entry.main` trampoline.
+### 5.3 Starting an image
 
-**Extended launcher** (same binary):
+Binding does not run image code. The **caller** runs `__cbc_lib_start`, which is trampoline 0 and a default-visibility symbol (found by `dlsym(host, "__cbc_lib_start")`):
 
-```
-init_cangjie_runtime(arg_count);   // argv as today
+* **Embedded CBC.** `__cbc_embed_load` (hidden, one per ELF; BTI-marked on AArch64 because `ld.so` calls it through `.init_array`): create the resolver (`ExeResolver` for the PIE, `HostResolver(__cbc_host.local)` for the DSO), `engine_add_cbc_buffer(__cbc_blob, size, resolver)`, `engine_load()`; a non-zero status prints "cbc: engine_load failed with status N: the CBC image does not match its host ELF …" to stderr and aborts (going on would call a trampoline the engine never bound); then call trampoline 0 through `__cbc_tramp_begin` (not by name, so another image's export of the same name can never interpose). A DSO's loader is an `.init_array` entry; the PIE's is called by `libcbc-main` (§6).
+* **Remote CBC** (§5.4): the application, after `engine_load()`.
 
-if (file_starts_with_elf_magic(path)) {   // 0x7F 'E' 'L' 'F'
-  // Do NOT Loader::Load(path) as CBC — it is not a CBC file.
-  dlopen(path, RTLD_NOW | RTLD_GLOBAL);
-  // DSO ctor: cbc_engine_ensure_init + load_buffer(name=path) + __cbc_lib_start
-} else {
-  g_engine.set_main_cbc(path);
-  g_engine.initialize();              // existing Load + Build
-}
+`__cbc_lib_start` stays out of `engine_load` for these reasons, which still constrain the design: it runs user code (C++ constructors) that may call the engine API, and `engine_load` runs under the engine's initialization lock; the order of several images is the caller's knowledge (A's constructors may call B's exports, so B must start first); the static initializers must run on the thread and stack the caller chose; "could not bind" (a status) stays distinct from "a constructor crashed". The cost is that a caller can forget it; the first export entered would then see uninitialized globals.
 
-return run_interpreter_in_managed_ctx();  // get_trampoline → FindMain → RunCJTask
-```
+### 5.4 Remote CBC
 
-Recognizing ELF is magic-byte sniff only. No need to parse dynamic sections
-to “run.”
-
-**`FindMain` after `dlopen`:** `load_buffer` must register the image under
-`name` equal to the path the launcher passed (realpath of the `.so`).
-`engine_set_main_cbc` for an ELF path still sets `g_mainCbc` to that string
-so `FindMain(session, g_mainCbc)` finds the buffer-loaded file. Alternatively
-`FindMain` may mean “the unique loaded image with `mainTypeName` set” when
-exactly one such image exists — path registration is simpler and matches
-today.
-
-**Ctor vs launcher init order:** the launcher owns `InitCJRuntime` first.
-The DSO ctor’s `cbc_engine_ensure_init` must be idempotent when the runtime
-is already up (`25` §5). Do not call today’s `initialize()` path that opens
-`g_mainCbc` as a CBC file when the path is ELF.
-
-**Pure plugin (no `main`):** `launcher libplugin.so` → `dlopen` succeeds,
-ctor loads CBC, `FindMain` fails → error (same as a missing trampoline
-today). Plugins are for `dlopen` + stubs from another process, not
-`launcher`.
-
-**No host executable wrap.** `./myapp` as a CBC product is out of scope; use
-`launcher a.cbc` or `launcher libapp.so`.
-
-## 5. Engine API (cbc-engine)
-
-Today: `Loader::Load(RandomAccessFile)` then `Build()` once;
-`EnsureEngineInitialized` is a no-op afterwards; `ByteArrayRandomAccessFile`
-is test-only. A DSO constructor cannot load a second blob, and cannot load
-from `.rodata`.
-
-Required exports (names indicative):
+`ld.lld --cbc -shared --cbc-host-only [--cbc-emit=<file>]` produces the host ELF without a blob and without the loader. The application ships the ELF, downloads (and verifies; integrity is its job) the CBC, and runs:
 
 ```c
-// Idempotent. Starts Cangjie runtime + interpreter_bridge_init if needed.
-// Safe when the launcher already called InitCJRuntime.
-void cbc_engine_ensure_init(void);
-
-// Install a CBC image that outlives the call (DSO mapping). Safe after
-// the engine already exists (dlopen of a second CBC library).
-// `name` is the identity FindMain / aotDeps use (launcher: path of the .so).
-int  cbc_engine_load_buffer(const void *bytes, size_t n, const char *name);
-
-// After load: DynamicFunctionHandle* for $cbc.<prog>:Prog.<method>
-void *cbc_engine_lookup(const char *cbc_name, const char *method);
+void *host = dlopen("libapp_native.so", RTLD_NOW);       /* trampolines + DT_NEEDED closure */
+CbcDlsym r;  engine_preset_in_library_resolver(&r, host);
+engine_add_cbc_buffer(bytes, size, r);
+engine_load();                                           /* binds only */
+((void (*)(void))dlsym(host, "__cbc_lib_start"))();      /* static initialization */
+int (*entry)(int) = dlsym(host, "app_entry");            /* a trampoline: a plain C function pointer */
 ```
 
-`aotDeps` are still `dlopen`’d by the engine. For a DSO, also emit them as
-`DT_NEEDED` / `LC_LOAD_DYLIB` so the native loader binds them before
-constructors. Constructor-thread `dlopen` of the same SONAME is then a
-no-op.
+An updated CBC is loaded next to the old one; there is no unload (trampoline ranges and handles stay) and no hot patching of a function inside an image. Scenario test: `cbc-stdlib-tests/standalone/main_remote.c`.
 
-`GetDirectCallTrampoline` (`TRAMPOLINE_COUNT = 1024`) is **not** used for
-exports. E5 exists so C programs are not capped there. Each export has its
-own enter thunk in the wrapper (§7) that loads a `fuh` slot and jumps to
-`engine_all_regs_c2i_call` / `engine_iregs_only_c2i_call`. The **program**
-entry still uses `engine_get_entrypoint_trampoline` / `FindMain` as today
-(§4.1).
+## 6. Launcher and program entry
 
-### 5.1 Native→CBC is in scope for stubs
+Wrap products start themselves; no launcher is involved.
 
-`13` §8 left callbacks unverified: GC walk across native frames, exception
-unwind through `CJ_MCC_N2CStub` into C2I, foreign-thread attach. Library
-exports **are** that path:
+* **DSO:** the loader in `.init_array` registers, binds and starts the image during `dlopen` (or when the dynamic loader initializes it as a dependency). Its exports are then ordinary C functions (`dlsym`, direct calls). If the link had a `main`, the image has the `main` method but nobody calls it: its ELF symbol is hidden.
+* **PIE:** `libcbc-main.a` (`llvm/tools/cbc-ld/crt/cbc-main.c`, compiled without `-fcbc` into `lib/cbc.<triple>/native/`) supplies the ELF `main`: `__cbc_embed_load(); return (int)__cbc_entry();`, where `__cbc_entry` is the wrap's trampoline of the image's `main` method (§3). The arguments are not passed: the CBC reads them from `/proc/self/cmdline` (`__cbc_args`, `10 §4.3`). The exit handlers run at the end of that method; `exit()` in CBC code runs them and calls `_exit`.
+* **`tools/launcher`** of the engine (`cbc-engine/tools/launcher/launcher.c`) remains the runner of Cangjie programs and of `.cbc` files given to `engine_set_main_cbc`: it initializes the Cangjie runtime and interpreter and enters the main function through `RunCJTask`. It does not recognize ELF files and is not used for wrap products. A Cangjie application that contains C/C++ CBC uses the same calls as above (§9).
+
+## 7. The trampoline table
+
+One table per host ELF, in its own section `.cbc.tramp` (alloc, exec; aligned to the stride; padded with `0xcc`). Entry *i* is the native entry of export *i*. Why a table and not a per-export function: native code needs the address of a real machine-code entry for each CBC function it may call (`qsort` comparators, `pthread_create` routines, vtable entries called by native code, `dlsym`), and an entry must identify its export from its address alone so that "is this pointer a CBC function?" is a range check.
+
+### 7.1 Format
+
+x86-64 (always 16 bytes; `endbr64` first so the table works under CET):
+
+```asm
+  endbr64                      # 4 bytes
+  leaq  0(%rip), %rax          # 7 bytes: rax = an address inside entry i
+  jmp   __cbc_universal_c2i    # 5 bytes
+```
+
+AArch64, BTI-guarded product (16 bytes):
+
+```asm
+  bti   c                      # landing pad
+  adr   x9, .                  # x9 = an address inside entry i
+  b     __cbc_universal_c2i
+  nop
+```
+
+AArch64 without BTI (8 bytes, §7.2): `adr x9, .` and `b __cbc_universal_c2i`.
+
+`__cbc_universal_c2i` (hidden function, one per ELF; it needs no runtime stub and no engine symbol) turns the address into the index, loads the function handle that the engine stored, and jumps to the handle's C2I entry (`FuH + 8`, the `c2call` slot, `engine_cxx_c2i` for a C-kind method, §9):
+
+```asm
+# x86-64                                       # AArch64
+endbr64                                        bti c
+leaq __cbc_tramp_begin(%rip), %r11             adrp x10, __cbc_tramp_begin ; add x10, x10, :lo12:...
+subq %r11, %rax                                sub  x9, x9, x10
+shrq $4, %rax                                  lsr  x9, x9, #<log2 stride>
+leaq __cbc_exported_handles(%rip), %r11        adrp x10, __cbc_exported_handles ; add ...
+movq (%r11,%rax,8), %rax      # FuH            ldr  x9, [x10, x9, lsl #3]      # FuH
+jmp  *8(%rax)                                  ldr  x16, [x9, #8] ; br x16
+```
+
+The argument registers are untouched; `r11`/`x10` are PLT-style scratch registers. The index is the offset divided by the stride with floor division, so the exact position of the address capture inside an entry does not matter. The final AArch64 jump must use `x16` or `x17`: BTI accepts `br x16/x17` at a `bti c` landing pad, while `br x10` would need `bti j` (observed on a device, `cbc-engine/agents/c2_calls.md` §6.3); `engine_cxx_c2i` therefore starts with `bti c` (`endbr64` on x86-64).
+
+Symbols: `__cbc_tramp_begin` / `__cbc_tramp_end` (hidden); each export's ELF symbol is `__cbc_tramp_begin + stride * i`, type FUNC, size = stride, so backtraces and `dlsym` name the CBC function. Visibility is §8.2. The table is its own section so that `--icf` of the native link cannot merge entries. No CFI is emitted: the entries and the universal stub push nothing, so an unwinder sees a frameless leaf; this is an improvement over per-export stubs with frames but gives debuggers no CFI for the table (not verified with a debugger).
+
+### 7.2 Stride and BTI
+
+`bti c` is needed only if the product may be BTI-guarded; a `blr` to an unmarked entry on guarded pages faults. The link decides (`lld/CBC/CBCLink.cpp`, `CBCNative.cpp`):
+
+* `analyzeNativeInputs` sets `unmarkedBTI` when an extracted native input lacks BTI marking (the link warns "CBC: native input … lacks BTI; the product will not be BTI-guarded").
+* `stubsNeedBti = !unmarkedBTI || -z force-bti`. With no native input at all the answer stays "needs BTI": the wrap's own marking would make the product guarded.
+* AArch64 and `!stubsNeedBti`: stride 8 (`.p2align 3`, two instructions, `lsr #3`). Otherwise stride 16 (x86-64 is always 16). The descriptor's `stride` field says which; the engine accepts any power of two (`trampolines.cpp`) and needs no change.
+
+The rule is sound in one direction only: one unmarked input makes the product unguarded whatever else is linked, so 8-byte stubs are used exactly when the link cannot produce a guarded product. A 4-byte entry (`bl` alone) is not possible: `bl` overwrites the link register, which must reach the interpreter, and `mov x9, x30; bl` is again 8 bytes.
+
+### 7.3 Pairing, order, and function pointers into the table
+
+* Export order = ascending method-definition offset in the image = the order in which the writer emitted the `EXPORTED` methods; `__cbc_lib_start` is emitted first (index 0). The wrap sorts `CBCExport`s by `offset`; the engine sorts by the packed definition id; both give the writer's order.
+* The hash in the descriptor is over the names as the **image** stores them (`imageName`, which with `--cbc-short-names` is the token of `40`), while the ELF symbol is the real name.
+* A pointer to export *i* is `tramp_begin + stride * i` everywhere: `ld.fnptr`, `dlsym`, an address taken in native code, and the fixed-up function-pointer slots of the data image. The image init chain stores the export index and `__cbc_apply_chain` computes the address from the stubs of export 0 and of one reference export, so it works for any stride (`44`; `llvm/tools/cbc-ld/crt/crt-cbc.c`).
+
+### 7.4 Resolving a pointer
+
+`RTSupport::Trampolines::Resolve(address)` (`cbc-engine/src/interpreter/trampolines.cpp`): for each registered range, `off = address - begin; if (off < size) return (off & (stride-1)) ? nullptr : handles[off >> shift]`. A pointer into the middle of an entry misses. The registry is append-only (at most 64 ranges, i.e. images with exports; more is `CBC_TRAMPOLINES_EXHAUSTED` at load), published with a release store, read lock-free.
+
+Users: `call.c.indirect` (`CALL_C_N`: a hit enters the target in the interpreter, a miss is a native call), and the rewriter's `ResolveCSymbol` for `call.c @name` and `ld.fnptr @name` (a hit in another image is interpreted, §10).
+
+### 7.5 Size
+
+Measured on the CJMP engine image of `39` (AArch64):
+
+| Quantity | Value |
+|---|---|
+| `.cbc.tramp` with 16-byte stubs | 1 060 400 bytes = 66 275 stubs |
+| with 8-byte stubs | 530 200 bytes (0.50 MiB); compressed the section is about 0.10 MiB either way, because the entries differ only in the branch offset |
+| exports named in `.dynsym` | 2 315 |
+| stubs that are `STV_HIDDEN` | 64 312: they exist for functions whose address is taken (vtable entries, callbacks, `std::function` targets, handler tables), not for exported names |
+| definitions removed by `--gc-sections` | 96 132 (the GC works; the table is not a GC leftover) |
+
+(Later links of the same program have 66 020 stubs.) The hidden stubs are hidden by the CBC stage (`Hidden = !defaultVis`), not by the final native link. Hence hidden visibility cannot shrink the table (§8.2); only fewer address-taken functions with stubs (§15, T2) or a smaller stub (§7.2) can.
+
+### 7.6 Start-up cost
+
+`BindBuffer` walks every export at load: one `AcquireTagged` (a function handle object) and one store into `__cbc_exported_handles[i]` (8 bytes each; 0.51 MiB of `.bss` for 66 275 exports, all written at every start), whether or not the function is ever called through its pointer. The cost of the walk alone has not been measured. For scale, the whole CJMP demo app on an arm64 phone starts in 633–655 ms as CBC against 298–325 ms native (`39 §12`), and the table's share is unknown. To attribute it, time `engine_load` before and after any change to the binding. Ideas are in §15 (lazy handles, generated stubs).
+
+## 8. Which functions get stubs
+
+### 8.1 Rule
+
+The file writer marks a method `EXPORTED` (flag `0x8000`, `03`) when it is `__cbc_lib_start`, **or** has default visibility and non-local linkage, **or** has its address taken, **or** carries the attribute `cbc-export` (`CBCFileWriter.cpp`: `IsExport`; the flags come from `CBCAsmPrinter.cpp`). Every exported method gets one trampoline, whatever its signature: the universal entry passes all argument registers and the caller's stack arguments through, so varargs, `__int128`, aggregates and stack arguments need no special case.
+
+* **Address taken** is `Function::hasAddressTaken()` or the attribute `cbc-addr-taken`, which `CBCLowerGlobals` sets on functions whose address is stored in the data image (the fix-up chain of `44`: nothing in the code names such a function any more, the attribute keeps its stub).
+* **`cbc-export`** is set for functions that native code of the product references (`30`, `31`).
+* Everything else is entered through its definition (`call.2i`/FuH) and has no native identity.
+
+### 8.2 Visibility
+
+* A stub's ELF symbol is hidden unless the method has default visibility; an address-taken function needs a stub but not a name (its address is a table entry, and exporting every virtual function by name would let a system library with a same-named symbol bind to the stub).
+* Always hidden (`isAlwaysHiddenExport`): `main`, `__cbc_main`, `__cbc_entry`, replaceable `operator new`/`delete`, the Itanium exception ABI (`__cxa_*`, `__gxx_personality_v0`, `__dynamic_cast`; but not `__cxa_atexit`, `__cxa_finalize`, `__cxa_thread_atexit_impl`), the `std::` exception entry points (`terminate`, `uncaught_exception(s)`, `set_/get_terminate`, `__throw_*`, …) and `__emutls_get_address`. A default-visibility stub of these would interpose the host's libstdc++/libgcc/Cangjie-runtime symbols and be called by host code (observed: `ios_base::Init::~Init` → `uncaught_exception` → CBC stub → SEGV during ELF fini). `__cbc_lib_start` is deliberately default: the application of a remote CBC finds it with `dlsym`.
+* The version script is applied before the garbage collection: a definition the script makes local becomes hidden in the composite module, so it is neither exported nor a GC root (`24 §6`). GC roots are the definitions that are still non-local and default-visibility afterwards, the runtime names and `-u` roots (`24 §7`). Address-taken functions are exported (given a stub) independently of visibility. The compile-time `-fvisibility=default` that a build may force matters only for a symbol the script lists but a component compiled with `-fvisibility=hidden` would hide; for every symbol the script does not list it has no effect on the image.
+* The clang driver has **no** default `-fvisibility=hidden` for `-shared`: a shared library without version script or `-fvisibility=hidden` exports every external definition (`--cbc-print-exports` shows what). `-rdynamic` / `--export-dynamic`, `--dynamic-list`, `--exclude-libs`, `-Bsymbolic*` act as in `24 §5.5`.
+
+### 8.3 One identity
+
+A function has one address: its trampoline. The CBC code of the same image calls it directly (`call.c @name` resolves definitions of the image first, so no trampoline hop); a CBC `call.c.indirect` through a stored pointer hits `Resolve` and is interpreted-to-interpreted without a native frame; native code calling the same pointer enters the table. An address-taken function without a trampoline is a rewrite failure ("the address of '<f>' is taken but the function has no trampoline"): the flag in §8.1 is the invariant that prevents it. Native code that references a CBC function by name must see a stub (`31`, `31 §5.7`).
+
+## 9. Native → CBC calls
+
+Path of a call from native code to a CBC function (no Cangjie runtime stub, no attach):
 
 ```
 native caller
-  → exported stub          (host text, C ABI)
-      → CJ_MCC_N2CStub     (runtime: attach, LeaveSaferegion, TLS_REG)
-          → enter thunk    (rax = fuh)
-              → engine_*_c2i_call
-                  → CBC method
+  → trampoline i                    (host text, C ABI, all argument registers live)
+    → __cbc_universal_c2i           (index → FuH from __cbc_exported_handles[i])
+      → FuH->c2call = engine_cxx_c2i
+        → interpreter, CBC method
 ```
 
-This is the same attach `pthread_support.md` describes, with a real C
-prototype instead of a closure. It must be tested before shipping stubs
-(GC while a native thread is inside a CBC export; exception from CBC
-caught by native `catch` / process terminate; nested N2C while already
-attached). Until those tests pass, the wrap product is not done — emitting
-the ELF is not enough.
+`engine_cxx_c2i` (`cbc-engine/src/arch_os/*/trampolines.S`; design in `cbc-engine/agents/c2_calls.md` §7) saves the native callee-saved registers, allocates the `Ectype` on its own frame, sets `TLS_REG` to the thread's `CbcThread`, copies all argument registers and the caller's stack-argument pointer into the activation, runs the method, and returns the C-ABI result registers. Consequences that matter to users of a product:
 
-`CBCNativeCallLegalizer`: passing a stubbed function to native is **not**
-an error. Passing a descriptor-only function still is. `qsort` et al.
-become legal when the comparator is stubbed (the libc function calls the
-stub, which N2C-attaches that OS thread). Signal handlers stay refused
-(async entry still unverified).
-
-## 6. Which functions get stubs
-
-Cangjie uses an explicit `@C`. C/C++ equivalent, after LTO of the CBC IR:
-
-1. **Address-taken** (`hasAddressTaken()`, vtable / `FNPTR64` / stored in
-   the image / passed to native).
-2. **Default-visibility external** definitions, so a `.so` API is callable
-   even when the body never takes its own address.
-3. Driver default **`-fvisibility=hidden`**, so (2) is opt-in.
-
-Clang attribute (optional, later): `__attribute__((cbc_export))` as a
-forced stub, matching `@C`.
-
-`__cbc_main` / `Entry.main` are **not** ELF-exported stubs. The launcher
-enters them through `FindMain` + the existing trampoline, not through a
-host `main` or an exported “run main” symbol.
-
-Internal-only functions keep E5 descriptors. A function that is both
-called indirectly from CBC and passed to native has **one** identity: the
-stub address. CBC `call.indirect` then takes the native path into the stub
-(N2C+C2I). That is slower than the descriptor fast path; WholeProgramDevirt
-still applies.
-
-Image `FNPTR64` for stubbed functions stores the **host stub symbol**, not
-`ld.fnptr` of a descriptor. Otherwise `&foo` in the image and the ELF
-symbol disagree, and native code calling the pointer faults on the
-non-executable descriptor page.
-
-## 7. Wrapper IR: function-level assembly, not module asm
-
-The wrap is a host-triple LLVM module (`x86_64-unknown-linux-gnu`,
-`aarch64-apple-darwin`, …). After `26` the CBC IR uses that same triple;
-the wrap is still compiled with the **host** TargetMachine, not CBC.
-
-### 7.1 Why not `module asm`
-
-Module-level assembly is one opaque blob. LTO internalization and GlobalDCE
-cannot delete an unused export: the text is not an `llvm::Function`. Native
-`--gc-sections` can drop `.text.foo` *after* codegen, but a bitcode `.a`
-member pulled in because **one** stub is referenced still compiles every
-stub in the blob. That is the wrong polarity for “LLVM LTO ready.”
-
-### 7.2 Naked functions with an asm body
-
-Each export is an IR function with `naked` + `noinline`. The body is a
-single `asm sideeffect` (and `unreachable`). LLVM emits no prologue. The
-C ABI argument registers are already live because callers use the IR
-signature; the asm must **not** mention the IR arguments (a constraint
-would make ISel move them).
-
-IR operands that *are* referenced (the enter thunk, the `fuh` slot) are
-ordinary SSA uses, so DCE of `@foo` takes `@cbc_enter_foo` and `@foo.fuh`
-with it when they share a `comdat`.
-
-Sketch (x86-64 SysV; AArch64 is the same idea with `x9`/`x10` as in
-`N2CStub.S`):
-
-```llvm
-@__cbc_blob.<id> = private constant [N x i8] c"CBC\01...", align 16
-
-@foo.fuh = private global ptr null, comdat($foo)
-
-define hidden void @cbc_enter_foo() unnamed_addr comdat($foo) naked {
-  tail call void asm sideeffect
-    "movq $0, %rax\n\tjmp engine_all_regs_c2i_call",
-    "*m,~{rax}"(ptr @foo.fuh)
-  unreachable
-}
-
-define double @foo(ptr, i64, i64) unnamed_addr comdat($foo) naked {
-  ; Cangjie cjstub: plant {cpStackSize, callee} under the return address,
-  ; do not touch argument registers, jmp N2CStub.
-  tail call void asm sideeffect
-    "movq (%rsp), %r11\n\t"
-    "subq $$16, %rsp\n\t"
-    "movq %r11, (%rsp)\n\t"
-    "leaq $0(%rip), %r11\n\t"
-    "movq %r11, 16(%rsp)\n\t"
-    "movq $$0, 8(%rsp)\n\t"
-    "jmp CJ_MCC_N2CStub",
-    "X,~{r11},~{dirflag},~{fpsr},~{flags}"(ptr @cbc_enter_foo)
-  unreachable
-}
-```
-
-`cpStackSize` is the host ABI stack-argument area, 16-byte aligned, from
-the same `X86_64ABIInfo` / `AArch64ABIInfo` clang already uses. Zero when
-everything fits in registers (`c2cj` is this case).
-
-`engine_iregs_only_c2i_call` when the prototype has no float args;
-`engine_all_regs_c2i_call` otherwise. Matching Cangjie’s two N2C
-instantiations is unnecessary: N2CStub always saves both register files;
-the *callee* of N2C is our enter thunk, which picks the C2I adapter.
-
-Variadic exports: v1 error, or a marshal into CBC’s buffer convention.
-Naked asm must preserve `al` / vector argument registers if we ever allow
-them. Two-register returns: N2CStub already restores `rax`/`rdx`/`xmm0-1`
-(AArch64 `x0-3`,`x8`,`d0-3`); confirm C2I copies both halves into the
-`Ectype` before relying on `div_t`-style exports.
-
-Do **not** implement stubs by porting `emitCangjieCallStubInstImpl` into
-upstream unless a later change needs the `"cjstub"` IR contract for some
-other reason. Naked asm keeps the host backends stock.
-
-### 7.3 Constructor and comdat GC
-
-```llvm
-define internal void @__cbc_lib_init() {
-  call void @cbc_engine_ensure_init()
-  call void @cbc_engine_load_buffer(ptr @__cbc_blob.<id>, i64 N, ptr @.name)
-  ; .name is the DSO path / SONAME identity the launcher also passes to FindMain
-  ; N2C into __cbc_lib_start  (InitCJLibraryStub: push callee, push 0, call N2C)
-  ret void
-}
-
-@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [
-  { i32 65535, ptr @__cbc_lib_init, ptr @__cbc_blob.<id> }
-]
-```
-
-If `@foo` dies, `@foo.fuh` must not remain a use that keeps the ctor’s
-lookup. Two workable shapes:
-
-* **A (preferred).** One `global_ctors` entry for `load_buffer` +
-  `__cbc_lib_start`, associated with the blob. Each stub’s `fuh` is filled
-  **lazily** on first call (enter thunk: if null, lookup; then C2I). Unused
-  stubs disappear completely; the blob+lib_start stay iff any stub or a
-  forced `llvm.used` (explicit `cbc_export` with no callers is a DSO
-  export: those functions are live because they are `external` and the
-  output is a DSO).
-* **B.** Per-stub `comdat($foo)` ctor piece that only stores `fuh`.
-  Internalize+DCE of `$foo` drops that piece. Slightly more ELF ctor noise.
-
-For a **DSO**, default-visibility stubs are exported: LTO must **not**
-internalize them. For a **static archive** consumed by an executable, LTO
-internalizes everything except symbols referenced from outside, then DCE
-drops unused stubs. That is the case function-level asm exists for.
-
-Lazy lookup (A) also avoids a ctor that names every export in IR, which
-would keep them all alive.
-
-The blob global is referenced from `__cbc_lib_init`. `__cbc_lib_init` is in
-`llvm.global_ctors` with associated `@__cbc_blob.<id>`. Archive pull:
-referencing any `@foo` pulls the bitcode member; the ctor runs. If the
-member is LTO-merged into a larger module, unused `@foo` die, ctor+blob
-remain because other stubs or the executable’s use of the library persist;
-if **nothing** from the member is used, the archive member is not pulled.
-
-### 7.4 PIC
-
-CBC codegen stays `Reloc::Static` (`24` §10.2): the payload is reloc-free
-bytes. The wrapper is PIC (`-fPIC` / Mach-O PIC). GOT loads of
-`CJ_MCC_N2CStub`, `engine_all_regs_c2i_call`, and `cbc_engine_*` are
-ordinary host relocations. Naked asm must use the platform’s PIC idiom
-(`foo.fuh(%rip)`, `adrp`/`ldr`, Mach-O `_foo.fuh@GOTPCREL`).
-
-## 8. LTO
-
-CBC bytecode is opaque. “LTO ready” means the **wrapper** is host bitcode.
-A finished DSO is not re-LTO’d by consumers; a `.a` / `.bc` of the wrap is.
-
-| Output | LTO sees | Can do | Cannot do | Launcher |
-|---|---|---|---|---|
-| Static `.a` of host bitcode | stubs, ctor, blob constant | Internalize + DCE unused stubs; ICF identical enter thunks | GC individual CBC methods inside the array | no |
-| DSO built with `-flto` | same, at library build | Layout of ctor/stubs | Consumers LTO into the DSO (unless a bitcode sidecar) | yes (§4.1) |
-| `--lto-emit-llvm` / `.bc` | the wrap module | Input to a later `clang -flto` | — | no |
-
-ThinLTO: the blob is a huge constant; do not import it into every ThinLTO
-partition. Full LTO for the wrap, or keep the blob in a non-imported
-native object, are both acceptable. v1 is full LTO of the wrap module.
-
-CBC-level LTO across static libs (one image, internalized methods) is
-**not** this product. That is `24` §16 / `10` §2.2: keep `-fcbc` bitcode
-in the `.a`, IR-link at the final link, wrap once. A `.a` that already
-contains a compiled blob cannot later drop methods.
-
-## 9. Clang
-
-`ConstructJob` stays a short argv (`24` §11): `ld.lld`, `--cbc`, `--crt`,
-CBC `-L` first, host `-L`, inputs, `-lc++` / builtins. Until `26` this
-still lives in `CBC.cpp`; the argv does not depend on that. Additions:
-
-| Flag | Passed through |
-|---|---|
-| `-shared` / `-dynamiclib` | yes → wrap DSO |
-| `-fPIC` | yes (implied by `-shared`) |
-| `-flto` / `-flto=full` | `--lto-emit-llvm` only when the **output** is a static lib / `.bc`; a DSO still wrap-codegens in lld |
-| `-fvisibility=hidden` | driver default for `-shared`/`-dynamiclib` |
-| `-static` | static archive of bitcode, not a static ELF exe |
-| `-r` | host relocatable wrap |
-
-Do **not** start calling `gnutools::Linker::ConstructJob` (crt1, `-z relro`).
-The wrap’s native `Writer` is invoked inside lld, not by clang emitting a
-second link line.
-
-A Darwin link job (when wrap on Mach-O ships) is a different `ToolChain`:
-`ld64.lld --cbc`, syslibroot, no GNU `AddFilePathLibArgs`. How it is
-selected (`-fcbc` on DarwinClang) is `26`.
+* **Threads.** Any OS thread may call an export, including a `pthread_create` start routine that is a CBC function and native threads that never ran CBC. Each thread gets its own `CbcThread` (per-thread block with the `ld.fcb` block and the shadow-stack cursor) lazily at its first entry. The first entry also reads the thread's stack range; later entries only compare `sp` with it.
+* **Stack.** An entry within 64 KiB of the stack border is a fatal "CBC stack overflow"; the practical minimum stack of a thread that runs CBC is about 128 KiB (the margin also covers the lazy rewrite of a callee and native callees such as `printf` that share the thread stack). Entering CBC on a stack outside the thread's own range (signal alternate stack, `makecontext`) is a fatal diagnostic unless `cbc.stack.foreign=<bytes>` is set.
+* **Exceptions.** A C++ exception must not leave a callback: unwinding out of the first frame of an activation is the fatal "a CBC exception escaped to native code", the same as C++'s `std::terminate` at a `noexcept` boundary.
+* **GC.** There is none in standalone mode. In a process that also hosts the Cangjie runtime, the kind of an activation is fixed by how it was entered (`engine_cxx_c2i` activations use no runtime service, and C code touches no managed object); `cbc-stdlib-tests/standalone/main_mixed.c` runs a CBC library from an OS thread and from a cjthread.
+* **Callbacks into native libraries are legal.** `qsort`, `bsearch`, `pthread_create`, `atexit` and every other native function may be given a CBC function pointer: it is the trampoline address. There is no call-site check of function-pointer arguments. `pthread_atfork` is rejected by the link ("fork handlers are not N2C-attached").
+* **Signals.** A handler written in CBC runs through the same entry, but the first entry of a thread is not async-signal-safe (it may allocate), so a handler on a thread that never entered CBC is unsupported (`c2_calls.md` §7.4, not re-verified); the link does not guard against it.
 
 ## 10. Cross-library calls
 
-Each wrap is a whole-program CBC of **that** link. A CBC call from libA to
-libB’s `foo` is an unresolved declaration in A → AOT native call → B’s
-stub → N2C → C2I. Correct and slow. When both are static archives of
-**CBC bitcode** (not wrapped yet), IR-link them instead. Once wrapped, the
-AOT path is the ABI.
+Each product is the whole-program CBC of its own link, so a call from library A to a function of library B is a call to an undefined symbol of A's image. At rewrite time the engine resolves the name through A's resolver (the `DT_NEEDED` closure of A's host ELF). If the address is a trampoline of a registered image (B's), the call becomes `CALL_C_I`, a direct interpreter-to-interpreter call without a native frame; anything else is a native call. Function pointers cross in both directions the same way (§8.3). Because `aotDeps` are `DT_NEEDED` entries, the native loader initializes B (and runs its loader) before A, so A's constructors may call B's exports. `cbc-stdlib-tests/standalone/main_cross.c` is a CBC executable that calls a CBC shared library and passes it a callback.
 
-Several blobs in one process: type names already include `<prog>`. Engine
-incremental `load_buffer` is what makes `dlopen` order work. Only one
-loaded image should carry `mainTypeName` if `launcher` is to call
-`FindMain` unambiguously (or the launcher’s path names that image).
+There is no cross-image inlining, GC or ICF. To optimize across libraries, link them as bitcode archives into one image at the final link (`24 §11`, `24 §4.2`) and wrap once.
 
-## 11. File-level change list
+## 11. LTO and packaging
 
-On top of `24`:
+CBC bytecode is opaque to host LTO. The products are finished ELF files; a wrapped DSO cannot be re-LTO'd by its consumers, and a wrap that already contains a blob cannot later drop methods. CBC-level LTO is the IR link of the CBC link itself (`24`). `--gc-sections` and `--icf` of the deferred native link apply to the native part only (`24 §5.5.6`); the trampoline table is in its own section so that they leave it alone.
 
-| File | Change |
-|---|---|
-| `lld/CBC/CBCLink.h` | `linkToMemory`; `CBCLinkResult { bytes, exports, triple, aotDeps, hasMain }` |
-| `lld/CBC/CBCWrap.cpp` **new** | host module: blob, `__cbc_lib_init`, naked stubs, comdat |
-| `lld/CBC/CBCWrapAsm.{x86_64,aarch64}.inc` | asm strings for N2C stub + enter thunk (PIC, ELF and Mach-O variants) |
-| `lld/ELF/Driver.cpp` | after `cbc::linkToMemory`: `.cbc` write **or** wrap DSO then `Writer` |
-| `lld/MachO/Driver.cpp` | same when `--cbc` exists |
-| `clang/lib/Driver/ToolChains/CBC.cpp` | `-shared`/`-dynamiclib`, visibility, `-r` / `--lto-emit-llvm` / `-static` as wrap modes; no second linker |
-| `llvm/lib/Target/CBC` | `__cbc_lib_start`; split `Entry.main` when wrap+hasMain; `FNPTR64` of stubbed fns as host symbols; `mainTypeName = −1` only if no `__cbc_main` |
-| `cbc-engine` | `ensure_init`, `load_buffer(name)`, `lookup`; incremental load; `FindMain` by buffer name |
-| launcher | ELF magic → `dlopen` then trampoline; else existing `.cbc` path |
-| tests | `clang -shared` DSO from native C; `launcher libapp.so` with `main`; LTO static `.a` drops unused stub (IR check); pure plugin has no trampoline |
+Not implemented: a host-bitcode wrap (`.bc`, a static archive of one bitcode member, `-r`) that a later `clang -flto` could internalize and dead-strip, and Mach-O (`-dylib`, `ld64.lld --cbc`, `__mod_init_func`): the wrap's table is ELF module asm (`.cbc.tramp`, `@function`), and the engine/runtime have no Darwin CBC target. See §15.
 
-No changes to in-tree X86/AArch64 asm printers.
+## 12. Clang driver
 
-## 12. Two delivery stages (25a / 25b)
-
-This document describes one wrap design. **Ship it in two stages.** Stage 2
-adds native symbols (N2C stubs) for CBC functions; stage 1 does not.
-
-### 12.1 Stage 1 (25a) — wrap CBC into a native library
-
-**Goal:** Host artifact that embeds a finished `.cbc`, loads it from a DSO
-constructor, and is runnable by `launcher` when the blob has `main`.
-
-| Work | Steps | Notes |
-|---|---|---|
-| Memory emit | **W0** | `linkToMemory`; `-o foo.cbc` parity with `24` |
-| Engine buffer load | **W1** | `ensure_init`, `load_buffer(name)`, `lookup`, incremental load |
-| Wrap without stubs | **W2** | Blob + ctor + `__cbc_lib_start`; ELF `-shared` |
-| Launcher ELF path | **W2b** | Magic sniff → `dlopen` → `FindMain`; keep `Entry.main` when hasMain (§4 / §4.1) |
-
-**No** naked N2C stubs, **no** ELF exports for CBC functions, **no**
-`FNPTR64` → stub rewrite, **no** stubbed `qsort` callbacks.
-
-**Exit criteria for 25a:** `clang -fcbc -shared -o libapp.so …` produces a
-DSO whose ctor loads CBC; `launcher libapp.so args…` returns `main`’s
-status when present; a pure plugin `dlopen`s and runs CBC ctors without a
-trampoline; `-o a.cbc` unchanged.
-
-Optional in 25a: emit wrap as `.bc` / thin `.a` / `-r` with **only**
-blob+ctor (no stub DCE story yet). Full LTO packaging is **25b** / **W5**.
-
-### 12.2 Stage 2 (25b) — native symbols for CBC functions
-
-**Goal:** Default-visibility / address-taken CBC functions appear as C-ABI
-ELF symbols whose bodies are the N2C stub sequence (§6–§7).
-
-| Work | Steps | Depends on |
-|---|---|---|
-| Naked N2C stubs | **W3** | **W2**; gated on `13` §8 (GC, unwind, nested attach) |
-| Address-taken / `FNPTR64` = stub; legalizer | **W4** | W3 |
-| Packaging LTO DCE | **W5** | Stubs exist so unused exports can die |
-| Mach-O `-dylib` | **W6** | Can land 25a-shaped first, then stubs; or after ELF 25b |
-
-**Exit criteria for 25b:** native C calls an exported CBC `foo`; `qsort`
-with a CBC comparator works when the comparator is stubbed; unused stubs
-DCE from a bitcode `.a`.
-
-### 12.3 Relation to `26`
+`clang -fcbc` on the host triple (x86-64 Linux, AArch64 Android; `26`) uses `clang/lib/Driver/ToolChains/CBC.cpp` (`cbc::Linker::ConstructJob`), which builds one `ld.lld` command and does not call `gnutools::Linker` (no crt1, `-dynamic-linker`, `-lc`; the wrap's native link is run by lld itself):
 
 ```
-24 ──► 25a (W0–W2b) ──► 25b (W3–W5) ──► 26b (cbc_native)
-              │
-              └──► 26a (-fcbc) may run in parallel
+ld.lld --cbc [-shared] -o <out> [--cbc-host-builtins=<NDK libclang_rt.builtins>] [--cbc-native-remarks] [--cbc-fallback=…] [--cbc-mode-list=…]
+       --crt <lib>/cbc.<triple>/crt-cbc.bc --no-native-validation -u __emutls_get_address
+       -L <lib>/cbc.<triple> -L <lib>/cbc.<triple>/native -L $CANGJIE_HOME/tools/lib -L $CANGJIE_HOME/runtime/lib/<flavour>
+       <user -L, -z, -rdynamic→--export-dynamic, -s, -u> <inputs> -lc++ -lc++abi (or cbc_can_catch_stub.bc) libclang_rt.builtins.a
 ```
 
-`26b` needs wrap **W2+** (somewhere to put Module N `.text`). It does not
-strictly need W3 if native code only lives in `cbc_native` functions, but
-calling CBC from native still needs 25b stubs (or a separate exported
-DSO).
+* The CBC `-L` directory comes first so that `-lc++` finds the bitcode libc++ before a host one; the `native` directory only serves the deferred PIE link (`libcbc-main.a`, never named on the `--cbc` argv, where `-l` would look for bitcode).
+* `CANGJIE_HOME` is mandatory (`err_drv_cbc_missing_cangjie_home`): `libcbcengine.so` is found there.
+* `-pie` is accepted, `-no-pie`, `-static`, `-static-pie` and a `-fuse-ld` other than lld are errors.
+* The options that `ld.lld --cbc` must see and what happens to them: `24 §2`, `24 §2`.
 
-`__attribute__((cbc_native))` is **not** part of 25a or 25b.
+## 13. Tests
 
-## 13. Implementation order
-
-Relative to §12. Steps are tagged **25a** or **25b**.
-
-| Step | Stage | Work | Exit |
-|---|---|---|---|
-| **W0** | 25a | `linkToMemory`; `-o foo.cbc` still the `24` path | parity |
-| **W1** | 25a | Engine `load_buffer` + `lookup` + incremental load; register `name` | unit tests |
-| **W2** | 25a | `__cbc_lib_start`; wrap module with blob + ctor, **no** stubs; ELF `-shared` | `dlopen` + side effect in a CBC ctor |
-| **W2b** | 25a | `launcher`: ELF sniff + `dlopen`; `FindMain` after ctor; keep `Entry.main` when hasMain | `launcher libapp.so args…` returns `main`’s status |
-| **W3** | 25b | Naked N2C stubs; N2C+C2I tests (GC, unwind, nested attach) | native C calls `foo` |
-| **W4** | 25b | Address-taken / `FNPTR64` = stub; legalizer allows stubbed callbacks | `qsort` with a CBC comparator |
-| **W5** | 25b | `--lto-emit-llvm` / `.a` / `-r`; LTO DCE of unused stubs | `opt`/`lld` IR check |
-| **W6** | 25b† | Mach-O `-dylib` wrap (driver hook may still be Linux-only resolution) | `dlopen` on Darwin once the engine+runtime exist |
-
-† W6 may ship a 25a-shaped Mach-O wrap before stubs; full parity with ELF
-25b follows.
-
-W3 is gated on `13` §8 verification. Do not ship stubs that only work on
-the launcher thread.
-
-## 14. Risks
-
-| Risk | Mitigation |
+| Test | What it checks |
 |---|---|
-| Naked asm + LTO relocaxes PIC / mangling | Constrained operands on IR symbols; lit tests per OS/arch |
-| Lazy `fuh` lookup races | `call_once` / atomic in the enter thunk; ctor eager-fill is a fallback |
-| `Writer` after wrap inherits CBC `elf::Ctx` state (scripts, SharedFiles) | Build a **fresh** native link request: one object, `DT_NEEDED` from `aotDeps` + engine/runtime, no CBC bitcode files |
-| Accidental ELF from a job that wanted `.cbc` | Default `-o a.cbc`; only non-`.cbc` names wrap |
-| Double image init if `Entry.main` still runs ctors | §4 split: lib_start = init/ctors; Entry.main = argv/`main`/atexit only when wrap |
-| `FindMain` cannot see buffer-loaded image | `load_buffer` name = launcher path; set `g_mainCbc` to the same string |
-| Ctor runs before launcher `InitCJRuntime` if someone `dlopen`s without launcher | `ensure_init` starts runtime; launcher path still prefers Init first |
-| 1024 trampolines | Never call `GetDirectCallTrampoline` for exports; program entry uses existing trampoline |
-| Module asm sneaks back in for “simplicity” | Reject in review; stubs are `Function`s |
-| iOS W^X vs engine code heap | macOS first; iOS is a product decision, not this design |
+| `lld/test/ELF/cbc-tramp-stride.s` (AArch64) | an unmarked native input gives 8-byte stubs, `lsr #3`, no `bti`, descriptor stride 8; `-z force-bti` gives 16-byte stubs with `bti c` and `lsr #4` |
+| `lld/test/ELF/cbc-version-script.ll` | exports under version scripts (`--cbc-print-exports`) |
+| `lld/test/ELF/cbc-options.ll` | forwarded options, `--cbc-print-deferred-link` (`-z nodelete`, `--no-as-needed`, …) |
+| `lld/test/ELF/cbc-native-table.ll`, `cbc-native-input.s` | the product's native symbol table (`--cbc-print-natives`) and native inputs of the wrap |
+| `llvm/test/CodeGen/CBC/image-chain.ll` | the function-pointer chain of the data image (`cbc-lower-globals`, `44`) |
+| `cbc-stdlib-tests/standalone/run.sh` | embedded CBC library used by a native program (exports of several signatures, float, ten integer arguments, callbacks both ways, `qsort` with a CBC comparator, a CBC-started `pthread_create`, four native threads entering CBC at once, no Cangjie runtime mapped); remote CBC (`--cbc-host-only` + `engine_add_cbc_buffer`); CBC executable calling a CBC library; no runtime in a CBC executable; unresolved C symbol is named; CBC in a process that hosts the Cangjie runtime (OS thread and cjthread) |
+| `cbc-stdlib-tests/abi-parity/run.sh`, `run-android.sh` | every call direction between native code and CBC for about forty signatures at `-O0` and `-O2`; the arm64 variant runs on a device |
+| `cbc-stdlib-tests/run.sh`, `run-android.sh` | all examples and the GCC torture tests run as PIE wraps (x86-64) or shared libraries with a driver (Android) |
+| `cbc-engine/test/trampolines_test.cpp`, `ld_native_test.cpp` | `Resolve` hits exactly entry starts, malformed descriptors are refused, two images have separate ranges; the host descriptor layout equals the wrap's |
 
-## 15. Summary
+Missing: a run of both strides under BTI enforcement (`qemu-aarch64` with BTI, or a device); a DSO test of atexit/destructor behaviour at host exit (§14); a test that a hidden address-taken function reached only through a vtable gets a stub and is callable from CBC.
 
-`--cbc` always builds a `.cbc` in memory. If `-o` ends in `.cbc`, that is
-the output (`24`). Otherwise `lld/CBC` synthesizes a host module — payload
-array, constructor that calls `cbc_engine_load_buffer`, and **naked
-functions whose bodies are the N2C stub sequence** — then either writes
-bitcode / archives or codegens and runs the flavor `Writer`. That is not
-“CBC mode emits ELF of CBC IR”; it is native linking of a wrapper, inside
-the same process, so clang does not grow a wrap step. Host **executable**
-wrap is out of scope.
+## 14. Risks and limitations
 
-**Running:** `launcher a.cbc` or `launcher libapp.so` (ELF magic → `dlopen` →
-ctor loads CBC → same `FindMain` trampoline). `.bc` / `.a` / `-r` are not
-launcher inputs. No host `main`, no exported “run main” symbol. Blobs with a C `main`
-keep `mainTypeName`; pure libraries set it to −1.
+| Risk / limitation | State |
+|---|---|
+| CBC atexit handlers and C++ static destructors of a DSO do not run when the native host exits (no `.fini_array`; the image's table runs only from the `main` method or CBC `exit()`) | open, §15 |
+| A CBC image used with a host ELF of another toolchain version or a relinked table calls the wrong function | prevented: magic, counts and hashes are checked at bind, the loader aborts with a message |
+| `Writer` state of the CBC link leaking into the native link | prevented: the native link is deferred until the CBC context is destroyed and gets a fresh argv |
+| Default-visibility stubs interpose host libstdc++/libgcc/runtime symbols | prevented for the listed names (§8.2); any other default-visibility export of a name that a system library also defines will interpose it: hide it with a version script |
+| Image start-up cost grows with the number of exports | §7.6, §15 |
+| More than 64 images with exports in one process | `CBC_TRAMPOLINES_EXHAUSTED` at load; raise `MAX_RANGES` |
+| A CBC library cannot be unloaded (`-z nodelete`, no engine unload) | by design |
+| Signal handlers in CBC | §9 |
+| iOS (W^X vs the engine's code heap) | not a target |
 
-Function-level assembly exists so unused exports are IR DCE, which
-module-level `asm` cannot be. Native→CBC for those exports is in scope and
-is the Cangjie `@C` / `CJ_MCC_N2CStub` path, with C2I as the managed
-callee instead of AOT Cangjie text.
+## 15. Open items and potential improvements
+
+1. **Run exit handlers of a DSO at host exit.** Add a `.fini_array` entry (or `__cxa_atexit` registration of the image's `__cbc_exit_handlers`) in the wrap for `-shared` products, with the per-image `__dso_handle`; decide whether it must enter CBC after the engine's own teardown. Small, plus a test (§13).
+2. **Lazy function handles.** Create the handle when `__cbc_universal_c2i` first reaches slot *i* (a null slot calls into the engine to fill it) or when `Resolve` first sees the address, instead of one `AcquireTagged` and store per export at every start. Removes the bind-time walk over 66 000 exports and most of their resident memory (`.bss` 0.5 MiB plus handle objects); the file does not change. An engine change; time `engine_load` before and after (`39 §12` has the app-level numbers: 633–655 ms against 298–325 ms native).
+3. **Generate the stubs at load (`39 §13`, step 7).** The stubs are identical but for the branch offset, so the file could carry a zero-filled executable `NOBITS` section (saving 0.50 MiB raw, nothing compressed) that the engine fills in `BindBuffer` through an anonymous write-then-execute mapping; costs 0.50 MiB of resident memory that file-backed stubs cost only where touched. Not designed in detail.
+4. **No stub for an address-taken function that native code cannot obtain (T2, research).** Most of the 64 000 address-taken stubs are vtable entries and handler tables. If the pointer never reaches native code it could be a token in a reserved unmapped range that `call.c.indirect` recognizes like the table range, removing the file bytes and the handle. Sound only with a conservative escape analysis on the whole composite module after O2 (a pointer passed to a declaration, stored into memory that reaches native code, or escaping through an exported function); a wrong answer is a crash, not a build error. Prototype first and count how many of the 64 000 are provably local; vtables of objects passed as `void*` to native code make the common case hard. `cbc-addr-taken` is the existing way to force a stub; T2 needs its opposite.
+5. **BTI product decision.** Is any shipped configuration BTI-guarded (`-z force-bti`, all inputs marked)? If none is, the `bti c` path is only a safeguard. Run both strides under BTI enforcement (§13).
+6. **CFI for the table and the universal stub** so that unwinders and debuggers see them as frameless (§7.1).
+7. **A host-bitcode wrap product** (`.bc`, `.a`, `-r`) for consumers that LTO: per-export IR functions (module asm cannot be dead-stripped by LTO, which was the reason for function-level wrappers), the blob kept out of ThinLTO import (full LTO of the wrap is acceptable), lazy handle fill so that unused exports disappear completely. Only worth doing when a consumer needs it.
+8. **Mach-O `-dylib`.** ELF-specific parts: the table section and asm syntax, `.init_array`, `DT_NEEDED`; the loader and descriptor are flavour-neutral. Needs `ld64.lld --cbc` and an engine/runtime for Darwin.
+9. **Stale engine test.** `cbc-engine/test/native_shared_library_test.cpp` still describes "25b N2C stubs", is skipped unless `CBC_TEST_SHARED_LIB` is set and no script sets it; wire it to a built DSO or delete it (`standalone/run.sh` covers the same cases).
+10. **Engine notes that no longer match the code**: `cbc-engine/agents/c2_calls.md` §6.3 says the stride is always 16 and §8.1 says `__cbc_lib_start` has a one-word guard; neither is true (§7.2, §3).

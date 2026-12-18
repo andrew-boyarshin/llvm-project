@@ -9,7 +9,7 @@
 # under <prefix>/lib, <prefix>/include and <resource-dir>/lib (it must match
 # clang/lib/Driver/ToolChains/CBC.cpp getTargetDirName).
 #
-# Flavors (agents/28-aarch64-flavour-plan.md):
+# Flavors (agents/26-cbc-as-native-flavor.md):
 #   x86_64   x86_64-unknown-linux-gnu, host headers, no sysroot
 #   aarch64  AArch64 Android: directory triple aarch64-unknown-linux-android (no API level),
 #            compile target aarch64-linux-android<CBC_ANDROID_API, default 23>,

@@ -65,7 +65,7 @@ for b in nat_asm nat_obj nat_hidden nat_l1 nat_l2 nat_l3 nat_l4 nat_l5; do
   [[ $rc == 0 ]] && echo "$b: ok" || { echo "$b: rc=$rc"; fail=1; }
 done
 
-echo "== linker options (agents/37): the NDK's link line, and the facts of the product"
+echo "== linker options (agents/24): the NDK's link line, and the facts of the product"
 cat > "$work/ndk_lib.c" <<'EOT'
 int ndk_pub(int x) { return x + 1; }
 EOT

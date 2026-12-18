@@ -1,6 +1,6 @@
 // A native constructor/destructor is emitted once and aliased (C1 -> C2, D1 -> D2). The partitioner used to
 // delete the body of the aliasee and leave the alias behind: invalid IR, and an assertion in the inliner pipeline
-// of ld.lld (agents/36 D2). Native and bytecode callers of native and bytecode constructors/destructors.
+// of ld.lld (agents/31 §5.7). Native and bytecode callers of native and bytecode constructors/destructors.
 #include <stdio.h>
 
 static int dead = 0;

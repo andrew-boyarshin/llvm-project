@@ -1,6 +1,6 @@
 # Patches to the CJMP-Engine tree (`foundation/`, `build/`) made for the CBC port
 
-Apply in the engine checkout with `git apply <patch>` (base: `main` at 61f4b1389c). Rationale and status of each: `agents/35-cjmp-engine-port.md` §4 (E1–E3).
+Apply in the engine checkout with `git apply <patch>` (base: `main` at 61f4b1389c). Rationale and status of each: `agents/35-cjmp-engine-port.md` §5 (E1–E3).
 
 | Patch | Needed for | Kind |
 |---|---|---|

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# --version-script differential (agents/36 D1): the same sources and script are linked natively (-fno-cbc) and as
+# --version-script differential (agents/24 §6): the same sources and script are linked natively (-fno-cbc) and as
 # a CBC image; both must export the same symbols.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"

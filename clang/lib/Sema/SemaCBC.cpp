@@ -40,7 +40,7 @@ bool Sema::cbcForbidsLongDouble() const {
 
 bool Sema::shouldDiagnoseCBCUnsupported(SourceLocation Loc) const {
   // With native fallback (the default) these constructs are not a problem:
-  // the function is compiled to host code (agents/32 §2.3).
+  // the function is compiled to host code (agents/31 §3.4).
   if (!isCBCCompilation() || !getLangOpts().CBCFallbackError ||
       !Loc.isValid() || SourceMgr.isInSystemHeader(Loc))
     return false;

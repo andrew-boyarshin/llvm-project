@@ -8,7 +8,7 @@
 // Input lines: "segment size token". A segment is a straight run of instructions without branches; a token is the text
 // of the instruction with its operands. For each length from 32 down to 2 it takes the sequences that occur at least twice
 // and gains (c-1)*B - callCost*c - endCost - overhead bytes, greedily by gain, without overlaps. The overhead is what one more
-// method costs: 40 bytes today (definition, name lookup, name, header), about 8 with the image format of agents/41.
+// method costs: 40 bytes today (definition, name lookup, name, header), about 8 with the image format of agents/03.
 // It ignores which registers are live around the call, which is why it is an upper bound.
 #include <algorithm>
 #include <cstdio>

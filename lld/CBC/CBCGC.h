@@ -22,7 +22,7 @@ class Module;
 namespace lld {
 namespace cbc {
 
-/// `--gc-sections` for the CBC composite (agents/36 D3): remove the definitions that no root reaches. Roots are the
+/// `--gc-sections` for the CBC composite (agents/24 §7): remove the definitions that no root reaches. Roots are the
 /// definitions the product exports (default visibility: the version script has already hidden what it makes local),
 /// `main`, the runtime functions that the backend introduces (libcalls, `__cbc*`, EH and emutls helpers), the
 /// functions marked "cbc-export", members of `llvm.used` / `llvm.compiler.used`, the constructors and destructors of

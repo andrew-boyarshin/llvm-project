@@ -108,19 +108,19 @@ def no_cbc_warn_native_hot: FF<"no-cbc-warn-native-hot">,
 def cbc_native_remarks: FF<"cbc-native-remarks">,
   HelpText<"With --cbc: report native functions, clones and native-to-bytecode calls (-Rcbc-native)">;
 def cbc_short_names: FF<"cbc-short-names">,
-  HelpText<"With --cbc: local methods get short tokens as their names in the image; exported names are kept (agents/40)">;
+  HelpText<"With --cbc: local methods get short tokens as their names in the image; exported names are kept (agents/03)">;
 def cbc_internalize: FF<"cbc-internalize">,
-  HelpText<"With --cbc: give internal linkage to hidden definitions that nothing outside the image can reach, before the whole-program optimization, like the internalization of a LTO link (default; agents/47)">;
+  HelpText<"With --cbc: give internal linkage to hidden definitions that nothing outside the image can reach, before the whole-program optimization, like the internalization of a LTO link (default; agents/39)">;
 def no_cbc_internalize: FF<"no-cbc-internalize">,
   HelpText<"With --cbc: keep hidden definitions external, so that the whole-program optimization cannot delete them after inlining">;
 def cbc_print_exports: FF<"cbc-print-exports">,
   HelpText<"With --cbc: print the CBC functions that get a native-to-CBC stub">;
 def cbc_check_options: FF<"cbc-check-options">,
-  HelpText<"List the options that have no verdict in the CBC option table (agents/37; a test checks the list is empty)">;
+  HelpText<"List the options that have no verdict in the CBC option table (agents/24; a test checks the list is empty)">;
 def cbc_print_deferred_link: FF<"cbc-print-deferred-link">,
-  HelpText<"With --cbc: print the command line of the deferred native link (agents/37)">;
+  HelpText<"With --cbc: print the command line of the deferred native link (agents/24)">;
 def cbc_print_natives: FF<"cbc-print-natives">,
-  HelpText<"With --cbc: print the product's native symbol table (agents/34): index and name">;
+  HelpText<"With --cbc: print the product's native symbol table (agents/30): index and name">;
 defm cbc_emit: EEq<"cbc-emit", "With --cbc: also write the CBC image to <file>">;
 defm cbc_save_native: EEq<"cbc-save-native", "With --cbc: write the native part as <prefix>.ll and <prefix>.o (debugging)">;
 def no_native_validation: FF<"no-native-validation">,

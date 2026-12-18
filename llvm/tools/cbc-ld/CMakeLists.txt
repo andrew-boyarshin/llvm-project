@@ -1,9 +1,9 @@
 # CBC crt, per flavour. Directory name "cbc.<host-triple>" (the Android API level is
-# not part of it; see clang ToolChains/CBC.h and agents/28-aarch64-flavour-plan.md).
+# not part of it; see clang ToolChains/CBC.h and agents/26-cbc-as-native-flavor.md).
 #
 #   CBC_FLAVORS  host triples to build the crt for (default: x86_64 Linux only).
 #                aarch64-unknown-linux-android needs the AArch64 CBC backend
-#                (not implemented yet, agents/28 P1) and ANDROID_NDK_ROOT.
+#                (not implemented yet, agents/26 P1) and ANDROID_NDK_ROOT.
 set(CBC_FLAVORS x86_64-unknown-linux-gnu CACHE STRING
     "CBC flavours (host triples) to build the crt for")
 set(CBC_ANDROID_API 23 CACHE STRING "Android API level of the Android CBC flavour")
@@ -39,7 +39,7 @@ function(cbc_add_flavor HOST_TRIPLE COMPILE_TARGET TARGET_DIR WITH_MAIN WITH_X86
   set(OUTPUTS ${CRT_BC} ${STUB_BC})
   if(WITH_MAIN)
     # Host-triple main for CBC PIE executables (no -fcbc). Not built for Android:
-    # Android is shared-library only (agents/28 D3).
+    # Android is shared-library only (agents/26 D3).
     add_custom_command(
       OUTPUT ${MAIN_A}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${NATIVE_DIR}

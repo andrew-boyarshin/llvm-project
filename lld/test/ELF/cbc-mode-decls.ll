@@ -1,5 +1,5 @@
 ; REQUIRES: x86
-;; agents/31 §4.3: modes declared in one file must agree with the definition.
+;; agents/31 §5.5: modes declared in one file must agree with the definition.
 ; RUN: rm -rf %t && split-file %s %t && cd %t
 ; RUN: llvm-as decl_native.ll -o decl_native.bc
 ; RUN: llvm-as decl_bytecode.ll -o decl_bytecode.bc

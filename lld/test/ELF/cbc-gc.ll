@@ -1,5 +1,5 @@
 ; REQUIRES: x86
-;; --gc-sections for a CBC link (agents/36 D3): what no root reaches is removed. Roots are the exported (default
+;; --gc-sections for a CBC link (agents/24 §7): what no root reaches is removed. Roots are the exported (default
 ;; visibility) definitions, main, runtime libcall names, llvm.used, -u symbols, symbols that native inputs reference,
 ;; and constructors; a constructor tied to a variable without a comdat lives exactly when the variable does, one tied
 ;; to a comdat variable always runs (as in a native link). Only the CBC link's own output is checked: the deferred

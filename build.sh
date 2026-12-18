@@ -46,7 +46,7 @@ required=(
   "$PREFIX/lib/$P/libc++abi.a"
   "$RES_DIR/lib/$P/libclang_rt.builtins.a"
 )
-# Host-triple main for PIE executables; Android is shared-library only (agents/28 D3).
+# Host-triple main for PIE executables; Android is shared-library only (agents/26 D3).
 [[ "$FLAVOR" == aarch64 ]] || required+=("$PREFIX/lib/$P/native/libcbc-main.a")
 for path in "${required[@]}"; do
   if [[ ! -e "$path" ]]; then

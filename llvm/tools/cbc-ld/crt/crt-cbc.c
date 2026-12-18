@@ -111,7 +111,7 @@ void __cbc_apply_image_relocs(char *img, unsigned *offs, i64 n, i64 base) {
   }
 }
 
-/* Fix up the pointers of a data image (agents/44 E). Every slot of the chain holds
+/* Fix up the pointers of a data image (agents/07 §5). Every slot of the chain holds
      bit 0       0: the target is an offset in the image, 1: the target is the stub of an export
      bits 1..32  the offset (signed), or the index of the export
      bits 33..63 the distance in words to the next slot of the chain, 0 for the last one.

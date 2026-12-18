@@ -45,7 +45,7 @@ static cl::opt<bool> FoldConstants(
 
 static cl::opt<bool> ImageChain(
     "cbc-image-chain",
-    cl::desc("Fix up the pointers of the data image by walking a chain that runs through their slots (agents/44 E) "
+    cl::desc("Fix up the pointers of the data image by walking a chain that runs through their slots (agents/07 §5) "
              "instead of storing every function address from code. Pointers that do not fit stay on the old path"),
     cl::init(true), cl::Hidden);
 
@@ -369,7 +369,7 @@ bool CBCLowerGlobalsLegacy::runOnModule(Module &M) {
   for (GlobalVariable &GV : M.globals()) {
     if (!GV.isDeclaration() || GV.use_empty() || GV.getName().starts_with("llvm."))
       continue;
-    // A variable of the product's native part (agents/34): its address is an entry of the host's native table. The
+    // A variable of the product's native part (agents/30): its address is an entry of the host's native table. The
     // helper returns the address of a nameless declaration that ISel loads with `ld.native #i`, the same way as the
     // address of a native function; no dlsym, no name in the image.
     if (GV.hasAttribute("cbc-native-idx")) {
@@ -464,7 +464,7 @@ bool CBCLowerGlobalsLegacy::runOnModule(Module &M) {
   // @llvm.used / @llvm.compiler.used (__attribute__((used))) name variables from outside any function; the data image
   // keeps every placed global anyway, so the lists carry no information here and would be users that cannot be
   // rewritten into image offsets. (The link's dead-code elimination, lld/CBC/CBCGC.cpp, has already used the lists as
-  // roots; only now is the information that nobody needs any more dropped, agents/36 D3.)
+  // roots; only now is the information that nobody needs any more dropped, agents/24 §7.)
   llvm::removeFromUsedLists(M, [](Constant *C) {
     return isa<GlobalVariable>(C->stripPointerCasts());
   });
@@ -613,7 +613,7 @@ bool CBCLowerGlobalsLegacy::runOnModule(Module &M) {
   constexpr unsigned FnPtrCap = 1000;
   SmallVector<ImageReloc, 8> PtrRelocs;
   std::string RelocBytes;
-  // agents/44 E: a pointer in an 8-byte aligned slot joins the chain that the loader walks (the file writer threads
+  // agents/07 §5: a pointer in an 8-byte aligned slot joins the chain that the loader walks (the file writer threads
   // it: bit 0 kind, bits 1..32 target, bits 33..63 the distance in words to the next slot). A function pointer needs
   // a wrap (its address is the stub of the function's export) and a function that becomes a method; an image
   // pointer needs a target offset that fits 32 signed bits. The rest takes the paths below.

@@ -70,7 +70,7 @@ std::string cbc::findAndroidNdkSysRoot() {
 }
 
 std::string cbc::getTargetDirName(const llvm::Triple &T) {
-  // Only the Android AArch64 flavour is planned (agents/28); the glibc name is
+  // Only the Android AArch64 flavour is planned (agents/26); the glibc name is
   // kept so a later AArch64 Linux flavour needs no renaming. The Android API
   // level is deliberately not part of the name.
   if (T.getArch() == llvm::Triple::aarch64 || T.isCBCHostAArch64())
@@ -185,7 +185,7 @@ void cbc::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   Args.addAllArgs(CmdArgs, {options::OPT_L});
   getToolChain().AddFilePathLibArgs(Args, CmdArgs);
 
-  // Linker options of the clang driver that ld.lld --cbc must see (agents/37 §5). Without this they were accepted
+  // Linker options of the clang driver that ld.lld --cbc must see (agents/24 §2). Without this they were accepted
   // and dropped.
   Args.AddAllArgs(CmdArgs, options::OPT_z);
   if (const Arg *A = Args.getLastArg(options::OPT_rdynamic)) {

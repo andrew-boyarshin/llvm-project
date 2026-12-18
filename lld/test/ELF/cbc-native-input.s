@@ -8,7 +8,7 @@
 # RUN: llvm-as data.ll -o data.bc
 # RUN: llvm-as cb.ll -o cb.bc
 
-## R1: CBC code references a hidden native symbol. It is reached through the host's native table (agents/34), so
+## R1: CBC code references a hidden native symbol. It is reached through the host's native table (agents/30), so
 ## this is no longer an error. The deferred native link may fail in a test environment without the engine
 ## libraries; only the CBC link's own diagnostics are checked.
 # RUN: ld.lld --cbc call_hidden.bc hidden.o -shared -o out.so > hlog 2>&1 || true

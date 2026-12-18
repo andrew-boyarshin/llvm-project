@@ -1,4 +1,4 @@
-// Executable product with a version script (agents/36 D1 step 4): the CBC code uses both native symbols; the script
+// Executable product with a version script (agents/24 §6 step 4): the CBC code uses both native symbols; the script
 // exports only nat_pub, and the wrap's own symbols must still be reachable for the engine.
 #include <stdio.h>
 extern int nat_pub(int);

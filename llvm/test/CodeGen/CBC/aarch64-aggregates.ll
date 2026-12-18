@@ -1,5 +1,5 @@
 ; AArch64 (Android) CBC flavour: IR shapes produced by clang for AAPCS64
-; (agents/28-aarch64-flavour-plan.md). The module carries the "CBC" flag that
+; (agents/26-cbc-as-native-flavor.md). The module carries the "CBC" flag that
 ; `clang -fcbc` sets, so llc selects the CBC backend with -march=cbc.
 ; RUN: llc -march=cbc %s -o - | FileCheck %s
 

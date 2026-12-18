@@ -1,5 +1,5 @@
 ; REQUIRES: x86
-;; A CBC image has no sections: __start_<name> / __stop_<name> cannot be defined (agents/36 D3).
+;; A CBC image has no sections: __start_<name> / __stop_<name> cannot be defined (agents/24 §7).
 ; RUN: rm -rf %t && split-file %s %t && cd %t
 ; RUN: llvm-as a.ll -o a.bc
 ; RUN: ld.lld --cbc a.bc -shared -o out.so > log 2>&1 || true

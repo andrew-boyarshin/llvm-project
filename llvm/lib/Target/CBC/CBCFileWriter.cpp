@@ -182,7 +182,7 @@ static void emitCall(std::string &O, uint32_t NameOff, SmallVectorImpl<uint32_t>
 /// Bytes of blob B live at storage+16. The typed-slot address is not live
 /// across memcpy. Reloc blob R is applied the same way, then the already
 /// selected function-pointer stores run.
-/// The call that walks the chain of pointer slots (agents/44 E): __cbc_apply_chain(image, first, tramp, ref, refIdx).
+/// The call that walks the chain of pointer slots (agents/07 §5): __cbc_apply_chain(image, first, tramp, ref, refIdx).
 /// tramp is the address of the stub of export 0 (__cbc_lib_start), ref that of export refIdx: the stride of the stubs
 /// is their difference over refIdx, so the loader needs no knowledge of the host's stub layout.
 struct ChainCall {
@@ -247,7 +247,7 @@ static std::string imagePrologue(uint32_t BlobOff, StringRef Blob, uint32_t Relo
   return O;
 }
 
-/// The image name of the local method with the given index (agents/40): `.` and three base-62 digits (four from
+/// The image name of the local method with the given index (agents/03): `.` and three base-62 digits (four from
 /// 62^3 methods on). No front end produces a symbol that begins with `.`, and a real name that does is an error
 /// (the caller checks), so a token never equals a name.
 static std::string shortToken(size_t Index) {
@@ -268,7 +268,7 @@ static std::string codeBlock(const CBCCompiledMethod &M) {
   // These records are empty (no registers, no slots, no derived pairs). The engine
   // accepts a zero-length map and, for a method that has no typed slots, treats it as
   // an empty record at every state point (CalculatePositionalGCInfo in
-  // isa_rewriter.cpp, agents/42-cbc-safepoint-map-absence.md). It scans always-live
+  // isa_rewriter.cpp, agents/01-cbc-platform-facts.md). It scans always-live
   // typed-slot references only when a record exists, so a method that has typed
   // slots keeps one empty record per point. Every other method omits the map.
   if (!M.TypedSlots.empty()) {
@@ -332,7 +332,7 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
   }
   ArrayRef<CBCCompiledMethod> Methods = Ordered;
 
-  // The name each method has in the image. Short names (agents/40): a method that nothing outside the image can
+  // The name each method has in the image. Short names (agents/03): a method that nothing outside the image can
   // name is `.` and its index in base 62. Every reader inside the image (the method hash, call.c, ld.fnptr) uses
   // the same string, so the lookups are unchanged. Kept: the entry points, default-visibility definitions (the
   // dynamic symbols of the product) and functions that native code references.
@@ -395,7 +395,7 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
     NeedBlob |= !Image.Blob.empty();
     NeedRelocs |= !Image.Relocs.empty();
   }
-  // agents/44 E: thread the chain through the pointer slots of the blob. A function's target is its export index,
+  // agents/07 §5: thread the chain through the pointer slots of the blob. A function's target is its export index,
   // the position among the methods that get a stub (lib_start first), the one the host's stub table is laid out by.
   ChainCall Chain;
   StringRef ChainRefName;
@@ -450,7 +450,7 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
   uint32_t SAotDeps = UINT32_MAX;
   if (!AotDeps.empty())
     SAotDeps = addString(AotDeps);
-  // The native list: names separated (and ended) by NUL, in index order (agents/34 §3.5).
+  // The native list: names separated (and ended) by NUL, in index order (agents/30 §5.6).
   uint32_t SNatives = UINT32_MAX;
   if (!Image.Natives.empty()) {
     std::string All;
@@ -559,7 +559,7 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
     }
     std::string Block = codeBlock(Patched);
     if (Image.FoldIdentical) {
-      // agents/45 level 1: one object for methods whose code objects are byte-identical. Every method keeps its own
+      // agents/24 level 1: one object for methods whose code objects are byte-identical. Every method keeps its own
       // definition (name, export, stub, handle), so addresses and identities do not change. Hash, then compare
       // the bytes already in the pool.
       uint64_t H = xxh3_64bits(Block);
@@ -700,7 +700,7 @@ CBCFileBuildResult llvm::buildCBCFile(ArrayRef<CBCCompiledMethod> MethodsIn,
   // No AOT (Cangjie) references: all direct-call AOT tables are empty.
   SmallVector<uint32_t, 1> AotEntryOffs;
 
-  const uint32_t Base = 65; // the header size (agents/34 §3.5)
+  const uint32_t Base = 65; // the header size (agents/30 §5.6)
   uint32_t TypeIndexAt = Base + Pool.size();
   std::string TypeIndex = hashTable(TypeDefs);
   std::string Direct = hashTable(AotEntryOffs);

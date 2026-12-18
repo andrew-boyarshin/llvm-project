@@ -52,7 +52,7 @@ struct CBCExport {
   uint32_t Offset = 0; // pool Offset<MethodDefinition>
   bool DefaultVis = false;
   bool AddressTaken = false;
-  /// The name the image holds for the method (agents/40): equal to Name unless short names are on and the method is
+  /// The name the image holds for the method (agents/03): equal to Name unless short names are on and the method is
   /// local. The engine hashes this one; the ELF stub symbol keeps Name.
   std::string ImageName;
 };
@@ -63,18 +63,18 @@ struct CBCImageInfo {
   std::string Blob;
   /// Little-endian u32 file offsets for IMAGE_ABS64 slots. Empty skips apply.
   std::string Relocs;
-  /// The product's native symbols in `ld.native #i` order (agents/34): stored in the header as one
+  /// The product's native symbols in `ld.native #i` order (agents/30): stored in the header as one
   /// NUL-separated string and a count.
   SmallVector<std::string, 0> Natives;
-  /// agents/40 phase A: local methods get a short token as their name in the image. Methods that are
+  /// agents/03 phase A: local methods get a short token as their name in the image. Methods that are
   /// `__cbc_lib_start`, `main`/`__cbc_main`, default-visibility or `cbc-export` keep their names.
   bool ShortNames = false;
-  /// agents/45 level 1: methods whose code objects are byte-identical share one object in the image.
+  /// agents/24 level 1: methods whose code objects are byte-identical share one object in the image.
   bool FoldIdentical = false;
   /// Width of the padded ULEB placeholders in NameRelocs (1-5). Below 5 the referenced names go first in the pool so
   /// their offsets fit; the AsmPrinter bounds the prefix before it encodes the first method.
   unsigned NameOperandBytes = 5;
-  /// agents/44 E: the pointers of the data image that the loader fixes up by walking a chain through their slots.
+  /// agents/07 §5: the pointers of the data image that the loader fixes up by walking a chain through their slots.
   /// Sorted by slot. SlotAndKind is the slot offset (8-aligned) with bit 0 set for a function pointer; Payload is the
   /// signed image offset of the target, or for a function the index into ChainNames. The writer replaces the slot's
   /// word in Blob by `kind | target << 1 | wordsToNext << 33`, the target of a function being its export index.
@@ -105,7 +105,7 @@ CBCFileBuildResult buildCBCFile(ArrayRef<CBCCompiledMethod> Methods,
                                 StringRef AotDeps = {},
                                 bool RequireLibStart = false);
 
-/// What the image consists of, for a link map (agents/37 §4.6, `-Map`).
+/// What the image consists of, for a link map (agents/24 §5.5.5, `-Map`).
 struct CBCImageMap {
   /// Every method: name and the bytes of its code.
   SmallVector<std::pair<std::string, uint32_t>, 0> Methods;

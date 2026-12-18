@@ -42,34 +42,34 @@ struct CBCLinkRequest {
   // Opaque dlopen tokens (SONAMEs, then unresolved -l stems).
   llvm::ArrayRef<llvm::StringRef> aotDeps;
   /// For every entry of aotDeps the path of the shared library it came from, or empty (an unresolved -l stem). The
-  /// deferred link names the file, not the soname: a library's soname need not be the name of its file (agents/37 §4.1).
+  /// deferred link names the file, not the soname: a library's soname need not be the name of its file (agents/24 §5.5.1).
   llvm::ArrayRef<llvm::StringRef> aotDepPaths;
   llvm::StringRef outputPath;
   llvm::ArrayRef<CBCNativeInput> nativeInputs;
-  /// --cbc-mode-list files (agents/31 §2.2).
+  /// --cbc-mode-list files (agents/31 §2.3).
   llvm::ArrayRef<llvm::StringRef> modeLists;
   /// --version-script: true when the script makes the symbol local (what lld's version-script matching says for
   /// that name). Empty when there is no script. Such a definition with default visibility becomes hidden, so the
   /// wrap neither exports it nor lets a system library bind to it.
   std::function<bool(llvm::StringRef)> isLocalByVersionScript;
-  /// The version script for the deferred native link (agents/36 D1 step 4): the user's script as the linker
+  /// The version script for the deferred native link (agents/24 §6 step 4): the user's script as the linker
   /// understood it, plus the symbols the wrap itself must export. Empty when there is no script.
   std::string deferredVersionScript;
-  /// Linker options forwarded to the deferred native link, as tokens in the order given (agents/37 §3.2).
+  /// Linker options forwarded to the deferred native link, as tokens in the order given (agents/24 §5.3).
   llvm::ArrayRef<std::string> deferredArgs;
   /// --cbc-print-deferred-link.
   bool printDeferredLink = false;
-  /// --exclude-libs (agents/37 §4.2): the names of the archives whose definitions must not be exported ("ALL" for all),
+  /// --exclude-libs (agents/24 §5.5.2): the names of the archives whose definitions must not be exported ("ALL" for all),
   /// and for every entry of wholeModules the archive it came from (empty if none).
   llvm::ArrayRef<llvm::StringRef> excludeLibs;
   llvm::ArrayRef<llvm::StringRef> wholeModuleArchives;
   /// --dynamic-list / --export-dynamic-symbol(-list): true for the names they list. Such a definition is a GC root.
   std::function<bool(llvm::StringRef)> isDynamicListed;
-  /// --wrap=<sym> (agents/37 §4.9): references to an undefined `sym` go to `__wrap_sym`, to `__real_sym` go to `sym`.
+  /// --wrap=<sym> (agents/24 §5.6): references to an undefined `sym` go to `__wrap_sym`, to `__real_sym` go to `sym`.
   llvm::ArrayRef<llvm::StringRef> wrapNames;
   /// --defsym=<sym>=<expr>: refused if it names a CBC definition.
   llvm::ArrayRef<llvm::StringRef> defsyms;
-  /// --no-undefined / -z defs (agents/37 §4.8): when set, every symbol CBC code uses and nothing defines must be known to
+  /// --no-undefined / -z defs (agents/24 §5.5.7): when set, every symbol CBC code uses and nothing defines must be known to
   /// the host libraries or the shared libraries of the link; the others are errors (warnings if undefinedIsWarning).
   std::function<bool(llvm::StringRef)> isKnownExternal;
   bool undefinedIsWarning = false;
@@ -77,21 +77,21 @@ struct CBCLinkRequest {
   bool bsymbolic = false;
   /// The product is a shared object (`-soname`, `--export-dynamic` have different meanings).
   bool exportDynamic = false;
-  /// --gc-sections (agents/36 D3): remove the definitions that no root reaches. \p gcRoots are the `-u` symbols.
+  /// --gc-sections (agents/24 §7): remove the definitions that no root reaches. \p gcRoots are the `-u` symbols.
   bool gcSections = false;
   llvm::ArrayRef<llvm::StringRef> gcRoots;
   /// --print-gc-sections=<file>: write the names of the removed definitions there.
   llvm::StringRef printGcSections;
   bool printPartition = false;
-  /// --cbc-short-names (agents/40): local methods are named by short tokens in the image.
+  /// --cbc-short-names (agents/03): local methods are named by short tokens in the image.
   bool shortNames = false;
   /// --cbc-internalize (default): a hidden definition that nothing outside the whole-program optimization names gets
-  /// internal linkage, as in a LTO link (agents/47). Never internalized: `-u` and --dynamic-list names, the names that
+  /// internal linkage, as in a LTO link (agents/39). Never internalized: `-u` and --dynamic-list names, the names that
   /// native inputs reference or define (also under --wrap), llvm.used members and aliasees, `main`, `__cbc*`, native-mode
   /// functions, and \p internalizePreserve (the entry, --init and --fini symbols).
   bool internalize = true;
   llvm::ArrayRef<llvm::StringRef> internalizePreserve;
-  /// --icf=all|safe (agents/45 level 1): identical code objects of the image are stored once.
+  /// --icf=all|safe (agents/24 level 1): identical code objects of the image are stored once.
   bool icf = false;
   /// -z force-bti: the product is BTI-guarded whatever its inputs say, so the trampolines keep `bti c`.
   bool forceBti = false;
@@ -118,7 +118,7 @@ struct CBCLinkRequest {
 /// Index 0 is always `__cbc_lib_start` when wrap is set.
 struct CBCExport {
   std::string name;
-  /// What the image holds as the method's name (agents/40): the engine hashes this; `name` is the ELF stub symbol.
+  /// What the image holds as the method's name (agents/03): the engine hashes this; `name` is the ELF stub symbol.
   std::string imageName;
   uint32_t offset = 0; // pool Offset<MethodDefinition>
   bool defaultVis = false;
@@ -150,14 +150,14 @@ struct CBCLinkResult {
   bool wrap = false;
   /// An extracted native input has no BTI marking (see analyzeNativeInputs).
   bool unmarkedBTI = false;
-  /// The trampolines must start with `bti c` (agents/43 T1): the product may be BTI-guarded. False when an input
+  /// The trampolines must start with `bti c` (agents/25 T1): the product may be BTI-guarded. False when an input
   /// lacks BTI and -z force-bti is not given: the link then does not mark the product, and 8-byte stubs suffice.
   bool stubsNeedBti = true;
   /// Ordered argv items (paths, --whole-archive/--no-whole-archive) for the
   /// deferred native link.
   llvm::SmallVector<std::string, 0> nativeForward;
   /// Native symbols of the product's native inputs that CBC code references; the link marks them for the native
-  /// table (agents/34). Internal: the wrap uses `natives`.
+  /// table (agents/30). Internal: the wrap uses `natives`.
   llvm::SmallVector<std::string, 0> nativeSymbols;
   /// Version script text for the deferred native link (request.deferredVersionScript); the wrap writes it to a
   /// temporary file.
@@ -168,7 +168,7 @@ struct CBCLinkResult {
   llvm::SmallVector<std::string, 0> forwardUndefined;
   bool printDeferredLink = false;
   bool exportDynamic = false;
-  /// The product's native symbol table (agents/34): the symbols the image reaches with `ld.native #i`, in index
+  /// The product's native symbol table (agents/30): the symbols the image reaches with `ld.native #i`, in index
   /// order (sorted by name). The wrap emits `__cbc_natives` with exactly these, in this order.
   llvm::SmallVector<std::string, 0> natives;
   /// Temporary host objects generated by the link (the native part of the

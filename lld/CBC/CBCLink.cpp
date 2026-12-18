@@ -125,7 +125,7 @@ bool isExcludedLib(const cbc::CBCLinkRequest &R, StringRef Archive) {
 }
 } // namespace
 
-// Experiment knobs of the whole-program pipeline (agents/47, -mllvm); the default is the shipped pipeline.
+// Experiment knobs of the whole-program pipeline (agents/39, -mllvm); the default is the shipped pipeline.
 static llvm::cl::opt<std::string> CbcSaveModule(
     "cbc-save-module", llvm::cl::Hidden,
     llvm::cl::desc("Write the merged module, after the link's optimization pipeline and before CBC code generation, "
@@ -308,7 +308,7 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
     }
   }
 
-  // -u: a root of the image. It is forwarded to the deferred link only when no CBC code defines it (agents/37 §4.7);
+  // -u: a root of the image. It is forwarded to the deferred link only when no CBC code defines it (agents/24 §5.5.6);
   // a symbol the image defines would be undefined in the native link.
   for (StringRef R : request.gcRoots) {
     GlobalValue *GV = Composite->getNamedValue(R);
@@ -328,7 +328,7 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
   }
 
   // --version-script: a definition the script makes local is hidden, so the wrap neither exports it nor lets a
-  // system library bind to it. The answer is lld's own (agents/36 D1).
+  // system library bind to it. The answer is lld's own (agents/24 §6).
   if (request.isLocalByVersionScript)
     for (GlobalValue &GV : Composite->global_values()) {
       if (GV.isDeclaration() || GV.getVisibility() != GlobalValue::DefaultVisibility || GV.hasLocalLinkage())
@@ -348,7 +348,7 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
       warn("CBC: '" + GV.getName() + "' enumerates a section, but a CBC image has no sections, so the symbol is not "
            "defined [-Wcbc-section-ignored]");
 
-  // --gc-sections (agents/36 D3). After the version script has hidden what it makes local (those definitions are no
+  // --gc-sections (agents/24 §7). After the version script has hidden what it makes local (those definitions are no
   // longer roots), and before the native C++ check, so that a declaration only dead code used is not an error.
   // What native inputs reference (roots of both the elimination and the internalization) and define (a native
   // definition replaces a weak or linkonce one of the same name, analyzeNativeInputs R5).
@@ -377,7 +377,7 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
 
   if (request.internalize) {
     // As in a LTO link, a hidden definition that nothing outside the whole-program optimization names can be
-    // internal: the optimizer then inlines the last call and deletes the out-of-line copy (agents/47 section 3).
+    // internal: the optimizer then inlines the last call and deletes the out-of-line copy (agents/39 section 3).
     // The names below stay external. Names are matched after --wrap has renamed the references.
     StringSet<> Keep;
     for (StringRef R : request.gcRoots)
@@ -420,7 +420,7 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
       message("cbc: internalized " + Twine(NInt) + " functions");
   }
 
-  // A CBC definition is bound symbolically: it cannot be interposed even when --dynamic-list lists it (agents/37 §4.3).
+  // A CBC definition is bound symbolically: it cannot be interposed even when --dynamic-list lists it (agents/24 §5.5.3).
   if (request.bsymbolic && request.isDynamicListed)
     for (GlobalValue &GV : Composite->global_values())
       if (!GV.isDeclaration() && !GV.hasLocalLinkage() && GV.getVisibility() == GlobalValue::DefaultVisibility &&
@@ -442,7 +442,7 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
   if (HasNativeCxx)
     return false;
 
-  // Level 2 (agents/32): decide which functions CBC cannot represent and make
+  // Level 2 (agents/31): decide which functions CBC cannot represent and make
   // them native. What stays bytecode and still contains such a construct after
   // optimization (explicit 'bytecode', 'main', or --cbc-fallback=error) is
   // rejected by CBCRejectUnsupportedIR with the construct named.
@@ -473,7 +473,7 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
       if (!cbc::compileNativeModule(*NativeMod, ExpectedTriple, Obj))
         return false;
       // Whatever the native part defines and CBC code declares (module-level assembly defines names no function of
-      // the partition carries) is reached through the native table too (agents/37 §4.4).
+      // the partition carries) is reached through the native table too (agents/24 §5.5.4).
       if (Expected<std::unique_ptr<object::ObjectFile>> NO = object::ObjectFile::createObjectFile(
               MemoryBufferRef(StringRef(Obj.data(), Obj.size()), "cbc-native"))) {
         for (const object::SymbolRef &S : (*NO)->symbols()) {
@@ -513,7 +513,7 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
   if (!cbc::analyzeNativeInputs(*Composite, request.nativeInputs,
                                 ExpectedTriple, out, WrapSet))
     return false;
-  // An input without BTI marking leaves the product unmarked unless -z force-bti is given (agents/43 T1).
+  // An input without BTI marking leaves the product unmarked unless -z force-bti is given (agents/25 T1).
   out.stubsNeedBti = !out.unmarkedBTI || request.forceBti;
 
   // --no-undefined / -z defs: what CBC code uses and nothing defines (the engine would look it up at run time).
@@ -631,7 +631,7 @@ bool cbc::linkToMemory(const CBCLinkRequest &request, CBCLinkResult &out) {
   // (Native symbols that no CBC code references any more after O2 need no pruning: the table lists only used ones,
   // CBCNativeTable.)
 
-  // agents/34: every declaration the link resolved against a native part of the product (native inputs, the
+  // agents/30: every declaration the link resolved against a native part of the product (native inputs, the
   // partition's generated natives and shared-variable slots) is reached through the host's native table. The backend
   // numbers the ones that are still used (CBCNativeTable).
   {

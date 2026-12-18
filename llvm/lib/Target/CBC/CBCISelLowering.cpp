@@ -515,7 +515,7 @@ SDValue CBCTargetLowering::LowerCall(CallLoweringInfo &CLI,
         GV = Fn;
     CalleeName = GV->getName();
     Callee = DAG.getTargetGlobalAddress(GV, DL, MVT::i64);
-    // A function of the product's native part is reached through the host's native table (agents/34): load its
+    // A function of the product's native part is reached through the host's native table (agents/30): load its
     // address (`ld.native #i`) and call it indirectly; the engine decides interpreted-or-native at run time.
     if (const auto *Fn = dyn_cast<Function>(GV))
       if (Fn->hasFnAttribute("cbc-native-idx")) {

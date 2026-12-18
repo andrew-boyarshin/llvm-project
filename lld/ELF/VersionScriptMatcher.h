@@ -9,7 +9,7 @@
 // What a version script says about a symbol name, independent of the ELF
 // symbol table. SymbolTable::scanVersionScript uses the wildcard half; the CBC
 // link, which works on IR names before there is any ELF symbol, uses the whole
-// matcher, so both give the same answer (agents/36 D1).
+// matcher, so both give the same answer (agents/24 §6).
 //
 //===----------------------------------------------------------------------===//
 
@@ -50,7 +50,7 @@ const WildcardPattern *findFirstMatch(llvm::ArrayRef<WildcardPattern> pats,
 
 // The text of a version script that makes a linker see the same node structure as \p defs (the parsed user script),
 // with \p extraGlobals exported in addition. Empty when \p defs holds no pattern. Used to hand the script to the
-// deferred native link of a CBC product (agents/36 D1 step 4).
+// deferred native link of a CBC product (agents/24 §6 step 4).
 std::string emitVersionScript(llvm::ArrayRef<VersionDefinition> defs,
                               llvm::ArrayRef<llvm::StringRef> extraGlobals);
 

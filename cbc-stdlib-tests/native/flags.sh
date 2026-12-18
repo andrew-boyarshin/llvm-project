@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linker options of a CBC link (agents/37): each named option does what it does in a native link.
+# Linker options of a CBC link (agents/24): each named option does what it does in a native link.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"

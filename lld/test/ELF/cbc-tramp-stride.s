@@ -1,6 +1,6 @@
 # REQUIRES: aarch64
 ## The trampoline stubs are 8 bytes (no `bti c`) when an extracted native input lacks BTI marking and -z force-bti is
-## not given: the link then does not mark the product as guarded (agents/43 T1). Otherwise they keep `bti c` (16).
+## not given: the link then does not mark the product as guarded (agents/25 T1). Otherwise they keep `bti c` (16).
 # RUN: rm -rf %t && split-file %s %t && cd %t
 # RUN: mkdir libs && touch libs/libcbcengine.so libs/libm.so libs/libdl.so libs/libc.so
 # RUN: llvm-as a.ll -o a.bc

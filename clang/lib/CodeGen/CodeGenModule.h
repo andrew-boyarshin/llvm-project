@@ -1496,7 +1496,7 @@ public:
 
   /// Set the LLVM function attributes (sext, zext, etc).
   /// -fcbc: record the function's CBC mode (attribute, mode list, default) as
-  /// the "cbc-mode" IR attribute (agents/31 §2.3).
+  /// the "cbc-mode" IR attribute (agents/31 §2.4).
   void setCBCModeAttr(GlobalDecl GD, llvm::Function *F);
   void SetLLVMFunctionAttributes(GlobalDecl GD, const CGFunctionInfo &Info,
                                  llvm::Function *F, bool IsThunk);

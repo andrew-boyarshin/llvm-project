@@ -1,784 +1,472 @@
-# 24 — Integrate `cbc-ld` into lld
+# 24 — The CBC link in lld
 
-> **Superseded in part by C2 (2026-11-30, see `29-c2-calls.md`):** the wrap output: see 29 §3.
+Specifies how a CBC program is linked: `ld.lld --cbc` (a mode of the ELF driver) resolves the inputs, the shared emit library `lld/CBC` links the bitcode, optimizes it as a whole program and writes the `.cbc` image, and the wrap turns the image into a host ELF (shared library or PIE executable). Covers input classification, libraries and search paths, linker-script handling, the verdict for every linker option and how options reach the deferred native link, version scripts, dead-code elimination, internalization, identical-code folding, the clang link job and the tests. It does not specify the wrap itself, the trampolines and the engine-side loading (`25`), the per-function native/bytecode choice (`31`), native inputs and the native symbol table (`30`), the `.cbc` format (`03`), nor the postponed phase-2 relocatable design (`10` §Appendix A).
 
+Related: `25-cbc-native-libraries.md` (the wrap), `30-native-inputs-and-asm.md` (native inputs, symbol flow), `31-native-functions.md` (partition, mode lists), `26-cbc-as-native-flavor.md` (host triple plus `-fcbc`), `09-clang.md` (driver), `39-cjmp-engine-size.md` (size effect of the link options), `10-linker-and-runtime.md` (runtime libraries, startup).
 
-Authoritative over `10-linker-and-runtime.md` §2.1 (where the link step lives)
-and over `09-clang.md` §4.2 (the short linker argv). Does not change the
-whole-program compilation model (`04-architecture.md` §3), the `.cbc` format
-(`03-cbc-file-format.md`), or the postponed phase-2 relocatable design
-(`10` §4).
+## 1. Overview
 
-`26-cbc-as-native-flavor.md` is the user-facing target: host triple plus
-`-fcbc`. This work is the first step toward that — `ld.lld --cbc` writes a
-`.cbc`. It does **not** wrap (`25`), does **not** implement
-`__attribute__((cbc_native))` (`26`), and does not replace `CBCTargetInfo`.
-lld copies the module triple from bitcode and must not assume
-`ArchType::cbc`.
+### 1.1 What `ld.lld --cbc` produces
 
-Mach-O / iOS is **out of scope for this work** (`04` §2 still lists it as
-not planned). The split below exists so that work does not have to be undone
-when a Darwin driver is added.
+The user-visible command is `clang --target=<host triple> -fcbc -o <product> …` (`26`). Clang runs `ld.lld --cbc` (§2). The result is **always a host ELF**:
 
-## 0. Goal
+* `-shared` (or an output name ending in `.so`, with a warning): a shared library that embeds the CBC image and registers it when loaded;
+* otherwise a PIE executable, which requires a `main` function (`error: CBC: executable output requires a main function; use -shared for a library`). On Android only shared products are accepted (clang: `err_drv_cbc_android_shared_only`).
 
-Move the CBC link step from the standalone tool `llvm/tools/cbc-ld` into
-lld, delete `cbc-ld`, and have clang invoke `ld.lld --cbc`.
+A standalone `.cbc` output (`-o x.cbc`) is an error (`CBC: standalone .cbc output is not supported`); `--cbc-emit=<file>` writes the image next to the product for inspection, and `--cbc-host-only` (shared products) leaves the image out of the ELF so that the application registers it (`engine_add_cbc_buffer`, `25`). There is no `cbc-ld` binary and no `.cbc`-writing link mode; `llvm/tools/cbc-ld/` only builds and installs the runtime bitcode (`crt-cbc.bc`, `cbc_can_catch_stub.bc`, the compat headers, the native `libcbc-main.a`) per flavour (`14` §9.1).
 
-Success is:
+A CBC product is made by **two links**. `ld.lld --cbc` reads bitcode, builds the image and generates the wrap object (plus the natively compiled part of the program, `31`); the **deferred native link** then links the wrap object, the native part and the native inputs into the ELF (`lld/CBC/CBCWrap.cpp`, `emitSharedWrap` / `emitExecutableWrap`). `lld/Common/DriverDispatcher.cpp` runs it after the CBC link's context is destroyed: a shared product re-enters the ordinary ELF driver in-process with a hand-assembled `ld.lld -shared …` command line (`lld/Common/DeferredNativeLink.cpp`); an executable runs the host `clang` that sits next to `ld.lld` (`-pie … -lcbc-main`). Temporary objects (wrap object, generated native objects, version script) are removed afterwards. A failed link of native input objects that are not position independent prints a note (`30`).
 
-1. **Parity with today’s `cbc-ld`.** Every program that links and runs today
-   still links and runs, with the same IR-link / O2 / CBC codegen / policy
-   checks. The emit pipeline is a mechanical move of `cbc-ld.cpp`, not a
-   rewrite onto `lto::LTO` or onto ELF `Writer`.
-2. **Native `.so` scripts work (Linux).** `-lncurses` finds `libncurses.so`,
-   which on Debian/Ubuntu is a text file `INPUT(libncurses.so.6 -ltinfo)`,
-   expands to the real ELF DSOs, and records both SONAMEs
-   `libncurses.so.6` and `libtinfo.so.6` in `aotDeps`.
-3. **Not ELF-lld parity.** No GOT/PLT, no ELF executable, no `SECTIONS`
-   layout, no ICF, no thunks, no mixing of host relocatable objects into the
-   CBC program.
-4. **No `cbc-ld` binary.** One emit implementation. crt-cbc and compat
-   headers keep a CMake install rule; the tool does not.
+### 1.2 Two layers: ELF resolves, `lld/CBC` emits
 
-The engine opens each `aotDeps` token **as a SONAME first** (`dlopen` of the
-string as-is), then **as a stem** (`lib` + name + `.so` / `.dylib` / `.dll`).
-There is **no** `.so.N` version guessing. New Linux links write SONAMEs;
-stem tokens remain accepted for older `.cbc` files.
-
-## 1. Two layers: per-flavor resolution, shared emit
-
-Native library lookup is **not** a common lld service. GNU `INPUT()` scripts
-live only in ELF; Darwin `.tbd` / `.dylib` / re-exports live only in Mach-O;
-wasm searches `libfoo.a` and has no DSO scripts. `lld/Common` is diagnostics,
-memory, and flavor dispatch — not a linker.
-
-CBC therefore splits in two:
+Native-library lookup is not a common lld service: GNU `INPUT()` scripts live in ELF, Darwin `.tbd`/`.dylib` re-exports in Mach-O, `lld/Common` is only diagnostics, memory and flavour dispatch. CBC therefore splits in two:
 
 ```
-                    ┌─────────────────────────────────────┐
-  Linux (this work) │  ld.lld --cbc                       │
-                    │  ELF: -L/-l, INPUT/GROUP, SharedFile│
-                    └──────────────────┬──────────────────┘
-                                       │  bitcode buffers
-                                       │  opaque aotDeps tokens
-                                       ▼
-                    ┌─────────────────────────────────────┐
-                    │  lld/CBC  (library, not a flavor)   │
-                    │  IR-link + O2 + policy + codegen    │
-                    │  write a.cbc                        │
-                    └─────────────────────────────────────┘
-                                       ▲
-                    ┌──────────────────┴──────────────────┐
-  Darwin (later)    │  ld64.lld --cbc                     │
-                    │  Mach-O: .tbd/.dylib, re-exports    │
-                    └─────────────────────────────────────┘
+  ld.lld --cbc                       ELF driver: -L/-l, INPUT/GROUP scripts, SharedFile,
+      │                              BitcodeFile, option parsing, verdict table
+      │  CBCLinkRequest (bitcode buffers, opaque aotDeps tokens, option-derived fields)
+      ▼
+  lld/CBC (library lldCBC)           IR link, whole-program pipeline, partition, CBC codegen
+      │  CBCLinkResult (image bytes, exports, native symbols, deferred-link inputs)
+      ▼
+  wrap + deferred native link        host ELF
 ```
 
-* **`lld/CBC`** is a static library linked by the ELF driver now and by the
-  Mach-O driver later. It is **not** `Flavor::CBC`, **not** `lld/Common`,
-  and **not** wasm-ld. COFF and wasm do not link it.
-* **ELF `--cbc`** (this work) is a mode of `lld::elf::link`: resolve inputs
-  with the existing GNU machinery, skip `Writer`, call `lld::cbc::link`.
-* **Mach-O `--cbc`** is the same shape on `lld::macho::link` when iOS is
-  in scope: resolve with `loadDylib` / `parseReexports` / syslibroot, skip
-  Mach-O `Writer`, call the same `lld::cbc::link`. No ELF `LinkerScript`
-  on Darwin, and no Mach-O dylib parser on Linux.
-
-The shared entry takes **no** `lld::elf::Ctx`. The ELF driver maps its
-files into a small request:
-
-```
-struct CBCLinkRequest {
-  ArrayRef<MemoryBufferRef> wholeModules;   // crt, then positional bitcode
-  ArrayRef<StringRef> lazyArchives;         // bitcode .a paths, or already
-                                            // extracted member buffers
-  SmallVector<std::string, 0> aotDeps;      // opaque dlopen tokens
-  StringRef outputPath;
-  Triple triple;                            // from the first bitcode module
-};
-bool lld::cbc::link(const CBCLinkRequest &);
-```
-
-`aotDeps` strings are opaque to the emit layer. ELF fills SONAMEs
-(`libncurses.so.6`). A future Mach-O driver fills whatever the Apple engine
-`dlopen`s (install names or `libX.dylib` stems — that choice is Darwin’s,
-not this document’s). Errors go through `lld`’s Common `ErrorHandler`, which
-both flavors already own.
-
-Do **not** bake a triple into `lld::cbc::link`. The request copies it from
-the first bitcode module (`26`: `x86_64-unknown-linux-gnu` from `-fcbc`;
-an iOS module would carry `arm64-apple-darwin`).
-
-Launcher-library omission (`c`, `m`, … vs Darwin `System`) is **driver**
-policy. The ELF driver filters `SharedFile`s before filling `aotDeps`.
-`lld::cbc::link` writes whatever list it is given.
-
-## 2. Why Linux resolution lives in `lld/ELF`
-
-`10` §2.1 proposed `lld/CBC/` as a **flavor** on the wasm-ld precedent.
-A flavor would have to duplicate ELF’s script graph, or `#include` ELF
-headers and become ELF lld in all but name. wasm-ld does not parse GNU ld
-scripts and cannot open `libncurses.so`.
-
-`LinkerScript.h` is not a reusable library. It includes `Config.h`,
-`InputSection.h`, and `Writer.h`, and every interesting method takes
-`lld::elf::Ctx &`. The parser that implements `INPUT()` /
-`GROUP()` / `AS_NEEDED()` / `INCLUDE()` / `SEARCH_DIR()` is
-`lld/ELF/ScriptParser.cpp`, and the dispatch that treats an unknown-magic
-file as a script is `LinkerDriver::addFile`:
-
-```
-identify_magic(buffer) == file_magic::unknown  →  readLinkerScript(ctx, mb)
-```
-
-Linux CBC is therefore a **mode of the ELF driver**, selected by `--cbc`.
-The process is `ld.lld`. There is no fifth flavor. `lld/CBC` is only the
-emit library (§1).
-
-Darwin’s equivalent hook is out of scope; when it happens it is a mode of
-`ld64.lld`, not a reuse of this ELF mode.
-
-## 3. The `libncurses.so` problem (why LinkerScript)
-
-Today `cbc-ld` resolves `-lfoo` as **only** `libfoo.a` on `-L` paths
-(`cbc-ld.cpp` `findArchive`). If that file is missing:
-
-* `c`, `m`, `pthread`, `dl`, `rt`, `gcc`, `gcc_s`, `resolv` → omitted
-  (already in the launcher);
-* anything else → the bare name is written into `cbc.aotDeps` metadata.
-
-It never opens `libfoo.so`. That is wrong for the libraries C programs
-actually pass.
-
-On a typical glibc Debian/Ubuntu sysroot:
-
-| User flag | File found | Contents |
-|---|---|---|
-| `-lncurses` | `…/libncurses.so` | `INPUT(libncurses.so.6 -ltinfo)` |
-| `-lm` | `…/libm.so` | `OUTPUT_FORMAT(…)` + `GROUP ( libm.so.6 AS_NEEDED ( libmvec.so.1 ) )` |
-| `-lc` | `…/libc.so` | `GROUP ( libc.so.6 libc_nonshared.a AS_NEEDED ( ld-linux-x86-64.so.2 ) )` |
-
-`libncurses.so` is not ELF. `dlopen("libncurses.so")` fails. Guessing
-`libfoo.so.6` … `.1` at runtime (removed from the engine) was not
-resolution:
-
-* The `.N` list missed `.so.0`, `.so.7+`, and multi-component SONAMEs
-  (`libLLVM.so.21.1`).
-* `-ltinfo` was never recorded. Direct `tinfo` symbols, or a ncurses build
-  that does not `DT_NEEDED` tinfo the way we assume, break.
-* Link-time native validation (designed in `10` §2.2 step 4, currently
-  stubbed) cannot see dynsyms of a text file.
-* `GROUP()` / `AS_NEEDED()` / absolute paths inside the script are ignored.
-
-The engine now tries each `aotDeps` token as a **SONAME** (`dlopen` as-is),
-then as a **stem** (`UpdateSharedObjName`). Link-time script expansion must
-therefore write the real `SharedFile` SONAMEs into `aotDeps` so the first
-attempt succeeds.
-
-Note: `RTLD_GLOBAL` on the engine `dlopen` path is **orthogonal**. It exists
-so guest `dlsym(NULL, …)` / `__cbc_dlsym_*` can see AOT globals. Keep or
-drop it independently of this design.
-
-ELF lld already does the right thing: `searchLibrary` prefers `libfoo.so`
-over `libfoo.a`; unknown magic is a script; `INPUT(libncurses.so.6 -ltinfo)`
-calls `addFile` / `addLibrary` and produces two `SharedFile`s with real
-`DT_SONAME`s. CBC mode reuses that path and then **does not write an ELF
-output**.
-
-```
--lncurses
-    │
-    ▼
-searchLibraryBaseName: libncurses.so  (before libncurses.a)
-    │
-    ▼
-identify_magic == unknown
-    │
-    ▼
-readLinkerScript → INPUT(libncurses.so.6 -ltinfo)
-    │                    │
-    ▼                    ▼
-SharedFile               addLibrary("tinfo")
-  soName=libncurses.so.6      │
-                              ▼
-                         libtinfo.so  (script or DSO)
-                              │
-                              ▼
-                         SharedFile soName=libtinfo.so.6
-    │
-    ▼
-ELF driver: aotDeps tokens libncurses.so.6:libtinfo.so.6
-    │
-    ▼
-lld::cbc::link  →  IR-link, O2, CBC codegen, write a.cbc
-```
-
-On Darwin the same user flag is a `.tbd` or `.dylib` whose **re-exports**
-play the role of `INPUT(-ltinfo)`. That parser is Mach-O’s; it is not
-designed here.
-
-## 4. Non-goals (explicit)
-
-| Out of this work | Why |
-|---|---|
-| New `lld` flavor / `Flavor::CBC` | Would not get `LinkerScript`; emit is a library, not a driver |
-| Mach-O / iOS `--cbc`, Darwin clang toolchain, TBD/dylib resolution | Out of scope; the `CBCLinkRequest` boundary is the accommodation |
-| Putting emit in `lld/Common` | Would link the CBC target into COFF and wasm |
-| ELF `Writer`, program headers, GOT, PLT, copy relocs, ICF, thunks | This work’s output is `.cbc`; `25` may run `Writer` on a wrap object later |
-| Honouring `SECTIONS` / `MEMORY` / `PHDRS` / `INSERT` | Not required for DSO-script resolution; CBC has one data image built in IR (`CBCLowerGlobals`) |
-| Phase-2 relocatable `EM_CBC` objects (`10` §4, D1) | Postponed indefinitely |
-| Switching the emit path to `llvm::lto::LTO` | Behavior change vs today’s `llvm::Linker` + O2; a later commit, not a prerequisite |
-| Native dynsym validation (`10` §2.2 step 4) | Stubbed in current `cbc-ld`; keep `--no-native-validation` as the default |
-| ThinLTO, `--gc-sections` of CBC methods, Map files, `--cbc-split` | Not implemented in `cbc-ld` today |
-| Engine `.so.N` version guessing | Removed; write SONAMEs instead (§8) |
-| Inheriting clang’s GNU `ConstructJob` (crt1.o, `-dynamic-linker`, `-z relro`) | Those are ELF-output flags; CBC’s driver stays a short explicit list |
-| Keeping a `cbc-ld` wrapper / symlink | Clang calls `ld.lld --cbc`; the tool is deleted |
-| Wrap product, N2C stubs, `__attribute__((cbc_native))` | `25` / `26`. This work always writes a container |
-
-## 5. Parity checklist (today’s `cbc-ld`)
-
-The integrated linker must preserve all of the following. New behavior is
-only allowed where this list is silent (DSO scripts, `-l` finding `.so`).
-
-| # | Behavior | Where |
-|---|---|---|
-| P1 | Positional inputs are LLVM bitcode, linked whole (`Linker::linkInModule`) | `cbc-ld.cpp` |
-| P2 | `--crt` (crt-cbc.bc) is linked whole, first | clang `CBC.cpp`, `cbc-ld.cpp` |
-| P3 | `.a` inputs and `-l` bitcode archives are lazy: extract a member iff it defines a used `isDeclarationForLinker` name; repeat to fixpoint (≤ 64 rounds) | archive loop |
-| P4 | `-lfoo` that is not a bitcode `libfoo.a` becomes a needed native `SharedFile`; launcher set `c m pthread dl rt gcc gcc_s resolv` omitted from `aotDeps` (matched by stem of SONAME) | today: bare stem; after: SONAME |
-| P5 | Native libs become module metadata `cbc.aotDeps` (`:`-separated **SONAMEs**); `CBCAsmPrinter` writes the header string | `CBCAsmPrinter.cpp`; engine accepts SONAME or stem |
-| P6 | Leftover used `_Z*` declarations are a hard error (“native C++ not supported”) | after IR link, **before** O2 (same order as today, including the known hole F-23) |
-| P7 | Module triple taken from the bitcode; flag `cbc-whole-program` = 1 | do not hardcode a triple in `lld::cbc::link`; do not require `ArchType::cbc` |
-| P8 | `nounwind` stripped from `__cbc_raise`, `__cbc_nullcheck`, `_Unwind_RaiseException`, `_Unwind_Resume`, `_Unwind_Resume_or_Rethrow` and their call sites | |
-| P9 | `PassBuilder` per-module default pipeline at **O2**, then `TargetMachine` `ObjectFile` codegen | |
-| P10 | After O2: hardcoded unsupported libc names (`qsort`, `pthread_create`, …) | |
-| P11 | After O2: call to a *declaration* passing a defined `Function*` is an error | |
-| P12 | `--no-native-validation` accepted and ignored (default on) | F-07 |
-| P13 | Output is a `.cbc` container, not a host object | `CBCFileWriter` via AsmPrinter |
-
-P3 may be implemented by ELF’s lazy `BitcodeFile` extraction instead of the
-hand-rolled 64-round loop **if and only if** a side-by-side link of the
-existing tests pulls the same archive members. If it differs, keep the
-cbc-ld loop **inside `lld/CBC`** (it uses `llvm::object::Archive`, not ELF
-types — a Darwin caller gets it for free). Do not “fix” archive semantics
-as part of the move.
-
-## 6. Architecture (Linux, this work)
-
-```
-clang --target=x86_64-unknown-linux-gnu -fcbc
-        │
-        ▼
-ld.lld --cbc -o a.cbc --crt crt-cbc.bc -L <cbc-lib> -L <host-lib> …
-        │
-        ▼
-lld::elf::link                    // existing
-        │
-        ├─ readConfigs / createFiles / addFile / searchLibrary
-        ├─ readLinkerScript (INPUT/GROUP/AS_NEEDED/INCLUDE/SEARCH_DIR)
-        ├─ load SharedFile, BitcodeFile, Archive
-        │
-        │   ctx.arg.cbcMode == true
-        │
-        ├─ skip: compileBitcodeFiles → ELF objects
-        ├─ skip: Writer / assignAddresses / ICF / …
-        │
-        ├─ build CBCLinkRequest
-        │    wholeModules ← crt + non-lazy bitcode
-        │    lazyArchives ← bitcode .a
-        │    aotDeps      ← needed SharedFile SONAMEs, launcher omitted
-        │    triple       ← first bitcode module
-        │
-        ▼
-lld::cbc::link(request)           // lld/CBC
-        │
-        ├─ IR-link crt + bitcode + extracted archive members   // P1–P3
-        ├─ P4–P12 as in cbc-ld.cpp
-        └─ TargetMachine emit ObjectFile → a.cbc               // P13
-```
-
-### 6.1 `--cbc` is the only required new ELF switch
-
-| Option | Meaning |
-|---|---|
-| `--cbc` | CBC mode: resolve inputs as ELF lld, emit `.cbc`, do not write ELF. (`25` may wrap after emit when `-o` is not `.cbc`; this work always writes the container.) |
-| `--crt <file>` | Bitcode runtime, linked whole (same as today’s flag) |
-| `-o`, `-L`, `-l`, `--start-group`/`--end-group`, `-(` / `-)`, `--whole-archive`, `--no-whole-archive`, `--as-needed`, `--no-as-needed`, `-Bstatic` / `-Bdynamic`, `--sysroot`, `-l:filename` | already in ELF `Options.td`; used as-is |
-| `--no-native-validation` | accepted, ignored (P12) |
-
-Do not add `--oformat=cbc`. `--oformat` already means ELF vs binary and
-would collide with `OUTPUT_FORMAT(elf64-x86-64)` inside DSO scripts
-(`libm.so`, `libc.so`). Do not guess CBC mode from a `.cbc` output name:
-a mistaken native link with `-o foo.cbc` must not silently change mode.
-
-Default output in CBC mode if `-o` is missing: `a.cbc` (not `a.out`).
-
-A future Mach-O `--cbc` is a **separate** flag in Mach-O `Options.td`, not
-a Common option. Flavors do not share option tables.
-
-### 6.2 Minimize ELF surface
-
-Touched in `lld/ELF`:
-
-* `LinkerDriver::addFile` / `addLibrary` / `createFiles` / `loadFiles`
-* `searchLibrary` / `searchLibraryBaseName` / `findFromSearchPaths`
-* `readLinkerScript` and `ScriptParser::{readInput,readGroup,readAsNeeded,addFile,readInclude,readSearchDir,readOutputFormat,readOutputArch}`
-* `SharedFile::parse` (SONAME; `DT_NEEDED` stored but not required for P0)
-* `BitcodeFile` + archive member scan (bitcode only)
-* Option parsing for the flags in §6.1
-* A single early return in `LinkerDriver::link` that builds a
-  `CBCLinkRequest` and calls `lld::cbc::link`
-
-Untouched on the CBC path (must not run):
-
-* `compileBitcodeFiles` / `BitcodeCompiler::compile` producing `lto.tmp` ELF
-* `Writer.cpp`, `assignAddresses`, `createPhdrs`, `ICF`, `Thunks`,
-  `Relocations.cpp` scan, `MarkLive` (ELF section GC), `MapFile`
-* `SECTIONS` evaluation (`processSectionCommands`). Parsing a stray
-  `SECTIONS` command is harmless if we never consume `ctx.script` for
-  layout; do not special-case the parser.
-
-## 7. Input classification in ELF CBC mode
-
-`addFile` already branches on `identify_magic`. CBC mode tightens the
-branches.
-
-| Magic / shape | ELF lld today | CBC mode |
-|---|---|---|
-| `bitcode` | `BitcodeFile` | same; this is the program |
-| `archive` | members that are ET_REL or bitcode | **bitcode members only**; ELF members skipped (see §7.1) |
-| `elf_shared_object` | `SharedFile` | same; native provider for `aotDeps`, not IR-linked |
-| `unknown` | linker script | same; this is the ncurses case |
-| `elf_relocatable` | `ObjFile` | **error if the user named it**; **skip if a script/`-l` brought it in** (§7.1) |
-| `formatBinary` | `BinaryFile` | error |
-
-Mixing host flavours: if a bitcode module’s triple is not the same as the
-rest of the link, error. Same rule `10` §2.2 step 1 intended. Do not
-special-case “must be Linux x86-64” or `ArchType::cbc` in the ELF driver
-beyond “all bitcode triples must agree”; the in-scope triple is whatever
-clang emitted (`26`: the host triple).
-
-`-Bstatic` / `-static` must **not** disable `.so` search in CBC mode.
-Native libraries are always DSOs (or scripts pointing at DSOs). If
-`ctx.arg.isStatic` is set, CBC mode still looks for `libfoo.so` first.
-(`-static` as “produce a static ELF executable” is meaningless here;
-warn once and ignore.)
-
-### 7.1 ELF relocatable files that scripts drag in
-
-`libc.so` on glibc is:
-
-```
-GROUP ( libc.so.6 libc_nonshared.a AS_NEEDED ( ld-linux-x86-64.so.2 ) )
-```
-
-`libc_nonshared.a` is an archive of **ELF** `ET_REL` objects (`elf-init.oS`,
-…). A native link needs them; a CBC link must not ingest them (they are
-host code, and CBC codegen cannot consume ELF sections).
-
-Rule:
-
-* Track `LinkerDriver::fromScript` (set around `ScriptParser::addFile` /
-  `addLibrary`, and when `addFile` is called with `withLOption==true`).
-* `elf_relocatable` from a script or from `-l`: drop, no error.
-* `elf_relocatable` from a positional user argument:  
-  `error: CBC links LLVM bitcode, not ELF objects: 'foo.o'`.
-* Archive members: in `loadFiles` `LoadJob::Archive`, if `cbcMode`, only
-  instantiate `BitcodeFile`; skip `elf_relocatable` silently (the existing
-  warning path for “neither ET_REL nor bitcode” is the wrong polarity —
-  we skip ET_REL).
-
-The dynamic linker (`ld-linux-x86-64.so.2`) becomes a `SharedFile`. It is
-not put in `aotDeps` (§8.3).
-
-A future Mach-O mode has the same *idea* (skip host `MH_OBJECT`, accept
-dylib/TBD as native providers) with Mach-O magics. That policy stays in
-the Mach-O driver, not in `lld/CBC`.
-
-## 8. Native libraries and `aotDeps` (Linux)
-
-### 8.1 What the engine consumes
-
-Header field `aotDeps` is a pool string of `:`-separated tokens. For each
-token the engine (`engine.cpp` `ReadDependencies`):
-
-1. **SONAME:** `dlopen(token)` as-is (e.g. `libncurses.so.6`).
-2. **Stem** (if that fails and the token is not already the stem form):
-   `dlopen(UpdateSharedObjName(token))` → `lib` + token + `.so` (`.dylib` /
-   `.dll` on other hosts).
-
-The launcher executable is always searched first, so glibc / libm /
-libpthread symbols resolve without being listed. There is **no** `.so.N`
-version guess.
-
-Old `.cbc` files that store stems (`ncurses`) still work when
-`libncurses.so` is a loadable ELF or symlink. When it is a linker script,
-only a SONAME token opens successfully — which is why the Linux linker
-must write SONAMEs.
-
-### 8.2 Token written for a `SharedFile`
-
-Write the **SONAME** (or basename if SONAME empty), e.g.:
-
-```
-libncurses.so.6
-libtinfo.so.6
-libc.so.6
-ld-linux-x86-64.so.2
-```
-
-Do **not** strip to a stem for the metadata. The engine’s first attempt
-is exactly this string.
-
-For the **launcher-omit** test (§8.3), derive a stem only as a local
-classifier in the **ELF driver**:
-
-```
-soName e.g. libncurses.so.6
-strip optional "lib" prefix
-strip ".so" and any trailing ".<digits>" version components
-remainder: ncurses, tinfo, c, …
-```
-
-If the name does not match `lib*.so*`, treat the omit-stem as empty (do
-not put the file in `aotDeps`). That drops the dynamic linker and any
-non-`lib*` DSO.
-
-Unusual basenames (`libSDL2-2.0.so.0`) are recorded verbatim as SONAMEs;
-no stem round-trip is required for new links.
-
-### 8.3 Which SharedFiles become `aotDeps`
-
-Include `F` in `ctx.sharedFiles` when **all** of:
-
-1. `F->isNeeded` is true (`AS_NEEDED` unused libraries stay out; matches
-   GNU `--as-needed` and avoids `libmvec` from `libm.so`’s `GROUP`).
-2. The omit-stem (§8.2) is **not** in the launcher set (P4):
-   `c`, `m`, `pthread`, `dl`, `rt`, `gcc`, `gcc_s`, `resolv`.
-3. The omit-stem is not empty after §8.2 (i.e. name matched `lib*.so*`).
-
-Preserve **first-seen order** (INPUT order). Deduplicate by SONAME string.
-
-For `-lncurses` this yields `libncurses.so.6:libtinfo.so.6`. The engine
-`dlopen`s each as-is. That is the intended runtime.
-
-For `-lncurses` **without** script expansion, today’s tool writes only
-`ncurses` and hopes a stem open or `DT_NEEDED` loads tinfo. After this
-change, both SONAMEs are first-class. That is the one intentional
-user-visible improvement; stem-only old files remain loadable when the
-unversioned `.so` is not a script.
-
-Bitcode `-l` archives never become `SharedFile`s (`libfoo.a` wins if it
-exists on an earlier `-L` path — §9). They do not appear in `aotDeps`.
-
-The filtered token list is what goes in `CBCLinkRequest::aotDeps`.
-`lld::cbc::link` does not know about `SharedFile` or the launcher set.
-
-### 8.4 `cbc.aotDeps` metadata
-
-Join tokens with `:`, store on the composite module as
-`NamedMDNode "cbc.aotDeps"`. `CBCAsmPrinter` already reads the string
-opaquely. No backend change.
-
-If the list is empty, omit the metadata (header `aotDeps = -1`).
-
-### 8.5 Native validation (not in P0)
-
-`SharedFile` already parses dynsyms. A later change can walk leftover IR
-declarations against those tables (`10` §2.2 step 4). P0 keeps P12:
-`--no-native-validation` on, no walk. Do not block the move on it.
-
-IR leftover declarations that are not `_Z*` and not on the unsupported
-list remain **native AOT refs**, exactly as today — even if no DSO
-defines them. Missing symbols still fail at first rewrite in the engine.
-Parity over the designed (unimplemented) link-time check.
-
-## 9. Search path order (bitcode archive vs host DSO)
-
-ELF `searchLibraryBaseName` (`DriverUtils.cpp`):
-
-```
-for dir in searchPaths:
-    if not isStatic:  try libNAME.so
-    try libNAME.a
-```
-
-CBC library directory **must be first** on the clang link line, before
-host `/usr/lib/…`:
-
-* `-lc++` → `<prefix>/lib/cbc.<host triple>/libc++.a` (bitcode). That directory
-  has no `libc++.so`, so the `.a` is chosen without looking at later
-  dirs.
-* `-lncurses` → CBC dir has nothing → host `libncurses.so` (script).
-* `-lm` → host `libm.so` (script) → `SharedFile` `libm.so.6` → omit-stem `m`
-  → omitted (launcher).
-
-Do not invert `.so`/`.a` preference globally. Putting the CBC `-L` first
-is enough, and matches GNU ld.
-
-`-l:libfoo.so.6` (`searchLibrary` `:` prefix) already searches the
-basename as a file; keep it.
-
-Darwin search (`libfoo.tbd` then `libfoo.dylib`, syslibroot) is a Mach-O
-driver problem later, not a change to this loop.
-
-## 10. Shared emit (`lld/CBC`)
-
-New library, not under `lld/ELF` and not under `llvm/lib/Target/CBC`:
+* **Why a mode of the ELF driver and not a fifth flavour.** The parser that implements `INPUT()`, `GROUP()`, `AS_NEEDED()`, `INCLUDE()`, `SEARCH_DIR()` is `lld/ELF/ScriptParser.cpp`, and the dispatch that treats a file of unknown magic as a script is `LinkerDriver::addFile`. `LinkerScript.h` is not a reusable library (it includes `Config.h`, `InputSection.h`, `Writer.h`; every method takes `lld::elf::Ctx &`). A flavour on the wasm-ld precedent would have to duplicate the script graph or include ELF headers and become ELF lld in all but name. Linux CBC is therefore selected by `--cbc` and runs inside `lld::elf::link`; the process is `ld.lld`.
+* **`lld/CBC` is a static library** (`lldCBC`, linked into the ELF driver), not a flavour and not part of `lld/Common` (which would link the CBC target into COFF and wasm). It does not include `lld/ELF` headers; the API is `CBCLinkRequest` in `lld/include/lld/CBC/CBCLink.h`. Diagnostics go through the Common `ErrorHandler`.
+* **No triple is baked in.** The request carries the triple of the first bitcode module; every module must agree (`error: bitcode triple mismatch`). The CBC target is looked up by name (`TargetRegistry` target `"cbc"`) and **never** from the module triple: the module triple is a host triple (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-android`, `26`), which would select the native backend.
+* **Mach-O / iOS is out of scope.** A Darwin driver would be a separate mode of `ld64.lld` with its own option (`.tbd`/`.dylib` re-exports play the role of `INPUT(-ltinfo)`), the same `CBCLinkRequest`, and its own policy for which dylibs are launcher-provided. No ELF `LinkerScript` is involved and no Mach-O parser on Linux.
+
+### 1.3 Source map
 
 | File | Role |
 |---|---|
-| `lld/CBC/CBCLink.h` | `CBCLinkRequest`, `lld::cbc::link` |
-| `lld/CBC/CBCLink.cpp` | moved `cbc-ld.cpp` body (P1–P13) |
-| `lld/CBC/CMakeLists.txt` | `add_lld_library(lldCBC …)`; LLVM `Linker`, `IRReader`, `BitReader`, `Passes`, `CodeGen`, all CBC-capable targets |
+| `lld/ELF/Options.td`, `Config.h` | `--cbc` and the `--cbc-*` options (§5.1); `ctx.arg.cbc*` |
+| `lld/ELF/Driver.cpp` | classification of inputs (`addFile`, `classifyCBCArchive`, `loadFiles`), `makeCBCRequest`, the per-option loop, the CBC branch of `LinkerDriver::link` (before `compileBitcodeFiles` and `Writer`), `-Map` of the image, the `--no-undefined` data |
+| `lld/ELF/DriverUtils.cpp` | `searchLibraryBaseName`: `.so` before `.a` even with `-Bstatic` in CBC mode |
+| `lld/ELF/CBCOptions.{h,cpp}` | the verdict table (§5.2) |
+| `lld/ELF/VersionScriptMatcher.{h,cpp}` | lld's version-script classifier as a library, `emitVersionScript` (§6) |
+| `lld/ELF/InputFiles.cpp` | dependent libraries (§3.5) |
+| `lld/CBC/CBCLink.cpp` | the emit pipeline (§4) |
+| `lld/CBC/CBCGC.{h,cpp}` | dead-code elimination (§7) |
+| `lld/CBC/CBCPartition.cpp`, `CBCNative.{h,cpp}` | native/bytecode partition, native inputs (`31`, `30`) |
+| `lld/CBC/CBCWrap.cpp`, `lld/Common/DeferredNativeLink.cpp`, `DriverDispatcher.cpp` | wrap, deferred link (§5.3) |
+| `clang/lib/Driver/ToolChains/CBC.cpp` | the link job (§2) |
+| `llvm/lib/Target/CBC/CBCFileWriter.cpp` | image writer, identical-code folding (§9) |
 
-`lld/ELF/CMakeLists.txt` adds `lldCBC` to `LINK_LIBS`. Mach-O CMake does
-the same when that driver exists.
+## 2. The clang driver
 
-`lld::cbc::link` may include LLVM IR / Linker / PassBuilder headers. It
-must not include `lld/ELF/*`. Diagnostics use Common `ErrorHandler`.
+With `-fcbc` the `Linux` toolchain builds `tools::cbc::Linker` (`clang/lib/Driver/ToolChains/CBC.cpp`, `Linker::ConstructJob`) and `getDefaultLinker()` is `ld.lld`. The job is a **short explicit argv**. It does not call `gnutools::Linker::ConstructJob`: that injects `crt1.o`, `crti.o`, `-dynamic-linker`, `-z relro`, `-lc` and libgcc, which are ELF-executable concerns and would trip §3.4. If a later clang change starts injecting GNU flags, drop them in `ConstructJob`; CBC mode does not learn to honour them.
 
-### 10.1 Collect bitcode
+Order of the argv:
 
-* `request.wholeModules[0]` is crt when `--crt` was passed (P2). The ELF
-  driver reads the file; emit does not know `--crt`.
-* Remaining `wholeModules`: positional bitcode, `--whole-archive` members.
-* Lazy archives: either
-  * **Preferred if behavior matches:** ELF `parseFiles` extracts lazy
-    `BitcodeFile`s first; the driver passes only non-lazy buffers and
-    `lazyArchives` is empty; or
-  * **Parity-safe:** pass archive paths in `lazyArchives` and run the
-    existing 64-round loop in `lld/CBC` (owned `StringRef` storage —
-    F-16).
+1. `--cbc` first (so the ELF option parser selects CBC mode), `-shared` if requested, `-o <output>`.
+2. Android only: `--cbc-host-builtins=<NDK libclang_rt.builtins-aarch64-android.a>` (the compiler runtime for natively compiled code, `30`; on glibc the host link finds libgcc itself).
+3. `-Rcbc-native` → `--cbc-native-remarks`, `-Wno-cbc-native-hot` → `--no-cbc-warn-native-hot`, `-fcbc-fallback=` → `--cbc-fallback=`, `-fcbc-mode-list=` → `--cbc-mode-list=` (`31`).
+4. `--crt <prefix>/lib/cbc.<host triple>/crt-cbc.bc` (linked whole, first), `--no-native-validation`, and `-u __emutls_get_address` (emulated TLS calls appear in code generation, after the archive members were chosen).
+5. `-L <prefix>/lib/cbc.<host triple>` (**first**: `-lc++` must find the bitcode `libc++.a` before any host `libc++.so`), `-L …/native` (`libcbc-main.a` for the executable wrap's host link; never `-lcbc-main` on the `--cbc` argv, that would look for bitcode), `-L $CANGJIE_HOME/tools/lib`, `-L $CANGJIE_HOME/runtime/lib/<linux_x86_64_cjnative | linux_aarch64_cjnative | linux_android_aarch64_cjnative>` (the SDK's `libcbcengine.so` wins over a user `-L`), then the user's `-L`, then the toolchain's host paths (`AddFilePathLibArgs`: `/usr/lib`, multiarch, sysroot), so that `-lncurses` finds the host `libncurses.so`. A missing `CANGJIE_HOME` is a driver error.
+6. Linker options that the clang driver owns (rule: an option that has a verdict F/FI/I is forwarded and claimed so that clang does not warn "argument unused"): `-z <kw>` as is, `-rdynamic` as `--export-dynamic`, `-s`, `-u <sym>`. `-Wl,…` and `-Xlinker` values arrive through `AddLinkerInputs` as before.
+7. Inputs (`AddLinkerInputs`), then `-lc++ -lc++abi` (or the `cbc_can_catch_stub.bc` when no C++ standard library is linked), then `<resource-dir>/lib/cbc.<host triple>/libclang_rt.builtins.a`. It does **not** add `-lc -lm -ldl`: those are provided by the host ELF that carries the image (§3.6).
 
-Decision at implementation time: ship whichever matches P3. Document the
-choice in a one-line comment on `lld::cbc::link`.
+Driver rules for options that cannot work:
 
-Do **not** pass DSO / dylib contents into `llvm::Linker`.
-
-### 10.2 Rest of `cbc-ld` `main`
-
-Copy P6–P12 from `cbc-ld.cpp` verbatim. Do not “fix” F-23 (callback
-heuristic, O2-before-check order) in this move.
-
-Set `cbc.aotDeps` from `request.aotDeps`. Set `cbc-whole-program`. Use
-`request.triple` (P7).
-
-Codegen: **construct `CBCTargetMachine` for the CBC backend**, with
-`request.triple` as the module/host triple. `Reloc::Static`,
-`CodeModel::Small`, `addPassesToEmitFile(..., ObjectFile)`.
-
-Do **not** `TargetRegistry::lookupTarget(request.triple)`. Once clang
-emits host triples (`26`), that lookup is X86/AArch64 and would native-
-codegen CBC IR. Look up the registered CBC target by name, or call the
-CBC TM constructor. This is the only emit-side concession to `26`; it
-does not implement `-fcbc` or a module flag.
-
-### 10.3 Where the ELF driver calls it
-
-In `LinkerDriver::link`, after `createFiles` / `parseFiles` have produced
-`ctx.bitcodeFiles` and `ctx.sharedFiles`, and **before**
-`compileBitcodeFiles`:
-
-```
-if (ctx.arg.cbcMode) {
-  if (errCount(ctx))
-    return;
-  CBCLinkRequest req = makeCBCRequest(ctx);
-  lld::cbc::link(req);
-  return;
-}
-```
-
-Do **not** call `addReservedSymbols`, `scanVersionScript`,
-`compileBitcodeFiles`, or `writeResult`.
-
-Empty bitcode (only DSOs): error `no bitcode input`.
-
-### 10.4 ELF config flag
-
-`Ctx` / `Arg` in `lld/ELF/Config.h`:
-
-```
-bool cbcMode = false;
-StringRef cbcCrt;   // --crt
-```
-
-Set in `readConfigs` from `OPT_cbc` / `OPT_crt`. `--cbc` implies
-`skipLinkedOutput`-style control: never reach `Writer`.
-
-## 11. Clang driver
-
-Documented compile/link (`26`):
-
-```
-clang --target=x86_64-unknown-linux-gnu -fcbc -o a.cbc …
-```
-
-which runs `ld.lld --cbc …`. This work does **not** add `-fcbc`, delete
-`Triple::cbc`, or overlay `TargetInfo`. Selecting the linker job (today:
-`CBCToolChain`; `26`: host toolchain + `-fcbc`) can stay as `09` until
-that milestone. The argv below is what lld sees either way.
-
-`clang/lib/Driver/ToolChains/CBC.cpp` `cbc::Linker::ConstructJob` stays a
-**short explicit argv**. It does not call `gnutools::Linker::ConstructJob`
-(that injects `crt1.o`, `crti.o`, `-dynamic-linker`, `-z relro`, `-lc`,
-libgcc). Those are ELF-output concerns and would trip §7.1.
-
-Changes relative to today:
-
-| Today | After |
+| clang option | Behaviour |
 |---|---|
-| program `cbc-ld` | `ld.lld` (via `GetLinkerPath` / `getDefaultLinker`) |
-| | first arg `--cbc` |
-| `--crt crt-cbc.bc` | unchanged |
-| `--no-native-validation` | unchanged |
-| `-L <prefix>/lib/cbc.<host triple>` | **first** `-L` |
-| | then `ToolChain.AddFilePathLibArgs` (host `/usr/lib`, multiarch, sysroot) so `-lncurses` resolves |
-| user inputs via `AddLinkerInputs` | unchanged (`-l`, `.o` bitcode, `.a`) |
-| `-lc++ -lc++abi` or catch stub; builtins `.a` | unchanged |
-| | do **not** add `-lc -lm -ldl` (launcher; P4) |
+| `-static`, `-static-pie` | error `unsupported option` (a CBC product is dynamic: the engine is a shared library) |
+| `-fuse-ld=<x>` | error unless `<x>` is `lld`/`ld.lld` (the CBC link is `ld.lld`) |
+| `-no-pie` | executable: `unsupported option` (the wrap is always PIE); `-pie` is accepted silently. Shared product: both keep clang's "argument unused" warning |
+| `-nostdlib`, `-nodefaultlibs` | no change needed: the driver already leaves out libc++/libc++abi and still adds the crt and the builtins it must have |
+| `-fvisibility=*`, `-ffunction-sections`, `-fdata-sections` | compile options. GC of the native part needs `-ffunction-sections` on the *native* inputs |
 
-`CBCToolChain::getDefaultLinker()`: `"ld.lld"`.
+The remaining unrecognized `ld.lld` flags from `-Wl,` go through the verdict table (§5.2).
 
-Host `-L` paths are why this move is worth doing: without them,
-`searchLibrary` cannot see `libncurses.so`.
+## 3. Resolving inputs (ELF side)
 
-Forward `-L` / `-l` / `-Wl,` as today via `AddLinkerInputs`. Unknown
-`ld.lld` flags from a user `-Wl,-z,relro` will error in ELF option
-parsing; that is acceptable (CBC never passed them). If a later clang
-change starts injecting GNU flags, drop them in `ConstructJob`, do not
-teach CBC mode to honour them.
+### 3.1 Classification
 
-A Darwin linker job, when it exists, is a **different** `ToolChain`
-(syslibroot, `ld64.lld --cbc`, no GNU `AddFilePathLibArgs`). Do not grow
-the Linux `ConstructJob` to cover it. How Darwin selects that job is `26`.
+`LinkerDriver::addFile` branches on `identify_magic`; CBC mode tightens the branches:
 
-## 12. Delete `cbc-ld`
+| Magic / shape | CBC mode |
+|---|---|
+| bitcode | `BitcodeFile`; this is the program. Must carry the `!"CBC"` module flag (else `was not compiled with -fcbc`); without `--cbc`, CBC-flagged bitcode is refused (`CBC bitcode '…' cannot be linked without --cbc`) |
+| archive | members that are bitcode become lazy `BitcodeFile`s; ELF members of such an archive are skipped silently. An archive whose members are all host ELF objects is a **native input** (`classifyCBCArchive`, `30` §3.1) unless a script brought it in (`libc_nonshared.a`: dropped) or it is a system static library reached by `-l` (`libc.a`, …, anything under `--sysroot`: dropped); an archive that mixes bitcode and ELF members is an error |
+| `elf_shared_object` | `SharedFile`: native provider for `aotDeps`; never IR-linked |
+| unknown | linker script (§3.3) |
+| `elf_relocatable` | a positional user `.o` is a **native input** (forwarded to the deferred link in command-line order, `30`); one that a script or `-l` drags in is dropped silently (§3.4) |
+| `--format=binary` | error (`CBC links LLVM bitcode, not binary inputs`) |
 
-Remove the tool. Do not leave a shim, symlink, or `argv[0] == "cbc-ld"`
-hack in `DriverDispatcher.cpp`.
+All bitcode triples must agree; the link does not special-case a particular host.
 
-* Delete `add_llvm_tool(cbc-ld …)` from `llvm/tools/cbc-ld/CMakeLists.txt`
-  (and the `add_llvm_tool_subdirectory(cbc-ld)` line if the directory
-  no longer builds a tool).
-* Keep building and installing `crt-cbc.bc`, `cbc_can_catch_stub.bc`, and
-  the compat headers. That CMake can stay in `llvm/tools/cbc-ld/` as a
-  non-tool target, or move next to the backend; the install layout
-  (`lib/cbc.<host triple>/…`, `include/cbc.<host triple>/…`) is per flavour; see `14-libcxx.md` §13.
-* Clang and any in-tree tests that named `cbc-ld` call `ld.lld --cbc`
-  instead. No compatibility binary.
+### 3.2 Libraries and search order
 
-Two emit implementations must not coexist past the first landing commit
-that calls `lld::cbc::link`.
+`searchLibraryBaseName` tries `libNAME.so` before `libNAME.a` in each search directory, and in CBC mode **`-Bstatic`/`-static` does not disable the `.so` search**: native libraries are always DSOs (or scripts pointing to them). The first `-Bstatic`/`-Bdynamic`/`-static` warns once (`-static/-Bstatic ignored in --cbc mode`). Consequences:
 
-## 13. Linker-script commands: handle / ignore / error
+* the CBC library directory is first on the line, so `-lc++` binds the bitcode `libc++.a` (that directory has no `libc++.so`); do not invert the `.so`/`.a` preference globally;
+* `-lncurses` finds nothing in the CBC directory and binds the host `libncurses.so` (a script, §3.3);
+* `-lm` binds the host `libm.so` (a script naming `libm.so.6`), whose SONAME stem `m` is a launcher library and is omitted from `aotDeps` (§3.6);
+* `-l:libfoo.so.6` searches the file name as given (unchanged);
+* an extra `-L` placed before the CBC directories can make `-lfoo` bind a host DSO although a CBC `.a` exists later on the path (the same footgun as GNU ld).
 
-When `identify_magic` is unknown, the full `readLinkerScriptStmt` runs.
-CBC mode does not need a second parser.
+A `-l` that is not found at all is not an error: its bare name becomes an `aotDeps` token (§3.6), unless the launcher provides it (`c m pthread dl rt gcc gcc_s resolv`).
+
+### 3.3 Linker scripts
+
+On glibc Debian/Ubuntu the libraries C programs pass are scripts:
+
+| User flag | File found | Contents |
+|---|---|---|
+| `-lncurses` | `libncurses.so` | `INPUT(libncurses.so.6 -ltinfo)` |
+| `-lm` | `libm.so` | `OUTPUT_FORMAT(…)` + `GROUP ( libm.so.6 AS_NEEDED ( libmvec.so.1 ) )` |
+| `-lc` | `libc.so` | `GROUP ( libc.so.6 libc_nonshared.a AS_NEEDED ( ld-linux-x86-64.so.2 ) )` |
+
+`dlopen("libncurses.so")` fails on such a file, so the link must expand the script to the real DSOs and record their SONAMEs. ELF lld already does this: `libncurses.so.6` becomes a `SharedFile` with its `DT_SONAME`, `-ltinfo` is resolved through `addLibrary` to `libtinfo.so` (script or DSO) and a second `SharedFile`. CBC mode reuses that path unchanged and then does not write an ELF output; both SONAMEs end up in `aotDeps` (§3.6).
+
+The full `readLinkerScriptStmt` runs; CBC mode has no second parser and no new dialect.
 
 | Command | Action |
 |---|---|
-| `INPUT` | **required** — pull files |
-| `GROUP` | **required** — same, with group id (cycles of `--start-group`) |
-| `AS_NEEDED` | **required** — `isNeeded` for §8.3 |
-| `INCLUDE` | **required** — some `*.so` scripts include others |
-| `SEARCH_DIR` | **required** — add to `searchPaths` |
-| `OUTPUT_FORMAT`, `OUTPUT_ARCH`, `TARGET` | parse and ignore (already ignored or no-op-ish in ELF lld) |
-| `OUTPUT` | only applies if `-o` missing; clang always passes `-o` |
-| `ENTRY`, `EXTERN` | ignore for CBC emit (entry is synthesized in IR) |
-| `SECTIONS`, `MEMORY`, `PHDRS`, `INSERT`, `OVERWRITE_SECTIONS`, `REGION_ALIAS`, `VERSION`, `NOCROSSREFS`, assignments | parse into `ctx.script`; **never evaluated**. Do not error: a DSO script should not contain them, but a user `-T` should not crash the move. |
+| `INPUT`, `GROUP`, `AS_NEEDED`, `INCLUDE`, `SEARCH_DIR` | required: pull files, group ids, `isNeeded` (§3.6), nested scripts, search paths |
+| `OUTPUT_FORMAT`, `OUTPUT_ARCH`, `TARGET`, `OUTPUT` | parsed, ignored (`-o` is always given) |
+| `ENTRY`, `EXTERN` | ignored (the entry is synthesized in IR) |
+| `SECTIONS`, `MEMORY`, `PHDRS`, `INSERT`, `OVERWRITE_SECTIONS`, `REGION_ALIAS`, `VERSION`, `NOCROSSREFS`, assignments | parsed into `ctx.script`, never evaluated; no error |
 
-No new script dialect. If `unknown directive` fires, it is already an
-error.
+`-T`/`--script` as an option is a W verdict (§5.6). Do not add `--oformat=cbc` or guess CBC mode from a `.cbc` output name: `--oformat` already means ELF vs binary and collides with `OUTPUT_FORMAT(elf64-x86-64)` inside DSO scripts, and a mistaken native link with `-o foo.cbc` must not silently change mode.
 
-## 14. File-level change list
+### 3.4 Host relocatable files that scripts drag in
 
-| File | Change |
-|---|---|
-| `lld/CBC/CBCLink.{h,cpp}` **new** | `lld::cbc::link`; moved `cbc-ld.cpp` body |
-| `lld/CBC/CMakeLists.txt` **new** | `lldCBC` library |
-| `lld/CMakeLists.txt` | add `CBC` subdirectory |
-| `lld/ELF/Options.td` | `--cbc`, `--crt=`, `--no-native-validation` |
-| `lld/ELF/Config.h` | `cbcMode`, `cbcCrt` |
-| `lld/ELF/Driver.cpp` | set flags; CBC branches in `addFile`/`loadFiles` (skip ET_REL); `makeCBCRequest` + early return |
-| `lld/ELF/CMakeLists.txt` | `LINK_LIBS lldCBC` |
-| `lld/ELF/ScriptParser.cpp` | none unless `fromScript` is cleaner as a `SaveAndRestore` around `addFile` |
-| `clang/lib/Driver/ToolChains/CBC.cpp` | `ld.lld --cbc`; host `-L` |
-| `clang/lib/Driver/ToolChains/CBC.h` | linker name |
-| `llvm/tools/cbc-ld/cbc-ld.cpp` | **deleted** |
-| `llvm/tools/cbc-ld/CMakeLists.txt` | crt/header install only; no `add_llvm_tool` |
-| `llvm/tools/CMakeLists.txt` | drop `cbc-ld` tool subdirectory if nothing remains to recurse as a tool |
-| `llvm/lib/Target/CBC` | none for P0 |
+`libc_nonshared.a` (from `libc.so`'s `GROUP`) is an archive of **ELF `ET_REL`** objects. A native link needs them; the CBC link must not ingest them. `LinkerDriver::fromScript` (set around `ScriptParser::addFile`/`addLibrary`) and `withLOption` mark such files, and `loadFiles` for `LoadJob::Archive` instantiates only bitcode members in CBC mode (skipping ELF members silently, the opposite polarity of ELF lld's "neither ET_REL nor bitcode" warning). The dynamic linker (`ld-linux-*.so.2`) becomes a `SharedFile` and is not recorded (§3.6).
 
-## 15. Implementation order
+### 3.5 Dependent libraries
 
-Minimize reuse **except** the script/DSO spine. Put emit in `lld/CBC` from
-the first codegen commit so it is not peeled out of ELF later.
+`#pragma comment(lib, "z")` and `.deplibs` sections are honoured: each dependent library goes through `addLibrary` like a command-line `-l` and becomes a bitcode archive, a native stem or a `DT_NEEDED` entry. Exceptions and switches:
 
-| Step | Work | Exit |
+* the host runtime libraries (`cbcIsHostRuntimeLib`: `c m dl pthread rt gcc gcc_s resolv`) are skipped (`InputFiles.cpp`): the toolchain's own `libc++abi.a` carries `#pragma comment(lib, "pthread")`, the wrap satisfies libc/libm/libdl itself, and Android has no libpthread (without the exception the link fails with "unable to find library from dependent library specifier: pthread");
+* `--no-dependent-libraries` turns the mechanism off (the option has verdict I).
+
+### 3.6 `aotDeps`: the native libraries of the product
+
+The engine reads the header field `aotDeps`, a pool string of `:`-separated tokens (`ReadDependencies`, `cbc-engine/src/engine/engine.cpp`). For each token it `dlopen`s the token **as a SONAME** (as is), and if that fails the **platform-decorated stem** (`lib` + token + `.so`/`.dylib`/`.dll`); there is no `.so.N` version guessing. The launcher executable is searched first, so libc, libm and libpthread symbols resolve without being listed. Stem tokens remain accepted so that older `.cbc` files load, but a stem opens a script-named library only when an ELF or symlink of that name exists; a SONAME opens it always, which is why the Linux link writes SONAMEs.
+
+`makeCBCRequest` fills `CBCLinkRequest::aotDeps` (opaque to the emit layer) and `aotDepPaths`:
+
+1. every `SharedFile` of `ctx.sharedFiles` that **`isNeeded`** (library under `AS_NEEDED` that nothing used stays out: no `libmvec` from `libm.so`), in first-seen (INPUT) order, deduplicated by SONAME;
+2. the token is the `DT_SONAME` (the file's basename if empty), recorded **verbatim** (`libSDL2-2.0.so.0`, `libLLVM.so.21.1`, `libtinfo.so.6`);
+3. a classifier derives a stem only to filter: strip a leading `lib`, strip `.so` and trailing `.<digits>` components; a name that does not match `lib*.so[.N]*` (the dynamic linker, any non-`lib*` DSO) is not recorded, and neither is a stem in the launcher set `c m pthread dl rt gcc gcc_s resolv`;
+4. then the unresolved `-l` stems (`cbcNativeStems`), with an empty path.
+
+`-lncurses` therefore yields `libncurses.so.6:libtinfo.so.6`; bitcode `-l` archives never appear. The tokens are joined with `:` into the named metadata `cbc.aotDeps` of the composite module and written by `CBCAsmPrinter` as the header string; an empty list omits the metadata (header `aotDeps = -1`). `aotDepPaths` holds, per token, the path of the shared library it came from: the **deferred link names the file** (`appendAotDeps`: path if known, else `-l:<soname>` for `lib*.so*` names, else `-l <stem>`), because a library's SONAME need not be its file name (`libsa.so` with `DT_SONAME libsa_t.so.7`); `DT_NEEDED` of the product records the SONAME.
+
+The soname of an input CBC library matters downstream: a CBC library that is linked into another CBC product must have the soname its consumers record (§5.5.1).
+
+## 4. The emit pipeline (`lld/CBC`)
+
+### 4.1 Request and result
+
+`lld::cbc::linkToMemory(const CBCLinkRequest &, CBCLinkResult &)` is the entry (`lld/include/lld/CBC/CBCLink.h`). The ELF driver fills the request in the CBC branch of `LinkerDriver::link`, after `createFiles`/`parseFiles` and **before** `compileBitcodeFiles`; `addReservedSymbols`, `scanVersionScript`, ELF LTO, `Writer`, ICF, thunks, `MarkLive` and `MapFile` never run on this path. Request fields: the whole modules (the crt first, then positional and `--whole-archive` bitcode), the bitcode archives for lazy extraction, `aotDeps` / `aotDepPaths`, the native inputs (`30`), the mode lists (`31` §2.3), and the option-derived fields named in the sections below (`isLocalByVersionScript`, `deferredVersionScript`, `deferredArgs`, `excludeLibs`, `isDynamicListed`, `wrapNames`, `defsyms`, `isKnownExternal`, `gcSections`/`gcRoots`/`printGcSections`, `internalize`/`internalizePreserve`, `icf`, `shortNames`, `forceBti`, and the native-part switches). The result carries the image bytes, the export list (stub candidates, index 0 is `__cbc_lib_start`), the native symbols and the product's native symbol table (`34`), the generated native objects, the ordered native inputs for the deferred link, the version script text, the forwarded options and the data for `-Map`.
+
+### 4.2 Pipeline
+
+| Step | What | Notes |
 |---|---|---|
-| **S0** | ELF `--cbc` flag, `cbcMode`, early return that errors “unimplemented” | driver parses |
-| **S1** | `lld::cbc::link` = moved `cbc-ld.cpp` using **command-line bitcode only** (ignore DSOs). ELF driver forwards those buffers. Clang → `ld.lld --cbc`. Delete the `cbc-ld` binary. Existing CBC programs still link | **parity** |
-| **S2** | ELF `addFile`/`loadFiles` policy §7; request filled from `ctx.bitcodeFiles` | still green |
-| **S3** | `aotDeps` from needed `SharedFile` SONAMEs §8; clang adds host `-L` | `-lncurses` records both SONAMEs |
-| **S4** | Archive lazy choice (§10.1); drop a duplicate loop if ELF extraction matches | one extraction path |
+| 1 | Parse and IR-link every whole module (`llvm::Linker::linkInModule`) | each module must carry the CBC flag and the common triple; per module before it is linked: the mode list is applied (`31`), `hideDefinitions` for `--exclude-libs` (§5.5.2), `applyWrap` for `--wrap` (§5.5.7) |
+| 2 | Lazy bitcode archives (§4.3) | members are extracted into the same composite |
+| 3 | `-u` symbols that no CBC code defines are remembered for the deferred link (§5.5.6); `--defsym` naming a CBC definition is an error | |
+| 4 | Version script: hide the definitions it makes local (§6) | |
+| 5 | Warn for `__start_<x>` / `__stop_<x>` declarations in use (`-Wcbc-section-ignored`, §7) | a CBC image has no sections |
+| 6 | Collect what native inputs reference and define (`collectNativeUndefs`), then `--gc-sections` (§7), then internalization (§8) | in that order |
+| 7 | `-Bsymbolic` with `--dynamic-list`: warn for a listed CBC definition (§5.5.3) | |
+| 8 | **Native C++ check**: a used declaration whose name starts with `_Z` is `error: native C++ symbol '…' is not supported on CBC`, all of them reported | before the optimizer runs, so without `--gc-sections` a `_Z` declaration that only dead code uses still fails the link; GC removes unused declarations first |
+| 9 | Level 2: `cbcClassifyModule` (functions CBC cannot represent become native; skipped with `--cbc-fallback=error`, where the construct is named by `CBCRejectUnsupportedIR`), then level 1: `partitionComposite` splits the natively compiled functions off before any optimization, so nothing is inlined across the boundary; the native module is compiled to a temporary object (`32`, `31`) | the names the native object defines and CBC declares (module-level assembly) join `nativeSymbols` |
+| 10 | `analyzeNativeInputs` (`30` §4): symbol flow between CBC code and native inputs; BTI marking (`stubsNeedBti`, `43`) | |
+| 11 | `--no-undefined` / `-z defs` check (§5.5.7) | |
+| 12 | Module flags `cbc-whole-program`, `cbc-wrap` (all products are wraps), `cbc-short-names`, `cbc-icf`; `cbc.aotDeps` metadata (§3.6); `nounwind` is removed from `__cbc_raise`, `__cbc_nullcheck`, `_Unwind_RaiseException`, `_Unwind_Resume`, `_Unwind_Resume_or_Rethrow` and their call sites (the crt is C, clang marks it `nounwind`, and a C++ `throw` must stay may-unwind or the landing pad is deleted) | |
+| 13 | CBC `TargetMachine` (`Reloc::Static`, `CodeModel::Small`, emulated TLS: `thread_local` is `__emutls_get_address`, a CBC image has no TLS segment), data layout from it | built **before** the optimizer so that `TargetIRAnalysis` sees CBC TTI (no vector registers) |
+| 14 | `PassBuilder::buildPerModuleDefaultPipeline` at O2 (§4.5) | not `lto::LTO`; the CBC target's pass-builder callbacks append the whole-program passes of `07` at the end |
+| 15 | Mark declarations resolved against the product's native part with `cbc-native-slot` (native inputs, `__cbc_nat.*`, `__cbc_shared.*`); the backend numbers the ones still in use (`CBCNativeTable`) | |
+| 16 | `pthread_atfork` is rejected (fork handlers are not attached to the N2C stubs) | the other libc names that the older link rejected (`qsort`, `pthread_create`, …) are legal: callbacks go through N2C stubs (`25`) |
+| 17 | Code generation to an in-memory object: `addPassesToEmitFile(ObjectFile)`; the CBC object format is the `.cbc` image (`05` §4). Exports, `hasMain` and the image map come back from the target machine | `main` is renamed `__cbc_main` by `SynthesizeEntry` in the emit pipeline |
 
-S1 is the “do not rewrite the linker” step. S3 is the reason for the move.
-Do not start S3 by refactoring LTO.
+### 4.3 Bitcode collection and lazy archives
 
-Estimated effort, one engineer who already knows this tree:
+* Positional bitcode, `--whole-archive` members and the crt are linked whole; the crt is first (the ELF driver adds `--crt` through `addFile`, the emit layer does not know the flag).
+* **Lazy archives** use a hand-written loop in `lld/CBC` (`Archive` API, not ELF lazy `BitcodeFile`s): collect the used names that are `isDeclarationForLinker` (an `available_externally` function still needs a real definition), extract the members that define them (`Archive::findSym`), link them, repeat until no progress (at most 64 rounds, then `archive extraction did not converge`). Because it runs on IR names, the members extracted after code generation introduces calls (emutls, libcalls) are exactly why the driver passes `-u __emutls_get_address`. Do not change these semantics to ELF's lazy-symbol rule without a side-by-side link of the test suites. The loop uses owned strings: `linkInModule` can erase declarations and invalidate `StringRef`s into the composite.
+* DSO contents never enter `llvm::Linker`.
+* Empty bitcode input (only DSOs) is `error: no bitcode input`.
 
-* S0–S1: ~2–3 days
-* S2–S3: ~3–5 days (scripts, SONAMEs, clang `-L`)
-* S4: ~1 day
+### 4.4 Checks, and why link-time validation matters
 
-Call it **~2 weeks**, not the 5–9 engineer-weeks of a wasm-style flavor.
+The engine resolves references lazily, when a method is first prepared, and treats any failure as fatal for the process: a misspelled native symbol in a rarely executed function would crash the program long after start-up. The link therefore front-loads what it can:
 
-## 16. Follow-ups (not this design)
+* module flag, triple and native C++ checks above; unsupported constructs (`CBCRejectUnsupportedIR`);
+* `--no-undefined` / `-z defs`: every used declaration that no CBC code, native input, shared library of the link or host library defines is `error: CBC: undefined symbol: <name>` (§5.5.7); without the option an unknown name is left to the engine's `dlsym` at run time. `--no-native-validation` (which the driver passes) is accepted and ignored, and the dynamic-symbol walk of a general native validation against `aotDeps` libraries is not done by default;
+* the structural rules the engine does not verify (signature terms match definitions, liveness entries for all state points, exception-region bounds are boundaries, every `RECORD` typed slot has a flat size, every `ld.fnptr` names a CBC method or a native symbol, and the per-method limits of `01` §12 / `06` §12) belong to the backend and the image writer (`06`, `03`; engine-side counterpart: `cbc_verification.md` of the engine repository) (not re-verified here). Untyped-slot stores at index 512 and above are valid with E1.
 
-* Native ELF/Mach-O **shared libraries** with the `.cbc` embedded, `@C`-style
-  N2C stubs, in-process wrap for `-shared`, and launcher `dlopen` of that
-  DSO: `25-cbc-native-libraries.md`. That document is authoritative over
-  this file’s “CBC mode never runs `Writer`” for the wrap product only.
-* Host triple + `-fcbc`, `long double` policy, `__attribute__((cbc_native))`:
-  `26-cbc-as-native-flavor.md`. **Out of this work.** The only `26`
-  constraint here is §10.2 (do not look up the TargetMachine from the
-  module triple).
-* Mach-O `--cbc`: `ld64.lld` mode, TBD/dylib/re-exports, Darwin driver
-  hook, `LINK_LIBS lldCBC`. Same `CBCLinkRequest`. The wrap in `25` needs
-  this for Darwin inputs; the wrap IR itself is flavor-neutral.
-* Replace `llvm::Linker` + fixed O2 with `lto::LTO` (`10` §2.2 steps 3–5):
-  internalization except entry, `getRuntimeLibcallSymbols`. Behavior
-  change; gate it on tests, not on the move.
-* Native dynsym validation using `SharedFile` (flip the default of
-  `--no-native-validation`).
-* `--Map`, `--cbc-split`, `--cbc-emit-asm` from `10` §2.3.
-* `CBCNativeCallLegalizer` instead of the P10/P11 heuristics (`07` §6).
-* Phase 2 / D1: still a different project; it would start using more of
-  ELF (relocs, COMDAT) but still not `Writer`’s PT_LOAD path.
+### 4.5 Whole-program optimization and `-mllvm` knobs
 
-## 17. Risks
+The optimizer is the stock per-module default pipeline on the merged module, O2 by default. lld's `-mllvm <opt>` / `-mllvm=<opt>` (clang: `-Wl,-mllvm=<opt>`) reaches LLVM `cl::opt`s in the link process; the table lists the ones that exist (all `cl::Hidden`; the effect of the first three on size is measured in `39` §10).
 
-| Risk | Mitigation |
+| Option | Default | Meaning |
+|---|---|---|
+| `-cbc-opt-level=<1\|2\|3>` | 2 | optimization level of the whole-program pipeline (`OptimizationLevel::O1/O2/O3`) |
+| `-cbc-merge-functions` | off | run LLVM `MergeFunctions` in the pipeline (`PipelineTuningOptions::MergeFunctions`). It changes function address identity |
+| `-cbc-save-module=<file>` | off | write the merged module after the pipeline and before CBC code generation as textual IR |
+| `-inline-threshold=<n>`, `-inline-instr-cost=<n>` (stock LLVM) | LLVM's | inliner settings; the whole-program link inlines more than native ThinLTO (`39` §10) |
+| `-cbc-mov-zero-reg` | on | `mov d, 0` as a move from the zero register (2 bytes instead of 3) |
+| `-cbc-fold-constants` | on | one copy in the data image for local or hidden `unnamed_addr` constants with identical initializers |
+| `-cbc-image-chain` | on | fix up the data image's pointers by walking a chain through their slots instead of storing every function address from code (`44`) |
+| `-cbc-init-group-targets` | off | order the stores of `__cbc_image_init` by target function so that one `ld.fnptr` serves every slot with the same function |
+| `-cbc-ret-no-fill` | on | do not zero the result registers that carry nothing before a return (`RET` names the registers it returns) |
+| `-cbc-name-operand-bytes=<3\|4\|5>` | 0 | width of the callee-name operand of `call.c` / `ld.fnptr`; 0 picks the narrowest width that fits the image |
+| `-cbc-print-globals=<file>`, `-cbc-print-instructions=<file>`, `-cbc-print-opcode-stats=<file>` | off | dumps for the size reviews (`39` Appendix A) |
+
+`-mllvm` itself has verdict N (it is not forwarded to the deferred link, §5.2); a knob applies to the CBC link only.
+
+## 5. Options
+
+### 5.1 CBC-specific options of `ld.lld --cbc`
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--cbc` | — | CBC mode. Must come first on the clang-built line; `--crt` and `--no-native-validation` without it are errors |
+| `--crt=<file>` | — | bitcode runtime, linked whole, first |
+| `--no-native-validation` | accepted, ignored | kept because the driver passes it (§4.4) |
+| `-shared` / none | executable | the product kind (§1.1) |
+| `--cbc-host-only` | off | shared products: do not embed the image (`25`) |
+| `--cbc-emit=<file>` | off | also write the image to `<file>` |
+| `--cbc-mode-list=<file>` (repeatable) | none | assign native / bytecode / auto mode to functions (`31` §2.3) |
+| `--cbc-fallback=native\|error` | `native` | functions CBC cannot represent: compile natively, or reject (`32`) |
+| `--cbc-native-clone=none\|internal` | `internal` | clone internal callees of native functions into the native part (`31`) |
+| `--cbc-host-builtins=<archive>` | host clang's, searched next to `ld.lld` | compiler-rt builtins linked with natively compiled code |
+| `--cbc-print-partition`, `--cbc-native-remarks`, `--no-cbc-warn-native-hot` | off / off / warn | diagnostics of the partition (`31`) |
+| `--cbc-short-names` | off | local methods get short tokens as names in the image; exported names are kept (`40`) |
+| `--cbc-internalize` / `--no-cbc-internalize` | on | §8 |
+| `--cbc-print-exports`, `--cbc-print-natives`, `--cbc-print-deferred-link` | off | print the stub candidates (`cbc-export: <name> default|hidden [address-taken]`), the native symbol table (`34`), the argv of the deferred link |
+| `--cbc-save-native=<prefix>` | off | write the native part as `<prefix>.ll` and `<prefix>.o` |
+| `--cbc-check-options` | — | list the lld options that have no verdict (§5.2); a lit test requires the list to be empty |
+
+The `--cbc-*`, `lto*`, `thinlto*`, `plugin*`, `opt-remarks*` and `bp-*` families are silent in the verdict table. `--gc-sections`, `--icf=`, `-Map`, `--version-script` and the rest are the ordinary lld options with the meanings of §5.5–§9.
+
+### 5.2 One verdict per option
+
+Every option of `lld/ELF/Options.td` has a verdict in CBC mode, in one table (`lld/ELF/CBCOptions.cpp`). An option that is not listed is a warning, so **no option is silently dropped** unless its verdict is N, and `--cbc-check-options` plus `cbc-options.ll` fail when a new lld option has none.
+
+| Verdict | Meaning | Diagnostic |
+|---|---|---|
+| **F** forward | passed unchanged to the deferred native link | none |
+| **I** image | consumed by the CBC link (a request field) | none |
+| **B** both | consumed by the CBC link and forwarded | none |
+| **N** not applicable | no meaning for a CBC product (other targets, ELF LTO, tooling) | silent |
+| **W** unsupported, warn | has a meaning we do not provide | `warning: --cbc: <opt> is not supported (<reason>)` |
+| **X** unsupported, error | the product would be wrong | `error: --cbc: <opt> cannot be used (<reason>)` |
+
+`--fatal-warnings` turns W into errors. The verdicts are per option in `CBCOptions.cpp`; the driver loop makes two special cases: `-soname` for an executable warns (`has no meaning for an executable`), `-z delete` is not forwarded (the host ELF must stay loaded; warning).
+
+### 5.3 Forwarding and the deferred link
+
+The driver walks `args` once, in order. For every `Arg` with verdict F or B it renders the original spelling (`arg->render`) into `CBCLinkRequest::deferredArgs`; rebuilding options from the ~100 `ctx.arg` fields would be lossy (`-z` values, `-Bsymbolic*` kinds, `--build-id=` styles). The canonical spellings are those of `render` (`--soname libx.so.1`, `--strip-all`, `--build-id=sha1`).
+
+The wrap assembles the deferred command line by hand:
+
+| Part | Source |
 |---|---|
-| ELF lazy archives pull different members than the 64-round loop | S1 keeps the loop in `lld/CBC`; S4 only switches if behavior matches |
-| Host `-L` makes `-lfoo` bind a DSO when a CBC `.a` existed later on the path | CBC `-L` is first (§9); extra `-L` before CBC dirs is the same footgun as GNU ld |
-| `GROUP(libc_nonshared.a)` errors | §7.1 skip ET_REL from scripts |
-| Launcher-omit stem mis-parses an unusual SONAME (`libfoo.so.1.2.3`, `ld-linux-*`) | §8.2 classifier strips `.so` + trailing numeric components; drop non-`lib*` names |
-| Old stem-only `.cbc` + scripted `libfoo.so` | Expected: fails until re-linked; new links write SONAMEs. Stem path still helps when `libfoo.so` is ELF/symlink |
-| Emit accidentally takes `elf::Ctx` | `CBCLinkRequest` is the API; ELF includes `lld/CBC`, not the reverse |
-| Accidental ELF output | `--cbc` returns before `Writer`; output starts with `CBC\x01`, not `\x7fELF` |
+| `-shared` (or `clang -pie` plus `-rdynamic` / explicit `--export-dynamic-symbol=__cbc_host`, `…=__cbc_lib_start`), `-o`, the wrap object | fixed |
+| the forwarded options (`deferredArgs`), then `-u <sym>` for the `-u` symbols no CBC code defines | §5.3, §5.5.6 |
+| `--version-script=<generated>`, `--undefined-version` | when the user gave a script (§6) |
+| generated native objects, then native inputs and archives in their original order with `--whole-archive` markers (`nativeForward`) | `30` |
+| `-L <dir>` | the search paths of the CBC link |
+| `-z nodelete --no-as-needed -lcbcengine -lm -ldl`, then the `aotDeps` (§3.6), then `-lc`, then the host builtins when native code exists | the wrap's own requirements |
 
-## 18. Summary
+Properties of the mechanism:
 
-Linux CBC linking is a **mode of ELF lld** because that is where `INPUT()`
-lives, not because CBC wants an ELF executable. The **emit pipeline**
-(`llvm::Linker` + O2 + CBC codegen) lives in **`lld/CBC`**, a library both
-the ELF driver (now) and a Mach-O driver (later, out of scope) can call
-with opaque native-library tokens. Delete **`cbc-ld`**. Teach clang to
-pass **host `-L`** and **`--cbc`**. Derive Linux `aotDeps` from **needed
-`SharedFile` SONAMEs**, so `libncurses.so` as `INPUT(libncurses.so.6
--ltinfo)` becomes `libncurses.so.6:libtinfo.so.6`. The engine `dlopen`s
-each token as a SONAME first, then as a stem — no `.so.N` guessing.
+* The forwarded options come **after** the wrap object and **before** the wrap's own tail, so the wrap's requirements come last and win where options are order-dependent (`--no-as-needed`; `-z nodelete` is idempotent). For the executable wrap every token is passed as `-Xlinker <token>`.
+* Everything forwarded is position-insensitive. Position-sensitive options (`--whole-archive`, `-l`, archives, `-Bstatic`/`-Bdynamic`, `--as-needed`) stay in the wrap's own ordering (verdict N or I).
+* Never forwarded verbatim: `-o`, `--cbc*`, `-shared`/`-pie`, `--version-script` (regenerated), `-u` (§5.5.6), input files, `-l`/`-L`.
+* `-lc` is always linked: the wrap calls `abort` and `dprintf` on a failed engine load, and without libc the NDK's default `--no-undefined` fails.
+* The product has `libcbcengine.so`, `libm`, `libdl` in `DT_NEEDED` and `NODELETE` that a native build of the same sources does not; the differential test filters them (§10).
+* `--cbc-print-deferred-link` prints the argv (`cbc-deferred-link: ld.lld -shared …`); lit tests check forwarding through it because the engine libraries are not available to them.
+
+### 5.4 What a forwarded option may not break
+
+| User option | Conflict | Resolution |
+|---|---|---|
+| `-z lazy` / `-z now`, `-z relro`, `-z norelro`, `-z separate-code`, `-z max-page-size` | none: the descriptor and the trampoline table are not written at run time (`__cbc_exported_handles` is `.bss`) | forward |
+| `-z nodelete` / `-z delete` | the table must never be unmapped | the wrap's `-z nodelete` is last; `-z delete` warns and is not forwarded |
+| `--as-needed` | would drop `libcbcengine.so` if the ELF references nothing from it | verdict N: the wrap's `--no-as-needed` is first-class |
+| `--no-undefined` / `-z defs` | the native part's undefined symbols: this is the check that is wanted | forward (and §5.5.7) |
+| `--gc-sections` | roots are `__cbc_host`, `__cbc_lib_start`, `.init_array`; the table and trampolines hang off them | forward; the whole suite passes with it on every link (§10) |
+| `-s` / `--strip-all` | the engine finds `__cbc_host` through `.dynsym`, which is not stripped | forward |
+| `--icf=all` | trampoline entries are in one section (`.cbc.tramp`), so they are not merged; function-pointer identity of native inputs is the user's concern | forward (§9) |
+
+### 5.5 The options one by one
+
+Where an option can act: in the **image** (IR level: definitions, visibility, roots, which libraries are bitcode), in the **native link** (the wrap object, the partition's native part, native inputs, stubs, `DT_NEEDED`, ELF headers) or at **run time** (how a CBC call finds its callee). Two properties of CBC code decide many answers:
+
+1. **CBC to CBC calls are always symbolic.** `ResolveCSymbol` (engine `isa_rewriter.cpp`) looks a name up in the image first; another library's same-named function can never interpose it. An image behaves as if linked with `-Bsymbolic` for its own definitions: `-Bno-symbolic`, or a dynamic list asking for interposition of a CBC function, cannot be honoured.
+2. **A CBC function's export is a stub.** A default-visibility CBC definition gets an ELF stub in the wrap; everything the native link does to symbols (`--exclude-libs`, versioning, `-z nodelete`) applies to the stub. The *decision* what is exported is made in the CBC link, by IR visibility (§6 hides what a version script makes local).
+
+#### 5.5.1 `-soname`
+
+Forward (`--soname`), shared products only (an executable warns). The image has none: the engine names the image by the path of the host ELF. It matters because `makeCBCRequest` records an input shared library's soname as `DT_NEEDED` (§3.6), so a CBC library linked into another CBC product must have the soname its consumers expect (versioned `libfoo.so.1` libraries on Linux and Android). Tests: `soname` in `flags_diff.sh`, `soname-chain` in `flags.sh`.
+
+#### 5.5.2 `--exclude-libs`
+
+lld gives the symbols of the named archives (or `ALL`) that the output would export `STV_HIDDEN`. Verdict B: native archives get the forwarded option in the deferred link; for **bitcode archives** the CBC link knows which archive a member comes from because it links the member itself, and `hideDefinitions` gives every external definition with default visibility `hidden` before `linkInModule` (skipping `llvm.*` and `__cbc*`; whole-archive members use `BitcodeFile::archiveName`). Matching is lld's: `ALL` or the archive's file name. It composes with the version-script step (hidden stays hidden). Tests: `exclude-libs-*` in `flags.sh`.
+
+#### 5.5.3 `-Bsymbolic`, `-Bsymbolic-functions`, `-Bsymbolic-non-weak(-functions)`, `-Bno-symbolic`
+
+Forward all five: they change the relocations of the native part and of the native table entries (with `-Bsymbolic` a table entry for a default-visibility native symbol is `R_*_RELATIVE` instead of a preemptible `R_*_64`, so another library's same-named symbol cannot hijack it; this is the remedy for the interposition caveat of `34`). `-Bsymbolic` as the default for table entries was rejected: it changes the native part's semantics for everyone. The image needs nothing (property 1). `-Bsymbolic` combined with a `--dynamic-list` entry that names a CBC definition warns (`'<f>' is listed in --dynamic-list but a CBC definition is always bound symbolically; it cannot be interposed`). Unchanged: `isHostAbiInterposer` (replaceable `operator new/delete`, the Itanium EH ABI and `__emutls_get_address` stubs are hidden on purpose so that the ELF does not interpose libc++/libstdc++ names). Test: `bsymbolic-table-entry`, `bsymbolic-dynamic-list-warning`.
+
+#### 5.5.4 `--dynamic-list`, `--export-dynamic-symbol(-list)`, `--export-dynamic` / `-rdynamic`
+
+lld's semantics: a dynamic list names the symbols that are interposable (with `-Bsymbolic`) and exported from an executable; it never makes a hidden or version-script-local symbol visible (the version script wins). `--export-dynamic-symbol=<glob>` is the same list with one entry.
+
+* Native link: the three list options are forwarded.
+* Image: a CBC definition that matches the list is a **root** of dead-code elimination and is never internalized; matching uses `VersionScriptMatcher` over `ctx.arg.dynamicList` (`isDynamicListed`). It does not change IR visibility.
+* `--export-dynamic` / `-rdynamic` (verdict I, `request.exportDynamic`): the **executable wrap passes `-rdynamic` only with it**; otherwise it exports exactly `__cbc_host` and `__cbc_lib_start` (the engine resolves both with `dlsym` in an executable) plus the forwarded dynamic list. Safe because every symbol that CBC reaches **by name** from the product itself goes through the native table (`34`): partition natives with plain names (`cbc-native-slot`) and symbols defined by the native part and declared by CBC (module-level assembly, read from the compiled native object); only libc, libm and other libraries are looked up by name. Tests that `dlsym` a symbol of an executable pass `-Wl,--export-dynamic` (`l1_alias_exported.cpp`).
+* Test: `dynlist`.
+
+#### 5.5.5 Output-file properties
+
+Forwarded, with no image-level meaning: `-soname`, `-rpath`, `--enable-new-dtags`/`--disable-new-dtags`, `-z relro|norelro|now|lazy|noexecstack|execstack|text|notext|max-page-size=|common-page-size=|separate-code|force-bti|pac-plt|keep-text-section-prefix|origin`, `--build-id[=style]`, `--hash-style=`, `-s`/`--strip-all`, `-S`/`--strip-debug`, `--compress-debug-sections=`, `--pack-dyn-relocs=` (`none|android|relr|android+relr`; applies to the relocations of the host ELF: the wrap table, stubs and native part; the NDK link line uses `relr`, the engine port `android`, `39`), `--use-android-relr-tags`, `--rosegment`, `--relax`, `-Map`, `--print-map`, `--trace*`, `--warn-*`, `--fatal-warnings`, `--sysroot`, `-rpath-link`, `--undefined-version`/`--no-undefined-version`, `--init`/`--fini`, `--gdb-index`, `--retain-symbols-file`, `--discard-*`, `--no-gnu-unique`, and the rest of the F rows of `CBCOptions.cpp`. `-z force-bti` is also consumed by the CBC link (`forceBti`): the product is BTI-guarded whatever its inputs say, so the trampolines keep `bti c` (`43`; the BTI warning of the native-input analysis tells the user to pass it).
+
+`-Map=<file>`: the map of the native link is the deferred link's (the CBC image is one object in it). The CBC link also writes `<file>.cbc`: image size, data image, native-table entries, the `# icf:` line (§9), and every method with its code bytes, largest first (demangled in a comment; short-name tokens after `=`). The sizes come from the AsmPrinter through the target machine (`CBCImageMap`).
+
+#### 5.5.6 `--gc-sections`, `--icf`, `-u`
+
+* `--gc-sections` is B: the CBC link collects the image (§7); the deferred link collects the native part (native inputs compiled with `-ffunction-sections`, the partition's natives). Roots there: `__cbc_host` / `__cbc_lib_start` (the version-script extras), `.init_array`, everything the table references. `--no-gc-sections` is B too.
+* `--icf=all|safe` is B (§9); `--icf=none` is forwarded.
+* `-u <sym>` (clang `-u`, or `-Wl,-u,<sym>`): an image root (§7) and never internalized. It is forwarded to the deferred link only if **no bitcode defines it** (`forwardUndefined`): clang's `-u __emutls_get_address` names a symbol that only the image defines, and forwarding it would make the native link demand it.
+
+#### 5.5.7 Undefined symbols, `--wrap`, `--defsym`
+
+* `--no-undefined`, `-z defs`, `--allow-shlib-undefined`, `--unresolved-symbols`, `--warn-unresolved-symbols`: forwarded to the deferred link (an undefined symbol of the native part is a link error instead of a `dlopen` failure; needs all libraries on the line, true for the NDK) **and** checked in the CBC link. `Driver.cpp` reads the dynamic symbols of the host libraries (`c m dl pthread rt gcc_s resolv cbcengine`, found in the search paths; glibc's `libc.so` script is followed to the files it names) and the symbols of the link's shared libraries; `CBCLink.cpp` reports every used declaration that nothing defines. `--warn-unresolved-symbols` makes it a warning; `--unresolved-symbols=ignore-all` and `-z undefs` switch it off; if libc or libcbcengine is not found the check is skipped with a warning. Limits: it trusts the host libraries found at link time (a symbol that exists only on an older device is not noticed), and a symbol that only the Cangjie runtime or the application provides must be given on the link line or the check switched off. Tests: `no-undefined-*` in `flags.sh`.
+* `--wrap=<sym>` (B): `applyWrap` renames, per module before it is linked, an undefined `sym` to `__wrap_sym` and `__real_sym` to `sym` (as lld does for undefined references; a module that defines `sym` keeps its direct references); the native objects' undefined symbols are mapped the same way before the native-input analysis. A symbol used on both sides applies to both. Data symbols work the same (`wrap-data-symbol`).
+* `--defsym` is B; one naming a CBC definition on either side is an error (native references would bind to the stub, CBC calls to the original).
+
+### 5.6 Not applicable, unsupported, refused
+
+| Verdict | Options | Why |
+|---|---|---|
+| N (silent) | `--be8`, `--fix-cortex-*`, `--toc-optimize`, `--power10-stubs`, `--mips-got-size`, `--cmse-implib`, `--target1/2`, `-EB/-EL`, `--merge-exidx-entries`, … | other architectures |
+| N (silent) | `--lto-*`, `--thinlto-*`, `--plugin*`, `--opt-remarks-*`, `--load-pass-plugin`, `--save-temps`, `-mllvm`, `-O`, `--threads`, `--color-diagnostics`, `--reproduce`, `--verbose`, `--version`, … | the CBC link does not use ELF LTO; tooling of the CBC link itself |
+| N (silent) | `--as-needed`, `--no-as-needed`, `-Bdynamic`, `-Bstatic`, `-push-state`, `-pop-state`, `-pie`, `-no-pie` | the wrap controls them |
+| W | `--emit-relocs`, `--orphan-handling`, `--section-start`, `-Ttext/-Tdata/-Tbss`, `--image-base`, `-T`/`--script`, `--sort-section`, `--oformat`, `--format`, `-n/-N`, `--just-symbols`, `--unique`, `--nostdlib`, `-e`/`--entry`, `--dynamic-linker`, `--undefined-glob`, `--start-lib`/`--end-lib` | no meaning in a CBC image; for the native part they would break the wrap (the entry of a CBC product is its image start function) |
+| X | `-r`/`--relocatable` | no CBC relocatable output |
+
+`-static` is rejected by clang (§2); `ld.lld --cbc -static` warns once and is ignored (§3.2).
+
+## 6. Version scripts
+
+`--version-script` (verdict I) has two effects: it decides which CBC definitions the product exports, and it governs the native part.
+
+**The answer is lld's own.** `lld/ELF/VersionScriptMatcher.{h,cpp}` factors the classifier out of `SymbolTable::scanVersionScript`: `VersionScriptMatcher::classify(mangledName)` returns `VER_NDX_LOCAL`, `VER_NDX_GLOBAL` or a named version id. It owns the exact-name map (keyed by mangled name, and by demangled name for `extern "C++"`) and the ordered wildcard list built by `buildVersionWildcards`, the same builder `scanVersionScript` uses, so there is one implementation: exact patterns first (local and non-local), then wildcards in reverse definition order with `*` lowest, first match wins, `extern "C++"` patterns matched on `demangleForVersion(name)` and naming one signature. Demangling happens only when an `extern "C++"` exact pattern exists.
+
+The driver builds the matcher when `ctx.arg.versionDefinitions` has patterns and hands the CBC link a predicate (`isLocalByVersionScript`). The CBC link makes every non-local definition with default visibility that the predicate calls local `hidden` (exempt: `__cbc*`, `llvm.*`), before GC and internalization, so hidden definitions are not roots and a hidden stub is neither exported nor bound by system libraries. This is the guard against over-export (system libraries binding to our symbols). The matching rules differ from a naive implementation in these ways, each of which a differential test pins:
+
+| Script | lld exports | A naive matcher |
+|---|---|---|
+| `{ global: foo*; local: foobar; *; }` | `foo_a foo_b` (an exact `local:` beats a wildcard `global:`) | also `foobar` |
+| `{ local: bar; }` | everything except `bar` | everything |
+| `V1 { global: foo_a; local: *; }; V2 { global: baz_*; } V1;` | `foo_a baz_x baz_y` (named nodes count) | everything |
+| `{ global: foo_?; local: foo*; bar; }` | `foo_a foo_b` + the non-`foo*` names | extra `bar foobar` |
+
+**The native part gets the script too.** `emitVersionScript` writes the parsed script back as text with the same structure (anonymous or named nodes, `local:` per node, `extern "C++"` blocks, exact names quoted) and adds `__cbc_host` and `__cbc_lib_start` to the first global list (the engine finds both with `dlsym`). The wrap writes it to a temporary file and passes `--version-script=` and `--undefined-version` to the deferred link, so it governs the native inputs' symbols, the partition's natives and the stubs, and the product has the `.gnu.version_d` entries of named nodes. In the `extern "C++"` syntax a name is a quoted string: `extern "C++" { "ns::f(int)"; }`.
+
+Tests: `native/vs_diff.sh` links `vs_diff.cpp` natively and as CBC under ten scripts (the four rows above, a named-node `local: *` in the last node, `extern "C++"` exact, wildcard and `local:`, an empty script) and compares `llvm-nm -D --defined-only`; `lld/test/ELF/cbc-version-script.ll` (five scripts, checked with `--cbc-print-exports`); `native/run.sh` `vs4-*` (a native input's `local:` symbol is not exported, the host symbols are, `V1` is in `llvm-readelf -V`, the library loads and runs, an executable with a script runs).
+
+## 7. Dead-code elimination (`--gc-sections`)
+
+`--gc-sections` works in the CBC link (`lld/CBC/CBCGC.{h,cpp}`, `gcComposite`), off unless given, as in a native link. It runs after the version script has hidden what it makes local and before internalization and the native C++ check, so unused declarations (a `_Z` declaration that only dead code used) disappear before they can fail the link. `--print-gc-sections=<file>` lists the removed definitions (`removing unused definition <name>`).
+
+**Algorithm.** A mark and sweep of the composite, not LLVM's `GlobalDCE` (which treats every external definition as live and does not know tied constructors). Roots:
+
+* `main`;
+* every default-visibility, non-local definition (it is exported; an executable wrap with `--export-dynamic` passes `-rdynamic`);
+* the names the backend or the entry synthesizer introduces: `__cbc*`, `__emutls*`, `__gcc_*`, `__gxx_*`, `__cxa_*`, `_Unwind_*`, and everything `TargetLibraryInfo` or `RuntimeLibcallsInfo` knows (what LTO keeps too: instruction selection introduces calls to `__divti3` & co. after the optimizer);
+* functions marked `cbc-export`;
+* `llvm.used` and `llvm.compiler.used` members;
+* the constructors and destructors of `llvm.global_ctors` / `llvm.global_dtors`;
+* `-u` symbols and `--dynamic-list` / `--export-dynamic-symbol(-list)` names (`isDynamicListed`);
+* the symbols native inputs reference: the undefined symbols of the objects and of the archive members that would be extracted (`collectNativeUndefs`).
+
+**Constructors tied to variables.** The third field of an `llvm.global_ctors` entry says "run this constructor only if that variable survived". The rule is the native one: for a variable **in a comdat** the ELF lowering puts the constructor into the comdat group, where `.init_array` is a root, so the constructor always runs (clang puts explicit instantiations in `llvm.used`, too); only a tied variable **without a comdat** gets `SHF_LINK_ORDER`, i.e. the constructor is live exactly when the variable is. `CBCGC.cpp` implements exactly that. Guard: `native/gc_a.cpp` compares the CBC result with a native `--gc-sections` link (a `weak_odr` template static member with a counting constructor that nothing references: `unused=1 used=1 both=1`), and `lld/test/ELF/cbc-gc.ll` covers a tied non-comdat variable (removed with its constructor when unreferenced, kept when referenced), a comdat one (kept), `llvm.used`, `-u`, native references, libcall names and a version script.
+
+**Invariant.** `CBCLowerGlobals` removes `llvm.used`, `llvm.compiler.used` and the tied-variable field of the constructor entries; the comments there say that the link has used the information before. Any elimination or internalization of definitions must therefore run in the link, before partitioning and before `CBCLowerGlobals`, not after.
+
+**`-Wcbc-section-ignored`.** A used declaration named `__start_<x>` or `__stop_<x>` makes the link warn that a CBC image has no sections (a native link defines those symbols); the engine does not use such registration. The loss of the section itself by `used` + `section("name")` is not reported: it is invisible unless something enumerates the section.
+
+**Validation.** The full suite (`run.sh`, `native`, `standalone`, `abi-parity`) passes with `-Wl,--gc-sections` added to every link through a wrapper prefix, and the phone run too. The gain on a libc++ program is a few kilobytes; the engine's gain comes from hidden definitions that nothing reaches (`39`).
+
+Not done: `--gc-sections` of the native part's own functions is the deferred link's job (the flag is forwarded).
+
+## 8. Internalization
+
+`--cbc-internalize` is on by default (`--no-cbc-internalize` turns it off; the last of the two wins). As in an LTO link, a hidden **function** definition that nothing outside the whole-program optimization can name is given internal linkage (and loses its comdat, and gets default visibility) before the optimizer, so that the inliner can inline the last call and delete the out-of-line copy. Only hidden definitions are affected, so a build without `-fvisibility=hidden` and without a version script links as before. Effect on size: `39` §10.4 and `39` §10 (methods of the CJMP engine image: 149 060 → 99 825).
+
+The preserve set (`CBCLink.cpp`); everything else that is hidden becomes internal. Names are matched after `--wrap` has renamed references:
+
+| Kept external | Why |
+|---|---|
+| names that native inputs (objects, and the archive members the link would extract) reference | native code calls the stub of the function; internal linkage would drop the stub or leave the native link with an undefined symbol |
+| names those native inputs define | a native strong definition replaces a weak or linkonce CBC one (`30` §4.2, rule R5); the rule needs the CBC one external |
+| `-u` symbols, `--dynamic-list` / `--export-dynamic-symbol` names, `main`, `llvm.*`, `__cbc*` | roots of the image |
+| `llvm.used` and `llvm.compiler.used` members | kept on purpose, possibly looked up by name |
+| aliasees of external aliases, ifunc resolvers | reachable under another name |
+| functions with a `cbc-mode` attribute (native-mode list) or an explicit section | the partitioner and the section rules name them |
+| weak and other interposable definitions that are not `linkonce_odr` | interposable |
+| the `--init` and `--fini` symbols | passed by the driver (`internalizePreserve`); `-e` is rejected (W) |
+
+The native-reference row is computed once, together with the roots of `--gc-sections` (`collectNativeUndefs`), because the internalization must know what native code calls before it runs. Test: `lld/test/ELF/cbc-internalize.ll` (the default, both spellings of the option, native references, `--wrap`, `llvm.used`, an alias, `-u`). Verification of the suite with and without `-fvisibility=hidden`, the keels relink and the device run are in `39` §14.
+
+## 9. Identical code folding (`--icf`)
+
+**What is folded.** With `--icf=all` or `--icf=safe` (the two mean the same here, see below) identical **code objects** of the image are stored once. A code object is everything `codeBlock` writes for a method: header, instructions, exception table, GC map. Two methods fold only if all of it is byte-identical; the instruction bytes include the callee operands of `call.c` / `ld.fnptr`, which are string-pool offsets of the callee names (strings are interned), so two calls to the same callee have the same operand. `--icf=none` and the default keep one code object per method.
+
+**Why folding bytes is safe.**
+
+* The interpreter executes the code object and nothing else; the method's identity comes from the function handle (`DynamicFunctionHandle`), which is per definition, not per code. Identical bytes with identical operands do the same thing.
+* **Function pointers**: every definition keeps its own export entry and stub (`43`), so two folded functions still have **different addresses**. This is stricter than `--icf=all` in a native link, which lets them share one, and nothing observable changes; one level covers `all` and `safe`. (If a stricter product wants distinct code for address-taken functions, `safe` could skip them at level 2 only.)
+* State points and exception regions are positions inside the code and part of the compared bytes.
+* `__cbc_lib_start` and `__cbc_image_init.N` are unique by construction (they carry the image's own offsets) and never match.
+
+**Implementation (level 1).** `lld`: `--icf=all|safe` set `CBCLinkRequest::icf` and the module flag `cbc-icf` (`ctx.arg.icf != None`); the options have verdict B, so they are also forwarded to the deferred native link, and a host whose default linker has no `--icf` (GNU ld) rejects that link: put `ld.lld` first in `PATH` or use `-fuse-ld=lld` for the executable wrap's host link. In `buildCBCFile` (`llvm/lib/Target/CBC/CBCFileWriter.cpp`), with `CBCImageInfo::FoldIdentical` the code block of every method is hashed (`xxh3_64bits`) and compared byte by byte with the objects already in the pool that have the same hash (`DenseMap<uint64_t, SmallVector<uint32_t,1>>`: no second copy of the code is kept); the method definition's code offset points at the shared object, and nothing else in the writer depends on code offsets being unique. `-Map` reports `# icf: N methods folded, B bytes` in the `.cbc` header. The engine needs nothing: a function handle is per definition and the rewritten form lives in it. Tools: `cbc-engine/tools/cbc_stats.py` queues a shared code object once (`pending_code_nodes`), so its overlap check does not fire; `extract_cbc.py`/`disasm` should print both names for a shared offset (not re-verified). The engine-build script of `38` passes `-Wl,--icf=all`, as the native build does.
+
+**Size.** On the CJMP-engine image before internalization: 34 278 of 149 060 methods (23 %) were byte-identical copies, 1.98 MiB of 25.43 MiB raw code objects (deflate-6: 8.80 → 8.51 MiB, −0.29), matching the roughly 1.9 MiB that the native `--icf=all` folds in `.text`; the largest groups are 921 × 240 B, 1 035 × 100 B, 2 928 × 33 B, 3 175 × 22 B, 162 × 345 B, and 26 170 duplicates are code objects shorter than 64 bytes (accessors, thunks, empty bodies; not inspected). Raw it is the largest single instruction-side saving, compressed it is small because deflate already removes copies that sit near each other. With internalization the figures are smaller (26 343 methods, 1.18 MiB, `39` §10 and `39` §10.4). Because both native and CBC fold about the same, ICF is a precondition for any comparison of "instructions against native text" (`39` §3).
+
+## 10. Tests
+
+| Test | Covers |
+|---|---|
+| `lld/test/ELF/cbc-options.ll` | the verdict table: forwarding order on the deferred command line (`--cbc-print-deferred-link`), N is silent, W warns with its reason, `--fatal-warnings` makes W an error, `--cbc-check-options` lists nothing, `--no-undefined` policies |
+| `cbc-version-script.ll` | §6, through `--cbc-print-exports` |
+| `cbc-gc.ll`, `cbc-section-ignored.ll` | §7 |
+| `cbc-internalize.ll` | §8 |
+| `cbc-short-names.ll` | `--cbc-short-names` and `--icf` under `--cbc` (the map line, a smaller image) |
+| `cbc-fallback.ll`, `cbc-mode-decls.ll`, `cbc-native-alias.ll`, `cbc-native-hint.ll`, `cbc-native-hot.ll` | partition and fallback (`31`, `32`) |
+| `cbc-native-input.s`, `cbc-native-table.ll`, `cbc-tramp-stride.s` | native inputs, the native table, trampoline stride and `-z force-bti` (`30`, `34`, `43`) |
+| `cbc-stdlib-tests/native/flags_diff.sh` | **differential of ELF properties**: one native-only source linked natively (`-fno-cbc`) and as a CBC product with the same flags; compares `SONAME`, `RUNPATH`/`RPATH`, `FLAGS`/`FLAGS_1` (`NOW`), `GNU_RELRO`, `GNU_STACK` flags, `GNU_HASH`, build-id note, `.symtab`, and the strip. One row per option of §5.5.5; the expected differences (§5.3) are filtered, the rest must be equal. It is the test that finds "the build succeeds and the product is not what the build system asked for" |
+| `native/flags.sh` | per-option checks: `exclude-libs-*` (bitcode and native archive), `bsymbolic-*`, `soname-chain` (library A with a soname, product B's `DT_NEEDED` is that soname), `dependent-libraries` (with the pragma `libz` is `NEEDED`, with `--no-dependent-libraries` it is not), `wrap-data-symbol`, `no-undefined-*`, `map-of-the-cbc-image`, `clang-pie-and-no-pie` |
+| `native/vs_diff.sh`, `native/run.sh` `vs4-*`, `native/gc_a.cpp` | §6, §7 against a native link |
+| `cbc-stdlib-tests/run.sh` | the whole suite; also run with `--icf=all`, `-fvisibility=hidden`, and a wrapper prefix that adds `-Wl,--gc-sections` to every link |
+| `cbc-stdlib-tests/run-android.sh` | on the phone, with the NDK link line (`--build-id=sha1 --no-rosegment -z noexecstack -z relro -z now --no-undefined --fatal-warnings --pack-dyn-relocs=relr`) added: the product loads and the facts above hold |
+
+Run the lit tests with `build-release/bin/llvm-lit` on `lld/test/ELF/cbc-*`; the shell suites take `PREFIX` (default `build-install-release`) and need `CANGJIE_HOME` for `libcbcengine.so`.
+
+## 11. Open items and potential improvements
+
+| Item | Estimate / reason |
+|---|---|
+| ICF level 2 (fold through calls): when `a` and `b` are folded, redirect `call.c` operands of `b` to `a` (not `ld.fnptr`: it identifies `b`'s stub), recompute the hash with callee operands replaced by their representative, iterate to a fixed point. The writer has the operand positions (`NameRelocs`, patched before `codeBlock`); with call-by-definition (`03` §19.3) the operand is a definition index and the same canonicalization applies | not measured (level 1 is a lower bound); the first number comes from running it |
+| ICF: run-time test that two identical functions whose addresses are compared stay distinct (the design test; not added); stack-trace note (a crash in a folded function names one of the group, as in a native `--icf=all` link) | small |
+| ICF: engine cache of rewritten code by code identity, so 23 % fewer methods are rewritten and kept in memory at run time | optional, engine side |
+| ICF: check that nothing keys on the code offset being unique (a debugger table of the Cangjie tooling); the engine does not | before the first run on a shared image |
+| Internalization does not consult the runtime-libcall name list that `--gc-sections` uses as roots; a hidden definition of a libcall that only code generation will call could be internalized and deleted if nothing references it before the optimizer | check with a hidden `__divti3`-style definition; archive members are extracted only on a prior reference, which makes it unlikely (not re-verified) |
+| Internalization covers functions only; hidden global variables are untouched | potential size item |
+| Native dynamic-symbol validation of `aotDeps` libraries (flip the meaning of `--no-native-validation`): `SharedFile` already parses the dynamic symbols | the `--no-undefined` check (§5.5.7) covers the useful part; general version optional |
+| `-z defs` for libraries the Cangjie runtime or the application provides needs a way to name them (today: put them on the link line or switch the check off) | small |
+| Replace `llvm::Linker` + the fixed per-module O2 pipeline by `lto::LTO` (internalization except entry, `getRuntimeLibcallSymbols`) | behaviour change; gate on tests |
+| Splitting a program into several `.cbc` files (`--cbc-split`: entry file with `Entry`/`Data`, partition files `Prog.<k>`, cross-partition references by type name, one descriptor per function across partitions because the descriptor map is keyed by the handle, `13` §7.2): not implemented. With E3 the per-file reference tables no longer limit program size, so it is only a build-system convenience | not planned |
+| A Mach-O `--cbc` (`ld64.lld`): same `CBCLinkRequest`, `.tbd`/`.dylib` re-export resolution, a Darwin driver job, its own launcher-library policy | out of scope until iOS is in scope (`04` §2) |
+| `--cbc-program-name`, `--cbc-loop-safepoints`, `--cbc-emit-asm` of the early design do not exist (the image is inspected with `--cbc-emit`, `-Map`, `-mllvm -cbc-print-*`) | only if needed |
+| `-pie`/`-no-pie` on a shared product keep clang's "argument unused" warning | cosmetic |
+| Source comments still name the retired design (`cbc-ld`, "P12", "S3", "64-round loop of cbc-ld") in `lld/include/lld/CBC/CBCLink.h` and `lld/ELF/Driver.cpp` | cleanup |

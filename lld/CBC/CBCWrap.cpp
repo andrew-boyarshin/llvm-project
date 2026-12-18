@@ -117,7 +117,7 @@ StringRef elfStubName(StringRef ExportName, bool ForExecutable) {
   return ExportName;
 }
 
-/// FNV-1a over the ordered export names as the image holds them (agents/40), each followed by a NUL. Must match HashExports in the engine
+/// FNV-1a over the ordered export names as the image holds them (agents/03), each followed by a NUL. Must match HashExports in the engine
 /// (src/runtimesupport/impl/entrypoint.cpp).
 uint64_t hashExports(ArrayRef<const cbc::CBCExport *> Exports) {
   uint64_t H = 0xcbf29ce484222325ull;
@@ -141,7 +141,7 @@ uint64_t hashNatives(ArrayRef<std::string> Names) {
 }
 
 /// The trampoline table and the universal C2I stub (agents/c2_calls.md §6.3 of cbc-engine). Entry i is 16 bytes, or
-/// 8 on AArch64 without `bti c` (agents/43 T1: the product is not BTI-guarded); it captures an address inside itself and jumps to the universal stub, which turns it into the
+/// 8 on AArch64 without `bti c` (agents/25 T1: the product is not BTI-guarded); it captures an address inside itself and jumps to the universal stub, which turns it into the
 /// index of the export, loads the function handle the engine stored in __cbc_exported_handles[i] and jumps to its
 /// C2I entry (FuH + 8). No runtime stub is involved.
 std::string buildTableAsm(const Triple &Host,
@@ -263,11 +263,11 @@ std::unique_ptr<Module> buildWrapModule(LLVMContext &Ctx,
       *M, Type::getInt8Ty(Ctx), /*isConstant=*/true,
       GlobalValue::ExternalLinkage, nullptr, "__cbc_tramp_begin");
   TrampBegin->setVisibility(GlobalValue::HiddenVisibility);
-  // 8-byte stubs when no `bti c` is needed (agents/43 T1); the host descriptor says which.
+  // 8-byte stubs when no `bti c` is needed (agents/25 T1); the host descriptor says which.
   const unsigned StrideLog2 = Host.isAArch64() && !Result.stubsNeedBti ? 3 : 4;
   M->appendModuleInlineAsm(buildTableAsm(Host, Exports, ForExecutable, StrideLog2));
 
-  // The product's native symbols (agents/34): entry i is what `ld.native #i` loads. Every entry is a strong reference
+  // The product's native symbols (agents/30): entry i is what `ld.native #i` loads. Every entry is a strong reference
   // to a symbol the product defines, so a missing one is a link error and an archive member that defines one is
   // extracted without -u. A read-only array in .data.rel.ro: hidden definitions bind with a relative relocation.
   Constant *NativesPtr = ConstantPointerNull::get(cast<PointerType>(I8Ptr));
@@ -486,7 +486,7 @@ std::string findHostBuiltins(const Triple &Host) {
 }
 
 /// Temp files to delete after the deferred link: newline separated.
-/// Writes the version script for the deferred link (agents/36 D1 step 4) to a temporary file and returns its path;
+/// Writes the version script for the deferred link (agents/24 §6 step 4) to a temporary file and returns its path;
 /// empty when there is no script. The path is appended to \p Temps (removed after the link).
 std::string writeVersionScript(const cbc::CBCLinkResult &Result,
                                SmallVectorImpl<std::string> &Temps) {
@@ -572,7 +572,7 @@ bool emitSharedWrap(StringRef outputPath, const CBCLinkResult &result,
   push("-o");
   push(outputPath);
   push(TmpPath);
-  // The user's linker options (agents/37), before what the wrap itself needs.
+  // The user's linker options (agents/24), before what the wrap itself needs.
   for (const std::string &Tok : result.deferredArgs)
     push(Tok);
   for (const std::string &U : result.forwardUndefined) {
@@ -583,13 +583,13 @@ bool emitSharedWrap(StringRef outputPath, const CBCLinkResult &result,
     push("--version-script=" + VersionScript);
     push("--undefined-version");
   }
-  // Native part of the module (agents/31), then native inputs (agents/30 §5)
+  // Native part of the module (agents/31), then native inputs (agents/30 §6)
   // in original order, right after the wrap object.
   for (const std::string &Obj : result.generatedObjects)
     push(Obj);
   for (const std::string &Item : result.nativeForward)
     push(Item);
-  // CBC code reaches the product's native symbols through __cbc_natives (agents/34): every entry is a strong
+  // CBC code reaches the product's native symbols through __cbc_natives (agents/30): every entry is a strong
   // reference in the wrap object, which pulls the archive member that defines it, and nothing needs a dynamic
   // symbol. What the product exports is decided by the visibility of its own symbols.
   for (StringRef Dir : hostSearchPaths) {
@@ -608,7 +608,7 @@ bool emitSharedWrap(StringRef outputPath, const CBCLinkResult &result,
   push("-ldl");
   appendAotDeps(Storage, result.aotDeps, result.aotDepPaths);
   // The wrap itself calls abort and dprintf (a failed engine_load), so libc is always a dependency of the host ELF.
-  // Without it --no-undefined (the NDK's default) fails (agents/37 §3.3).
+  // Without it --no-undefined (the NDK's default) fails (agents/24 §5.4).
   push("-lc");
   if (!result.nativeForward.empty() || !result.generatedObjects.empty()) {
     std::string Builtins = !result.hostBuiltins.empty()
@@ -663,7 +663,7 @@ bool emitExecutableWrap(StringRef outputPath, const CBCLinkResult &result,
   push(Clang);
   push("-pie");
   // Export every default-visibility symbol only when asked (--export-dynamic / -rdynamic); the engine needs the host
-  // descriptor and the image start function (agents/37 §4.4). --dynamic-list and --export-dynamic-symbol arrive with
+  // descriptor and the image start function (agents/24 §5.5.4). --dynamic-list and --export-dynamic-symbol arrive with
   // the forwarded options.
   if (result.exportDynamic) {
     push("-rdynamic");

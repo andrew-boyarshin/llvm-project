@@ -1,6 +1,6 @@
 ; REQUIRES: x86
 ;; An alias of a native function (a constructor's C1 name) moves into the native part with its aliasee; it used
-;; to be left in the bytecode module pointing at a function without a body (agents/36 D2).
+;; to be left in the bytecode module pointing at a function without a body (agents/31 §5.7).
 ; RUN: rm -rf %t && split-file %s %t && cd %t
 ; RUN: llvm-as a.ll -o a.bc
 ; RUN: ld.lld --cbc a.bc -shared --cbc-save-native=nat -o a.so > log 2>&1 || true

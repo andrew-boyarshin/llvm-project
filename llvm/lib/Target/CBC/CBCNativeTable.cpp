@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// agents/34: the link marks every declaration that it resolved against a native part of the product with
+// agents/30: the link marks every declaration that it resolved against a native part of the product with
 // "cbc-native-slot". After the optimizer has decided which of them are still used, this pass numbers them (sorted by
 // name, so the numbering depends only on the set of names) and records the list as !cbc.natives. A function or
 // variable with "cbc-native-idx"="i" is reached with `ld.native #i` instead of by name.

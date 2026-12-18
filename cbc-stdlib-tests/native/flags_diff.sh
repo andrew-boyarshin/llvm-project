@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linker options (agents/37): link the same native-only source natively (-fno-cbc) and as a CBC product with the same
+# Linker options (agents/24): link the same native-only source natively (-fno-cbc) and as a CBC product with the same
 # flags and compare ELF facts: SONAME, RUNPATH, BIND_NOW, build-id, .symtab, RELRO, stack flags, hash style, .comment-free
 # strip. Expected differences (DT_NEEDED: the engine, libm) are not part of the facts.
 set -uo pipefail

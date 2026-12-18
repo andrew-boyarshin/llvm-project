@@ -332,7 +332,7 @@ class CBCAsmPrinter : public AsmPrinter {
     }
     if (!GV || !Dest)
       report_fatal_error("CBC ld.fnptr is missing its operand");
-    // `ld.native dst, #i`: a symbol of the product's native part, by number (agents/34).
+    // `ld.native dst, #i`: a symbol of the product's native part, by number (agents/30).
     if (const auto *F = dyn_cast<Function>(GV))
       if (F->hasFnAttribute("cbc-native-idx")) {
         unsigned Idx = 0;
@@ -806,7 +806,7 @@ public:
             AotDeps = S->getString().str();
       }
     }
-    // Set by the CBC link (--cbc-short-names, --icf=all|safe): agents/40, agents/45.
+    // Set by the CBC link (--cbc-short-names, --icf=all|safe): agents/03, agents/24.
     Image.ShortNames = M.getModuleFlag("cbc-short-names") != nullptr;
     Image.FoldIdentical = M.getModuleFlag("cbc-icf") != nullptr;
     Image.NameOperandBytes = nameBytes(M);

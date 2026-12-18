@@ -1,4 +1,4 @@
-// Call-cost model (agents/32 §10): what a call across the bytecode/native
+// Call-cost model (agents/31 §12.1): what a call across the bytecode/native
 // boundary costs, and where native code pays off. Prints one line per measurement:
 //   <name> <ns per operation>
 // Build with -fcbc; on Android run as a library (-Dmain=cbc_test_main).

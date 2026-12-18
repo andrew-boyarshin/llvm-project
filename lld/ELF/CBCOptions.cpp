@@ -24,7 +24,7 @@ struct Entry {
 constexpr CBCVerdict F = CBCVerdict::Forward, B = CBCVerdict::Both, I = CBCVerdict::Image, N = CBCVerdict::NA,
                      W = CBCVerdict::Warn, X = CBCVerdict::Error;
 
-// agents/37 §4. Forward: position-insensitive properties of the output ELF and of the native part.
+// agents/24 §5.5. Forward: position-insensitive properties of the output ELF and of the native part.
 const Entry table[] = {
     // output file properties
     {"build-id", F, ""}, {"rpath", F, ""}, {"enable-new-dtags", F, ""}, {"disable-new-dtags", F, ""},
@@ -50,12 +50,12 @@ const Entry table[] = {
     {"no-warn-common", F, ""}, {"warn-backrefs", F, ""}, {"no-warn-backrefs", F, ""},
     {"warn-backrefs-exclude", F, ""}, {"warn-ifunc-textrel", F, ""}, {"no-warn-ifunc-textrel", F, ""},
     {"noinhibit-exec", F, ""}, {"no-warn-mismatch", F, ""},
-    // undefined-symbol checks of the native part (agents/37 §4.8)
+    // undefined-symbol checks of the native part (agents/24 §5.5.7)
     {"no-undefined", F, ""}, {"allow-shlib-undefined", F, ""}, {"no-allow-shlib-undefined", F, ""},
     {"unresolved-symbols", F, ""}, {"warn-unresolved-symbols", F, ""}, {"error-unresolved-symbols", F, ""},
     {"undefined-version", F, ""}, {"no-undefined-version", F, ""}, {"allow-multiple-definition", F, ""},
     {"no-allow-multiple-definition", F, ""},
-    // symbol binding of the native part (agents/37 §4.3)
+    // symbol binding of the native part (agents/24 §5.5.3)
     {"Bsymbolic", F, ""}, {"Bsymbolic-functions", F, ""}, {"Bsymbolic-non-weak", F, ""},
     {"Bsymbolic-non-weak-functions", F, ""}, {"Bno-symbolic", F, ""},
     // soname and z are filtered by the caller

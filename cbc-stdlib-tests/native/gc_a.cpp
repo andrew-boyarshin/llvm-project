@@ -1,4 +1,4 @@
-// --gc-sections and constructors tied to template static members (agents/36 D3): the result must be the one of a
+// --gc-sections and constructors tied to template static members (agents/24 §7): the result must be the one of a
 // native --gc-sections link. Explicit instantiations are in llvm.used and constructors of comdat variables are roots, so
 // every constructor runs: unused=1 used=1 both=1.
 #include <stdio.h>
