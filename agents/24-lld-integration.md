@@ -401,7 +401,7 @@ Not done: `--gc-sections` of the native part's own functions is the deferred lin
 
 ## 8. Internalization
 
-`--cbc-internalize` is on by default (`--no-cbc-internalize` turns it off; the last of the two wins). As in an LTO link, a hidden **function** definition that nothing outside the whole-program optimization can name is given internal linkage (and loses its comdat, and gets default visibility) before the optimizer, so that the inliner can inline the last call and delete the out-of-line copy. Only hidden definitions are affected, so a build without `-fvisibility=hidden` and without a version script links as before. Effect on size: `39` §10.4 and `39` §10 (methods of the CJMP engine image: 149 060 → 99 825).
+`--cbc-internalize` is on by default (`--no-cbc-internalize` turns it off; the last of the two wins). As in an LTO link, a hidden **function** definition that nothing outside the whole-program optimization can name is given internal linkage (and loses its comdat, and gets default visibility) before the optimizer, so that the inliner can inline the last call and delete the out-of-line copy. Only hidden definitions are affected, so a build without `-fvisibility=hidden` and without a version script links as before. The effect on size is at the end of this section.
 
 The preserve set (`CBCLink.cpp`); everything else that is hidden becomes internal. Names are matched after `--wrap` has renamed references:
 
@@ -416,7 +416,25 @@ The preserve set (`CBCLink.cpp`); everything else that is hidden becomes interna
 | weak and other interposable definitions that are not `linkonce_odr` | interposable |
 | the `--init` and `--fini` symbols | passed by the driver (`internalizePreserve`); `-e` is rejected (W) |
 
-The native-reference row is computed once, together with the roots of `--gc-sections` (`collectNativeUndefs`), because the internalization must know what native code calls before it runs. Test: `lld/test/ELF/cbc-internalize.ll` (the default, both spellings of the option, native references, `--wrap`, `llvm.used`, an alias, `-u`). Verification of the suite with and without `-fvisibility=hidden`, the keels relink and the device run are in `39` §14.
+The native-reference row is computed once, together with the roots of `--gc-sections` (`collectNativeUndefs`), because the internalization must know what native code calls before it runs. Test: `lld/test/ELF/cbc-internalize.ll` (the default, both spellings of the option, native references, `--wrap`, `llvm.used`, an alias, `-u`). Verification of the suite with and without `-fvisibility=hidden`, the keels relink and the device run are in `39 §14`.
+
+**Why it is needed.** `lld/CBC/CBCLink.cpp` applies the version script by giving the definitions it makes local *hidden visibility*, then garbage-collects and runs `default<O2>` over the merged module. A hidden external definition cannot be deleted by the optimizer even after every call is inlined, and it does not get the inliner's bonus for the last call of a local function. The native link is a ThinLTO link with the same version script: lld internalizes what the script makes local, so the same function is inlined and deleted, or never emitted. Without internalization the CBC link kept 29 072 out-of-line copies of 4.69 MiB that natively do not exist: functions of the application and of libc++ whose calls were all inlined, or that are used once.
+
+**A vtable slot that the optimizer proved dead** can be `undef` or `poison` in a global initializer after internalization; `writeConstant` in `llvm/lib/Target/CBC/CBCLowerGlobals.cpp` treats it as zero (the image is zero-filled).
+
+**Tests.** `cbc-stdlib-tests/native/run.sh` has `hidden-called-from-native` (a hidden CBC function that native code calls keeps its stub) and `hidden-called-from-native-no-internalize`; `cbc-stdlib-tests/run.sh` passes completely with `-fvisibility=hidden` and with default flags, with no linker option.
+
+**Effect on size** (CJMP engine, `libkeels_android.so`, two links of the same bitcode with the flags of the installed image; measured before the pointer-fixup chain, `07 §5`):
+
+| | without | with internalization |
+|---|---:|---:|
+| methods | 149 060 | **99 825** |
+| code bytes (link map) | 23.24 MiB | 21.04 MiB |
+| stripped library | 33.17 MiB | **29.54 MiB** |
+| deflate-6 | 10.91 MiB | **10.20 MiB** |
+| methods folded by ICF (§9) | 34 278 | 26 298 |
+
+−3.64 MiB raw and −0.7 MiB deflated with no format or engine change: the largest single saving measured. Linking with the option as a default and no flag gave 29.535 MiB and 99 816 methods, nine more than the experiment, which did not yet preserve the hidden functions that native code references (the first row of the table above). The current size of the library is in `39 §2`.
 
 ## 9. Identical code folding (`--icf`)
 
@@ -431,7 +449,7 @@ The native-reference row is computed once, together with the roots of `--gc-sect
 
 **Implementation (level 1).** `lld`: `--icf=all|safe` set `CBCLinkRequest::icf` and the module flag `cbc-icf` (`ctx.arg.icf != None`); the options have verdict B, so they are also forwarded to the deferred native link, and a host whose default linker has no `--icf` (GNU ld) rejects that link: put `ld.lld` first in `PATH` or use `-fuse-ld=lld` for the executable wrap's host link. In `buildCBCFile` (`llvm/lib/Target/CBC/CBCFileWriter.cpp`), with `CBCImageInfo::FoldIdentical` the code block of every method is hashed (`xxh3_64bits`) and compared byte by byte with the objects already in the pool that have the same hash (`DenseMap<uint64_t, SmallVector<uint32_t,1>>`: no second copy of the code is kept); the method definition's code offset points at the shared object, and nothing else in the writer depends on code offsets being unique. `-Map` reports `# icf: N methods folded, B bytes` in the `.cbc` header. The engine needs nothing: a function handle is per definition and the rewritten form lives in it. Tools: `cbc-engine/tools/cbc_stats.py` queues a shared code object once (`pending_code_nodes`), so its overlap check does not fire; `extract_cbc.py`/`disasm` should print both names for a shared offset (not re-verified). The engine-build script of `38` passes `-Wl,--icf=all`, as the native build does.
 
-**Size.** On the CJMP-engine image before internalization: 34 278 of 149 060 methods (23 %) were byte-identical copies, 1.98 MiB of 25.43 MiB raw code objects (deflate-6: 8.80 → 8.51 MiB, −0.29), matching the roughly 1.9 MiB that the native `--icf=all` folds in `.text`; the largest groups are 921 × 240 B, 1 035 × 100 B, 2 928 × 33 B, 3 175 × 22 B, 162 × 345 B, and 26 170 duplicates are code objects shorter than 64 bytes (accessors, thunks, empty bodies; not inspected). Raw it is the largest single instruction-side saving, compressed it is small because deflate already removes copies that sit near each other. With internalization the figures are smaller (26 343 methods, 1.18 MiB, `39` §10 and `39` §10.4). Because both native and CBC fold about the same, ICF is a precondition for any comparison of "instructions against native text" (`39` §3).
+**Size.** On the CJMP-engine image before internalization: 34 278 of 149 060 methods (23 %) were byte-identical copies, 1.98 MiB of 25.43 MiB raw code objects (deflate-6: 8.80 → 8.51 MiB, −0.29), matching the roughly 1.9 MiB that the native `--icf=all` folds in `.text`; the largest groups are 921 × 240 B, 1 035 × 100 B, 2 928 × 33 B, 3 175 × 22 B, 162 × 345 B, and 26 170 duplicates are code objects shorter than 64 bytes (accessors, thunks, empty bodies; not inspected). Raw it is the largest single instruction-side saving, compressed it is small because deflate already removes copies that sit near each other. With internalization the figures are smaller (26 343 methods, 1.18 MiB, `39 §10.3`; the effect of internalization itself is in §8). Because both native and CBC fold about the same, ICF is a precondition for any comparison of "instructions against native text" (`39` §3).
 
 ## 10. Tests
 

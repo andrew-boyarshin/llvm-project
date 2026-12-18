@@ -220,7 +220,7 @@ $CLANG -fcbc "$HERE/l1_mode_decl_a.c" "$HERE/l1_mode_decl_b.c" -o x > err 2>&1
 if grep -q "'f' is declared native in .*l1_mode_decl_a.c but defined as bytecode" err; then echo "PASS l1-mode-mismatch-error"; else echo "FAIL l1-mode-mismatch-error"; cat err; fail=1; fi
 $CLANG -fcbc "$HERE/l1_mode_decl_a.c" "$HERE/l1_mode_decl_b_native.c" -o l1md
 check l1-mode-decl-agrees 0 ./l1md
-# 10. A hidden CBC function that native code calls keeps its stub: internalization (agents/39 §10.4, the default) must not
+# 10. A hidden CBC function that native code calls keeps its stub: internalization (agents/24 §8, the default) must not
 # take it away, and --no-cbc-internalize must behave the same.
 $CLANG -fno-cbc -fPIC -O1 -c "$HERE/hid_native.c" -o hid_native.o
 $CLANG -fcbc -O1 -fvisibility=hidden "$HERE/hid_cbc.c" hid_native.o -o hid1

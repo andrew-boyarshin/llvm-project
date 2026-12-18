@@ -2,9 +2,9 @@
 
 What the CBC build of the CJMP keels library (`libkeels_android.so`) costs in bytes against the native build of the same sources, where every byte of the difference is, why the two sides do not pair function for function, and what would close the gap. Everything here was measured on 2026-12-17 with the toolchain of this tree, on the stripped library, raw file size; MiB = 1 048 576 bytes. The document states only what holds today; proposals are marked as implemented, measured, computed, estimated or upper bound (§13.4). It does not describe how the engine is built (`38-building-cjmp-engine-with-cbc.md`) or what was changed in it to run as one CBC image (`35-cjmp-engine-port.md`).
 
-Related: `03-cbc-file-format.md` (compact names, method index v2: `40`, `41`), `07-ir-passes.md` (image init and pointer fix-ups: `44`), `25-cbc-native-libraries.md` (entry stubs, lazy handles: `43`), `24-lld-integration.md` (link options, internalization, ICF, GC), `31-native-functions.md` (native functions chosen per function: `46`), `38-building-cjmp-engine-with-cbc.md`, `13-engine-changes.md`.
+Related: `03-cbc-file-format.md` (compact names, method index), `07-ir-passes.md` (image init and pointer fix-ups), `25-cbc-native-libraries.md` (entry stubs, lazy handles), `24-lld-integration.md` (link options, internalization, ICF, GC), `31-native-functions.md` (native functions chosen per function), `38-building-cjmp-engine-with-cbc.md`, `13-engine-changes.md`.
 
-Contents: 1 What is compared · 2 Headline · 3 The gap, byte for byte · 4 What the CBC file format costs · 5 Code by source component · 6 Function by function (incl. why methods have no counterpart) · 7 Instructions · 8 Data, symbol by symbol · 9 Pointer fixups · 10 Inlining, internalization and other link-time settings · 11 Small functions as native code · 12 Run time: start-up, CPU, memory · 13 The way to parity and beyond · 14 Verification · 15 Open items and what is not known · Appendix A reproducing.
+Contents: 1 What is compared · 2 Headline · 3 The gap, byte for byte · 4 What the CBC file format costs · 5 Code by source component · 6 Function by function (incl. why methods have no counterpart) · 7 Instructions · 8 Data, symbol by symbol (8.1 vtables) · 9 Pointer fixups · 10 Inlining and other link-time settings · 11 Small functions as native code · 12 Run time: start-up, CPU, memory · 13 The way to parity and beyond · 14 Verification · 15 Open items and what is not known · Appendix A reproducing.
 
 ---
 
@@ -20,36 +20,18 @@ Contents: 1 What is compared · 2 Headline · 3 The gap, byte for byte · 4 What
 
 Original and Native differ by 0.87 MiB (§2).
 
-### 1.1 The three native reference builds
+### 1.1 The Native reference
 
-The same sources were built natively three times. Only the third is the like-for-like reference; the first two show what the compiler and library version alone change. Copies of all three are in `/home/user/dev/{ndk28,ndk30,cbcclang}-native-ref/`.
+The same sources as the CBC build, compiled natively by `build-install-release/bin/clang` (clang 24) against the libc++, libc++abi, libunwind and compiler-rt builtins of this tree (§1.2). The libc++ ABI tag in the names (`n240000qn17`) is the same as in the CBC objects, so a function has the same mangled name on both sides.
 
-| | NDK 28 | NDK 30 | this tree (the "Native" of this document) |
-|---|---|---|---|
-| Toolchain | clang 17.0.2 of the engine repository, NDK 28.2 libc++ (LLVM 19) | NDK 30.0.16248370, clang 21, libc++ LLVM 21 | `build-install-release/bin/clang` (clang 24), libc++, libc++abi, libunwind, compiler-rt builtins of this tree (§1.2) |
-| libc++ ABI tag in native symbols | `nn190000` | `nn210000` | `n240000qn17`, identical to the CBC objects |
-| `.text` | 17.11 MiB | 17.07 | 17.86 |
-| Stripped file | 24.79 MB (23.64 MiB, deflate 11.17) with `.gnu_debugdata` (1.62 MiB) | 24.64 MB (23.50 MiB, deflate 11.05); 21.88 MiB without it | 25.52 MB as built; 22.77 MiB (23 875 096 B) without it |
-| Text symbols / distinct addresses | 153 332 / 107 388 | 147 768 / 103 335 | 129 137 / 90 376 |
+| | Native |
+|---|---|
+| `.text` | 17.861 MiB (§3 counts `.plt` too: 17.867) |
+| File | 25.52 MB as built; 22.77 MiB (23 875 096 B) without `.gnu_debugdata`, which is what this document compares |
+| Text symbols / distinct addresses | 129 137 / 90 376 |
+| Copy | `~/dev/cbcclang-native-ref/` (stripped and unstripped) |
 
-NDK 30 needed only `#include <vector>` in two engine headers (`download_manager_jni.h`, `system_font_jni.h`; libc++ 21 no longer includes it transitively). `build_android_arm64.sh` takes `ANDROID_NDK_ROOT` and `LLVM_ROOT` (the gn file derives the runtime directory from the NDK major version).
-
-The newer libc++ closes about a fifth of the libc++ differences between the two sides (1 222 methods), as expected, but it does not change the picture of §6.5: with the installed (non-internalized) image the pairing goes *down* by 2.8 points under NDK 30, because clang 21 inlines application code that clang 17 kept out of line (`SkReadBuffer::read32`, `icu_72::…`, `Keels::Rosen::…`: 4 787 methods paired under NDK 28 only, 1 971 under NDK 30 only; unpaired non-libc++ methods 14 907 → 19 356). That is the effect of cause A (§6.5, §10.4), now also in the native compiler. The size of the native library does not move with the compiler version (17.07 against 17.11 MiB of text), so the gap to the CBC image is unchanged by it; the libc++ version only explains the libc++ rows of §6.5.
-
-The native text of this tree's build is 0.8 MiB larger than with the NDK's libc++ and clang 21: 0.19 MiB in libc++ code and 0.6 MiB elsewhere (clang 24 code generation and inlining in the same ThinLTO `-Oz` pipeline; the libc++ archives are `-O3`, but they hold little code that survives `--gc-sections`).
-
-How the pairing of CBC methods with native functions changes with the reference (rules: §6.4; the two CBC images are the pre-internalization link of 149 060 methods and the internalized one of 99 825, both measured before the pointer-fixup chain of §9):
-
-| | NDK 28 | NDK 30 | this tree |
-|---|---:|---:|---:|
-| CBC methods paired, non-internalized image (149 060) | 113 048 (75.8 %) | 110 232 (74.0 %) | **117 818 (79.0 %)**, 117 510 by exact name |
-| CBC methods paired, internalized image (99 825) | 92 735 (92.9 %) | 93 082 (93.2 %) | **97 536 (97.7 %)** |
-| unpaired libc++ methods, internalized image | 5 760 | 4 538 | |
-| unpaired CBC methods / bytes, internalized image | 7 090 / 2.24 MiB | 6 743 / 2.35 | **2 289 / 1.72** |
-| native-only addresses / MiB, non-internalized image | 25 062 / 1.17 | 22 979 / 1.01 | **6 352 / 0.36** |
-| native-only addresses / MiB, internalized image | 40 306 / 3.97 | 35 821 / 3.73 | 21 116 / 3.51 (today's image, §6.1) |
-
-With the same clang and library sources, pairing is almost entirely by exact mangled name. The size difference of §3 is therefore not a library-version artefact: it is the 29 000 out-of-line copies of §6.5 A (removed by internalization, §10.4) and the generated `__cbc_image_init*` of §6.5 B (removed by the fixup chain, §9).
+Because the compiler and the library sources are the same on both sides, functions pair by name (§6.4), and the size difference of §3 is not an artefact of library versions.
 
 ### 1.2 The native libc++ of this tree
 
@@ -75,7 +57,7 @@ Native keels against it: `RUNTIMES_ROOT=<prefix> LLVM_ROOT=<prefix> ./build_andr
 
 The metric is the raw file size. Supplementary: compressed with deflate -6 the files are 9.47 (Original), 9.45 (Native) and 9.64 MiB (today).
 
-The Original is 0.87 MiB smaller than Native, which is a property of the compiler and library versions: this source built with the NDK r30 toolchain (clang 21) is 21.88 MiB, 0.02 MiB from the shipped library, and clang 24 with libc++ 24 makes it 0.89 MiB bigger. By section the difference to the shipped library is `.text` +0.795 (17.105 → 17.867), relocations +0.04, `.data.rel.ro` +0.04, exception tables +0.007. Of the 66 000 functions that pair by name between the r30 build and this one 60 254 are bigger, by 4.4 % weighted (+0.542 MiB in application-named functions, +0.120 in libc++-named), uniformly about 4 % per function, so it is the compiler and not one library; it was not isolated further. Against the Original the gap of CBC today is 4.42 MiB, against Native 3.55.
+The Original is 0.87 MiB smaller than Native, which is a property of the compiler and library versions, not of the sources: the same sources built with the NDK r30 toolchain (clang 21, libc++ 21) give 21.88 MiB, 0.02 MiB from the shipped library, and clang 24 with libc++ 24 makes it 0.89 MiB bigger (0.19 MiB in libc++ code, 0.6 elsewhere: code generation and inlining of the same ThinLTO `-Oz` pipeline). By section the difference to the shipped library is `.text` +0.795 (17.105 → 17.867), relocations +0.04, `.data.rel.ro` +0.04, exception tables +0.007. Of the 66 000 functions that pair by name between the r30 build and this one 60 254 are bigger, by 4.4 % weighted, uniformly about 4 % per function, so it is the compiler and not one library; it was not isolated further. Against the Original the gap of CBC today is 4.42 MiB, against Native 3.55.
 
 ## 3. The gap, byte for byte
 
@@ -100,6 +82,19 @@ Every byte of each file, in the same categories (`size_waterfall.py`); the rows 
 | `.bss` (memory only, not in the file) | 0.17 | 0.50 | |
 
 Native data is `.rodata` 2.37, `.data.rel.ro` and GOT 1.65, `.data` 0.04; CBC data is the data image with its relocation records and the ICU data (0.56). "Instructions" is `.text` + `.plt` natively and instruction bytes outside `__cbc_image_init*` in CBC, both after identical-code folding. The `.bss` of CBC is `__cbc_exported_handles`, 8 bytes for each of the 66 020 entry stubs.
+
+**The instruction totals of this document.** Six figures count instruction bytes; they differ in what is counted and in whether identical-code folding (ICF) has been applied. All are MiB.
+
+| Figure | What it counts | Where |
+|---:|---|---|
+| 17.867 | Native: `.text` (17.861) and `.plt` (0.006), all 90 376 function addresses, after the native linker's ICF | §3 |
+| 17.861 | the same without `.plt`, split by source component | §5 |
+| 18.142 | CBC: instruction bytes of all 99 659 methods as generated (5.10 million instructions), **before** ICF | §5, §7 |
+| 17.510 | CBC: the same after ICF, which removes 0.632; this is what the file holds | §3 |
+| 14.289 (14 632 KiB) | Native: the 68 898 function addresses that have a one-to-one CBC partner | §6.2 |
+| 16.830 (17 234 KiB) | CBC: the 68 898 partner methods, before ICF | §6.2 |
+
+So the like-for-like comparison of all code is 17.510 against 17.867 (−0.357); §5 compares before-ICF CBC with after-ICF native and ends with the folding as a row of its own; §6.2 compares only the paired subset, which excludes 3.57 MiB of native code with no partner and 1.31 MiB of CBC methods (0.32 unpaired, about 0.99 by difference that share a native address; §6.2).
 
 In one paragraph: **the bytecode itself is not the problem.** Instructions are already 0.36 MiB smaller than the AArch64 code, data is within 0.10, and the pointer fixups, which natively cost 0.46 MiB, cost nothing. What remains is the file format: 4.27 MiB of per-method metadata, stubs and glue (§4) against a native library that carries 0.46 MiB of relocations and none of that.
 
@@ -151,19 +146,25 @@ Native: `.text` bytes by the source file of each function (DWARF), after identic
 | no source file known | 0.346 | 0.386 | +0.040 |
 | everything else, unattributed | 1.288 | 1.272 | −0.016 |
 | generated `__cbc_image_init*` | — | 0.001 | +0.001 |
-| **Total** | **17.861** | **18.142** | **+0.281** |
+| **Sum of the components** | **17.861** | **18.142** | **+0.281** |
+| identical-code folding of CBC copies (belongs to no one component) | | −0.632 | −0.632 |
+| `.plt` | 0.006 | | −0.006 |
+| **Instructions, as in §3** | **17.867** | **17.510** | **−0.357** |
 
-The CBC total is before identical-code folding (which removes 0.632 MiB; the file has 17.510, §3). Headers (0.634) are separate. FFmpeg, FreeType and libjpeg-turbo have the largest relative excess (45 %, 16 %, 23 %); why has not been analysed per function (§15). The excess of ArkUI (0.240) and Skia is probably the inlining difference of §10 (not checked per function).
+The component rows are CBC bytes before identical-code folding against native bytes after it, so every Δ above includes the share of the 0.632 MiB of copies that CBC folds; the folding cannot be attributed to a component and has its own row, which brings the table to the §3 figures (17.510 against 17.867). Headers (0.634) are separate. FFmpeg, FreeType and libjpeg-turbo have the largest relative excess (45 %, 16 %, 23 %); why has not been analysed per function (§15). The excess of ArkUI (0.240) and Skia is probably the inlining difference of §10 (not checked per function).
 
 ## 6. Function by function
 
-With the same clang and libc++, functions pair by mangled name (normalisation of the ABI tag, `__ndk1`/`__1` and `.llvm.N` is needed for 308 of 117 818 pairs; pairing rules in §6.4).
+With the same clang and libc++ sources, functions pair by mangled name (the namespace `__ndk1` against `__1`, the ABI tag and `.llvm.N` need normalising for 39 967 of 96 697 pairs; rules in §6.4).
 
 ### 6.1 Methods and functions that have no counterpart
 
-99 659 methods, 97 537 paired with a native function (97.9 %; rules in §6.4). Unpaired: 2 122 methods, 0.32 MiB, of which 2 088 (0.314) are application and library functions that survive as separate methods in CBC and are inlined natively and 34 (0.007) CBC runtime and generated functions. (On the internalized image before the fixup chain the figure was 2 289 methods, 1.72 MiB: the same 2 088 plus 201 generated `__cbc_image_init*` methods of 1.38 MiB, which the chain replaced, §9.)
+**CBC methods with no native function.** 99 659 methods, 97 537 paired with a native function (97.9 %; rules in §6.4). Unpaired: 2 122 methods, 0.32 MiB, of which 2 088 (0.314) are application and library functions that survive as separate methods in CBC and are inlined natively, and 34 (0.007) CBC runtime and generated functions.
 
-The other direction: 90 376 native function addresses, 69 260 paired, **21 116 unpaired (3.51 MiB)**. 14 764 (3.151 MiB) are inlined away on the CBC side (the link sees the whole program; §10), and 6 352 (0.361 MiB; the same 6 352 as on the non-internalized image, §1.1) have no CBC method of that name for other reasons:
+**Native functions with no CBC method.** Native has 90 376 function addresses (a function and its aliases count once). 69 260 pair with a CBC method of the same name; **21 116 (3.51 MiB) do not**, in two groups:
+
+* 14 764 (3.151 MiB) are functions that the CBC link inlined into every caller and deleted. The link sees the whole program and runs the O2 inliner on it, where native `-Oz` ThinLTO kept them out of line: an inliner policy (§10.1, §10.2), not a naming difference.
+* 6 352 (0.361 MiB) have no CBC method of that name for other reasons:
 
 | Native addresses with no CBC method of that name, other than inlined ones | Addresses | MiB | |
 |---|---:|---:|---|
@@ -176,7 +177,7 @@ The other direction: 90 376 native function addresses, 69 260 paired, **21 116 u
 
 ### 6.2 Is bytecode larger than AArch64 for the same function?
 
-Not per instruction. Paired functions, one CBC method per native address (68 898 pairs; CBC instruction bytes only, the code header not included):
+Not per instruction. Paired functions, one CBC method per native address (68 898 pairs; CBC instruction bytes before identical-code folding, the code header not included):
 
 | Native size, bytes | Functions | Native KiB | CBC KiB | CBC / native | with the 9-byte header |
 |---|---:|---:|---:|---:|---:|
@@ -189,6 +190,8 @@ Not per instruction. Paired functions, one CBC method per native address (68 898
 | 1024–4095 | 1 881 | 3 246 | 4 210 | 1.30 | 1.30 |
 | ≥ 4096 | 192 | 1 265 | 1 643 | 1.30 | 1.30 |
 | **All** | **68 898** | **14 632** | **17 234** | **1.18** | **1.21** |
+
+The totals of this table are the paired subset, not all code (the six totals are in §3). Native: 14.289 MiB of 17.861; the other 3.57 MiB are the 21 116 addresses with no CBC method (3.51, §6.1) and 362 paired addresses outside the one-to-one set. CBC: 16.830 MiB of 18.142; the other 1.31 MiB are the 2 122 unpaired methods (0.32) and, by difference, 0.99 MiB in the 28 639 other paired methods, which are probably the functions that native ICF made into one address with a method already counted (not itemised).
 
 The ratio rises with size because the same name does not mean the same code: the whole-program link inlines more than native ThinLTO does (§10), a CBC method then contains callees that are separate functions natively, and the larger the function the more of them it contains (the 21 116 unpaired native functions, 3.51 MiB, are what it absorbed; this is the likely cause, not checked per function). So the table shows where inlining moved the code, not the density of the encoding; the density is in the same-function comparison below and in the total of §3 (instructions 0.36 MiB smaller than native). Short functions are where the format costs: below 32 bytes CBC is 2.7 times native, because a function of that size is mostly the bytecode's fixed parts (`call.c` is 5 bytes, `ret` 2) against a native prologue it no longer needs, and the 9-byte code header on top makes it 3.1.
 
@@ -259,56 +262,15 @@ CBC has no prologue, epilogue or frame set-up, which is why most functions are s
 
 ### 6.4 Pairing rules
 
-A CBC method pairs with a native function when their names match after normalisation; the native side is counted in addresses (ICF and constructor aliases give several symbols to one function), 107 388 addresses against 153 332 text symbols with the NDK 28 reference. Names come from `llvm-nm -S` / the link map, `llvm-cxxfilt`, linkage from `llvm-nm --defined-only` over the bitcode objects. `size_review.py pairs` implements the exact-name and tag normalisation (both ABI tags, `__ndk1`, `.llvm.N`); the demangled-name step was done with one-off scripts that are not in the repository.
+A CBC method pairs with a native function when their names match after normalisation; the native side is counted in addresses (ICF and constructor aliases give several symbols to one function): 90 376 addresses for 129 137 text symbols. Names come from `llvm-nm -S` / the link map, `llvm-cxxfilt`, linkage from `llvm-nm --defined-only` over the bitcode objects. `size_review.py pairs` implements the exact-name and the tag normalisation; the demangled-name step was done with one-off scripts that are not in the repository.
 
-| Step (pairing of the non-internalized image of 149 060 methods with the NDK 28 reference) | CBC methods paired |
+| Step | CBC methods paired |
 |---|---:|
-| exact name | 70 354 (47 %) |
-| CBC ABI tag removed (`B11n240000qn17`, also `qe17`, `qe26`), `__ndk1` → `__1`, `.llvm.N` removed | 85 065 (57 %) |
-| + the native libc++ ABI tag removed as well (`B8nn190000`, also `ne190000`; 11 933 native names kept a tag the CBC name did not have), CBC link suffix `.N` of uniquified internals stripped | 93 140 (62.5 %) |
-| + equal demangled name: libc++ 19 `__function::__func<F, allocator<F>, Sig>` against libc++ 24 `__func<F, Sig>` (the allocator argument is gone); complete and base constructor and destructor as one (`C1`~`C2`, `D1`~`D2`: the CBC link keeps one, the native library has both as aliases); `.llvm.N` removed from the demangled text | **113 048 (75.8 %)** |
+| exact mangled name | 56 730 (56.9 %) |
+| + ABI tag removed on both sides (`B11n240000qn17`, also `qe17`, `qe26`), `__ndk1` → `__1`, `.llvm.N` removed | 96 697 (97.0 %) |
+| + equal demangled name (complete and base constructor and destructor as one, `C1`~`C2`, `D1`~`D2`: the CBC link keeps one, the native library has both as aliases; the 840 pairs of this step were not itemised further; 186 of them are constructor and destructor variants) | **97 537 (97.9 %)** |
 
-On the native side 82 326 of 107 388 addresses (76.7 %) pair under the last rule. With this tree's own libc++ as the reference (§1.1) the normalisation matters for only 308 of 117 818 pairs; nearly everything pairs by the exact mangled name.
-
-### 6.5 Why the first comparisons paired only 76 %: every unpaired CBC method before internalization
-
-The question was why only 76 % of the 149 060 CBC methods of the non-internalized image paired with the NDK 28 reference, i.e. what the other 36 012 methods (6.70 MiB) are. Data: the link map of that image (23.24 MiB of code bytes), the IR linkage of every definition in the 5 004 bitcode objects, and a second link with internalization (§10.4).
-
-| Code bytes, MiB (map units; CBC counts every folded copy) | CBC | Native |
-|---|---:|---:|
-| paired | 16.54 | 15.94 |
-| unpaired | **6.70** (36 012 methods) | **1.17** (25 062 addresses) |
-
-For the paired functions the bytecode is not larger (16.54 against 15.94 before folding; about 15.1 after the 1.98 MiB of folding, shared out in proportion). The whole instruction gap is in functions that exist on one side only, and 85 % of it is on the CBC side.
-
-| Cause of an unpaired CBC method | Methods | MiB | Evidence |
-|---|---:|---:|---|
-| **A. Out-of-line copies that a LTO link would have removed**: external or linkonce definitions that the version script made hidden, whose calls are inlined, or that are used once | **29 072** | **4.69** | internalizing the hidden definitions before O2 deletes exactly these names from the image (§10.4) |
-| B. Generated by the CBC link: `__cbc_image_init.N` | 190 | 1.40 | no source function (`07 §6.1`); replaced by the fixup chain, §9 |
-| C. The rest: libc++ and application functions that survive internalization and have no equal name | 6 750 | 0.61 | the internalized link keeps them out of line too |
-| | 36 012 | 6.70 | |
-
-Break-down of A (methods / MiB), by IR linkage and owner: external definitions of Keels code 3 718 / 1.86; linkonce libc++ 14 875 / 1.13; linkonce Keels templates 4 480 / 0.90; Skia 2 705 / 0.32; ICU 619 / 0.11; other 1 275 / 0.35. 4 768 external C++ functions of the application (2.17 MiB) have no native symbol at all although they are not exported: that is this case.
-
-Composition of C, measured on the internalized image (7 090 unpaired methods, 2.24 MiB, of which 201 / 1.38 MiB are generated, i.e. B): libc++ names that exist in both versions but differ in template arguments or structure, or are inlined differently (NDK 28 libc++ is LLVM 19, the CBC one 24): 5 055 / 0.56 MiB; libc++ names that exist only in LLVM 24 (`__tree_deleter`, `__try_key_extraction_impl`, `__emplace_back_assume_capacity`, `__allocate_shared_impl`, `__construct_from_tree`, `__vector_layout`, …; absent from the NDK 28 headers): 705 / 0.08; Keels functions: 768 / 0.15; other: 361 / 0.07. The first group was not resolved name by name. Comparing against this tree's libc++ (§1.1) removes the library rows: 2 289 methods remain (2 088 non-generated, §6.1).
-
-The 29 072 methods of A are the baseline-unpaired methods whose name no longer occurs after internalization (checked by normalised name); the 6 940 that remain are B and C.
-
-### 6.6 Every unpaired native symbol, against the NDK 28 reference
-
-25 062 addresses, 1.17 MiB, in the non-internalized comparison. (Against this tree's own build the same side has 6 352 addresses, §6.1.)
-
-| Cause | Addresses | MiB |
-|---|---:|---:|
-| `OUTLINED_FUNCTION_N`: AArch64 machine outliner of the native `-Oz` link, no source function | 18 732 | 0.33 |
-| libc++ 19 (`__ndk1`) functions with no equal name in the CBC image: a different libc++ or inlined by the CBC pipeline | 4 920 | 0.64 |
-| other C++ (Skia, ICU, libunwind remnants) | 387 + 36 | 0.06 |
-| C and other (local static functions) | 325 | 0.04 |
-| NEON helpers: native code in the CBC library too (342 native-table entries), not CBC methods | 272 | 0.07 |
-| `_GLOBAL__sub_I_*` static initializers: in CBC they are part of the image initialization | 258 | 0.01 |
-| Keels | 132 | 0.02 |
-
-After internalization the native-only side grows (to 40 306 addresses, 3.97 MiB with NDK 28; 21 116, 3.51 MiB against this tree's build): the CBC pipeline now inlines and deletes functions that the `-Oz` native link kept out of line. That is the inliner policy (CBC `O2` with the `optsize` attribute of the units, native `-Oz`, §10.1), not a naming defect.
+On the native side 69 260 of 90 376 addresses (76.6 %) pair under the last rule; the rest is §6.1.
 
 ## 7. Instructions
 
@@ -550,7 +512,7 @@ The CBC data image has a symbol list (`-mllvm -cbc-print-globals=<file>`); the n
 
 | Kind | CBC symbols | CBC bytes | Native symbols (distinct addresses) | Native bytes | Difference |
 |---|---:|---:|---:|---:|---:|
-| Vtables, VTTs, construction vtables | 9 570 | 1 579 856 | 8 063 | 1 454 016 | **+125 840** |
+| Vtables, VTTs, construction vtables (§8.1) | 9 570 | 1 579 856 | 8 126 | 1 483 536 | **+96 320** |
 | Named constants (CBC without ICU data, native with it: 589 840 in both) | 6 167 | 1 147 197 | 3 744 | 1 671 835 | see below |
 | String literals and other unnamed or local read-only data | 28 383 | 979 061 | 8 245 local names + 786 065 bytes unnamed | 243 240 + 786 065 | see below |
 | Typeinfo | 705 | 18 624 | 702 | 18 568 | +56 |
@@ -562,18 +524,44 @@ The native side cannot split its unnamed read-only data, so the two constant row
 
 | Cause | MiB |
 |---|---:|
-| vtables: 1 507 more of them than native has, identical in contents but pointing at methods that native's `--icf=all` folded into one address first (CBC folds the code of methods but keeps one address and one stub for each) | +0.120 |
+| vtables: 1 444 more of them than native has, identical in contents but pointing at methods that native's `--icf=all` folded into one address first (CBC folds the code of methods but keeps one address and one stub for each) | +0.092 |
 | `cbc.lpad.clauses` (54 592 bytes, CBC only: the catch clauses of landing pads) | +0.052 |
 | `.ref.tmp` temporaries (15 126 against 1 412 bytes), `__func__` strings, mutable variables | +0.020 |
-| everything else, in total | −0.088 |
+| everything else, in total | −0.060 |
 
 Pairing named symbols one to one: 15 255 names exist on both sides, 15 217 of them with exactly the same size, 2 475 447 bytes against 2 461 685. So data is the same data. Identical `unnamed_addr` constants are folded in `CBCLowerGlobals` (vtables that are identical in contents and in every relocation target were 418 325 bytes before; LLVM's `ConstantMerge` skips globals that carry `!guid` or `!type` metadata, which at that point is almost every one). The initialised globals of the data image by kind: vtables 0.99, VTTs 0.09, typeinfo and type names 0.04, string and constant literals 0.96, other constants 1.90, mutable 0.04 MiB.
 
 Small items: 28 377 string literals of 979 061 bytes have 37 bytes of exact duplicates but 20 686 bytes (0.020 MiB) of common suffixes that `lld -O2` merges in an ELF; 2 704 bytes are all-zero in globals of 64 bytes and more (pointer-only contents, now filled by the chain).
 
+### 8.1 Vtables: how much, where, how initialized, what code they need
+
+The largest data item of both libraries (symbol sizes from `-cbc-print-globals` and `llvm-nm -S`; native counted in distinct addresses):
+
+| | CBC objects / bytes | Native addresses / bytes |
+|---|---:|---:|
+| vtables (`_ZTV`) | 7 520 / 1 008 968 | 6 229 / 934 320 |
+| construction vtables (`_ZTC`) | 1 103 / 480 544 | 1 041 / 467 400 |
+| VTTs (`_ZTT`) | 947 / 90 344 | 856 / 81 816 |
+| **All** | **9 570 / 1 579 856 (1.507 MiB)** | **8 126 / 1 483 536 (1.415 MiB)** |
+| Share of the data of §3 | 35.9 % of 4.198 MiB | 34.6 % of 4.094 MiB |
+
+What the CBC bytes are: 129 796 slots hold function pointers (1 038 368 bytes, 65.7 %), 11 942 hold pointers into the image (95 536 bytes, 6.0 %: the VTT entries, which point at vtables, and the few typeinfo pointers: 634 of the 8 623 vtables and construction vtables have one, so almost every RTTI slot is null), and the other 445 952 bytes (28.2 %) are values and zeros (offset-to-top, virtual-base and virtual-call offsets, null RTTI slots). The difference of 0.092 MiB to native is the 1 444 additional objects of §8.
+
+**Where they are.** In CBC a vtable is an ordinary initialized global of the data image: it is in the blob `B` of the file (so its bytes count in the file, §3), and at load `__cbc_image_init` copies `B` into the zero-filled, writable data image (`07 §5.1`, `§7`; the memory is in the `.bss` of the library, §12). Natively it is in `.data.rel.ro` (1.653 MiB with its other contents): file-backed, relocated at load, then read-only.
+
+**How they are initialized.** Every function-pointer and VTT slot is chained (`07 §5.3`): the file holds `kind | target << 1 | wordsToNext << 33` in the 8 bytes of the slot, and `__cbc_apply_chain` replaces it at start-up by the address of the function's stub in the trampoline table (`tramp + stride × export index`) or by `image + offset`. That is one interpreted loop over 159 848 slots in all, and no byte beyond the slots themselves. Natively each such slot has an `R_AARCH64_RELATIVE` relocation applied by the dynamic linker: 130 021 of the 152 121 relocations of the library are in vtables, VTTs and construction vtables (85 %), about 3.1 bytes each as APS2, so roughly 0.39 MiB of the 0.464 of §9 (estimated by count).
+
+**Code and metadata.**
+
+* **Stubs.** 57 622 functions are named in vtable slots and nowhere else in data (52 157 of them in exactly one slot); 1 998 more are in other tables. A function in a vtable has to be callable from a native address, so each of the 57 622 has an entry stub of 8 bytes (0.440 MiB, 87 % of the 0.504 MiB of §4) and an 8-byte entry in `__cbc_exported_handles` (0.440 MiB of `.bss`, memory but not file). Natively the slot holds the function's own address.
+* **Methods.** The 57 622 are 58 % of the 99 659 methods, so about 58 % of the per-method metadata of §4 (40 bytes each, about 2.2 MiB) belongs to virtual functions, which the optimizer cannot remove or inline away when called through a slot.
+* **Virtual calls and construction.** A virtual call loads the vptr and the slot and calls the stub address indirectly; the engine maps the address to the function's handle (`25 §7.4`). Code that stores a vptr addresses the vtable like any other global (§7.6). Neither is counted separately in the instruction dump.
+
+So for vtables the format costs in the file: data 1.507 + stubs 0.440 = 1.947 MiB against native 1.415 + about 0.39 of relocations = about 1.80 MiB, **+0.14 MiB** (the native relocation share is an estimate), plus 0.44 MiB of `.bss` and the per-method metadata that every method carries. Per virtual function: slot 8 + stub 8 (+ handle 8 in `.bss`) against native slot 8 + about 3 bytes of relocation. Generating the stubs at load (§13.2 step 7) would remove most of the 0.440 MiB, and lazy handles (`25 §7.6`) the `.bss`.
+
 ## 9. Pointer fixups
 
-Natively `.rela.dyn` + `.rela.plt` is 0.464 MiB (APS2-packed). CBC's data image has 184 739 pointers: 157 012 to 59 620 distinct functions (vtable slots, handler tables, `std::function` tables) and 27 727 into the image itself. Without the chain they are filled by generated code, `__cbc_image_init*` (`ld.fnptr` + store, 9 bytes each, and start-up work in the interpreter: 71 000 name resolutions and 157 000 interpreted stores), 1.39 MiB, and 1.48 MiB with the table of image offsets. `07 §6.1`–`§5` has the measurements, the same fixups encoded as ELF REL, RELA, APS2, RELR, CREL, PE/COFF and both Mach-O formats, and the design (implemented, `07 §5`): **each pointer sits in its own 8-byte slot, and the slot holds `kind | target << 1 | wordsToNext << 33`** (a function's target is its export index, the position among the methods that get a stub), so the loader (`__cbc_apply_chain`, 92 bytes of CBC code) walks the chain once with no per-pointer code. Pointers that cannot be chained (slot not 8-byte aligned, function only declared, image offset outside 32 bits, function pointers when the module has no wrap) keep the old paths: keels is left with one `__cbc_image_init` of 1 400 bytes.
+Natively `.rela.dyn` + `.rela.plt` is 0.464 MiB (APS2-packed). CBC's data image has 159 848 pointers (dump of the image of 2026-12-17, `-cbc-print-globals`): 132 121 to 59 620 distinct functions (129 796 of them vtable slots, §8.1; the rest handler tables and `std::function` tables) and 27 727 into the image itself. The code that the chain replaced was measured on an earlier image with 184 739 pointers (`07 §6.1`). Without the chain they were filled by generated code, `__cbc_image_init*` (`ld.fnptr` + store, 9 bytes each, and start-up work in the interpreter: 71 000 name resolutions and 157 000 interpreted stores), 1.39 MiB, and 1.48 MiB with the table of image offsets. `07 §6.1`–`§5` has the measurements, the same fixups encoded as ELF REL, RELA, APS2, RELR, CREL, PE/COFF and both Mach-O formats, and the design (implemented, `07 §5`): **each pointer sits in its own 8-byte slot, and the slot holds `kind | target << 1 | wordsToNext << 33`** (a function's target is its export index, the position among the methods that get a stub), so the loader (`__cbc_apply_chain`, 92 bytes of CBC code) walks the chain once with no per-pointer code. Pointers that cannot be chained (slot not 8-byte aligned, function only declared, image offset outside 32 bits, function pointers when the module has no wrap) keep the old paths: keels is left with one `__cbc_image_init` of 1 400 bytes.
 
 | One relink of the same bitcode | Library | Methods |
 |---|---:|---:|
@@ -582,7 +570,7 @@ Natively `.rela.dyn` + `.rela.plt` is 0.464 MiB (APS2-packed). CBC's data image 
 
 The change is 1.196 MiB (the library has since lost another 0.288 MiB to the two compiler changes of 7.5). The fixup cost is now 0.001 MiB against native's 0.464; the premium over ELF of 1.016 MiB has become 0.463 MiB in CBC's favour. It also made start-up faster (§12). What stays on the old paths (the tail of 1 400 bytes) is small enough to leave. Not done, and not size relevant: mapping the data image copy-on-write from the file instead of copying it at load (a matter of dirty memory, `07 §7`).
 
-## 10. Inlining, internalization and other link-time settings
+## 10. Inlining and other link-time settings
 
 ### 10.1 What the cost model is
 
@@ -611,7 +599,7 @@ The first argues for more inlining, the other two for less. Which wins is empiri
 | function addresses / methods | 90 376 | 99 659 |
 | bodies on this side only | 21 116 (3.51 MiB) | 2 122 (0.32 MiB) |
 
-The CBC link sees the whole program at once and, after `--cbc-internalize`, knows every caller of almost every function, so it inlines considerably more than native ThinLTO does: it has 13 % fewer direct calls, and many functions that are separate bodies natively exist only inlined (some of the 21 116 are dead or named differently, §6.1). Native goes the other way once more after inlining: its machine outliner extracted 8 935 repeated fragments (0.17 MiB). CBC has no outliner (§13.3).
+The CBC link sees the whole program at once and, with hidden definitions internalized (`24 §8`), knows every caller of almost every function, so it inlines considerably more than native ThinLTO does: it has 13 % fewer direct calls, and many functions that are separate bodies natively exist only inlined (some of the 21 116 are dead or named differently, §6.1). Native goes the other way once more after inlining: its machine outliner extracted 8 935 repeated fragments (0.17 MiB). CBC has no outliner (§13.3).
 
 ### 10.3 Experiments
 
@@ -649,40 +637,7 @@ Conclusions:
 * The cheap action is to make threshold 0 and instruction cost 8 the defaults of the CBC link when the inputs are built for size. A real cost model in `CBCTTIImpl` would price the `alloca`s of the callee (6-byte `lea.frame`) and add the 40 bytes for a callee that dies; what that is worth on top has not been measured.
 * On the phone the library with all four options starts, runs the button handler ("Hello Keels"), does not crash, and is not slower in these measurements: start-up 643–647 ms against 648–673 for today's library, user CPU 1.64–1.77 s against 1.71–1.80, resident 224.1–224.6 MB against 228.2–229.5. That is one screen and no steady-state load; throughput of the combination has not been measured.
 
-On the base of internalization alone (29.543 MiB, before the size options; the earlier measurement) the same options gave: `-cbc-opt-level=1` +0.16, `-inline-threshold=0` −0.36 (unroll thresholds 0 on top: no further effect), `-cbc-opt-level=3` −0.27, `-cbc-merge-functions` **−1.08** (76 345 methods instead of 99 825). The last two need backend fixes that are part of this tree (stack-passed `float` HFAs, unnamed functions), and a fix for branches to empty basic blocks, which internalization produces (switch defaults become `unreachable`). With `--cbc-internalize`, O3 and MergeFunctions all on (and `-fvisibility=hidden`), `cbc-stdlib-tests/run.sh` passes completely on x86_64.
-
-### 10.4 Internalization of hidden definitions (implemented, the default)
-
-**The mechanism of the problem.** `lld/CBC/CBCLink.cpp` applies the version script by giving the definitions it makes local *hidden visibility*, then garbage-collects and runs `default<O2>` over the merged module. A hidden external definition cannot be deleted by the optimizer even after every call is inlined, and it does not get the inliner's bonus for the last call of a local function. The native link is a ThinLTO link with the same version script: lld internalizes what the script makes local, so the same function is inlined and deleted, or never emitted. In CBC this produced 29 072 methods of 4.69 MiB that natively do not exist (§6.5 A).
-
-**The change.** `--cbc-internalize` (default; `--no-cbc-internalize` turns it off, the last of the two wins) gives internal linkage and default visibility to a hidden function definition, and drops its comdat, after `gcComposite` and before the whole-program optimization, unless something outside that optimization can name it. Only hidden function definitions can be affected, so a build without `-fvisibility=hidden` and without a version script links as before. The preserve set (`lld/CBC/CBCLink.cpp`, `lld/ELF/Driver.cpp`):
-
-| Kept external | Why |
-|---|---|
-| names that native inputs (objects, and the archive members the link would extract) reference, after `--wrap` renamed them | native code calls the stub of the function; internal linkage would drop the stub or leave the native link with an undefined symbol (computed once with the roots of `--gc-sections`, `collectNativeUndefs`) |
-| names those native inputs define | a native strong definition replaces a weak or linkonce CBC one (`30 §4` R5); the rule needs the CBC one to be external |
-| `-u` symbols, `--dynamic-list` and `--export-dynamic-symbol` names, `main`, `__cbc*` | roots of the image |
-| `llvm.used` and `llvm.compiler.used` members | kept on purpose, possibly looked up by name |
-| aliasees of external aliases, ifunc resolvers | reachable under another name |
-| functions with a `cbc-mode` attribute (native-mode list) or an explicit section | the partitioner and the section rules name them |
-| weak definitions other than `linkonce_odr` | interposable |
-| the entry, `--init` and `--fini` symbols | passed by the driver; the CBC link rejects `-e` (not re-verified), so only the last two matter |
-
-`lld/test/ELF/cbc-internalize.ll` covers the default, both spellings of the option, native references, `--wrap`, `llvm.used`, an alias and `-u`; `cbc-stdlib-tests/native/run.sh` has `hidden-called-from-native` and `hidden-called-from-native-no-internalize` (§14). A vtable slot that the optimizer proved dead can be `undef`/`poison` in a global initializer after internalization; `writeConstant` in `llvm/lib/Target/CBC/CBCLowerGlobals.cpp` treats it as zero (the image is zero-filled).
-
-**What it saved** (the experiment before the option existed; links of the same bitcode with the flags of the installed image, measured before the pointer-fixup chain of §9):
-
-| | non-internalized | internalized |
-|---|---:|---:|
-| methods | 149 060 | **99 825** |
-| code bytes, map | 23.24 MiB | 21.04 MiB |
-| image file | 33 354 209 | 29 507 049 |
-| stripped `libkeels`, MiB | 33.17 | **29.54** |
-| deflate-6, MiB | 10.91 | **10.20** |
-| folded methods (ICF) | 34 278 | 26 298 |
-| CBC methods paired with native (NDK 28 reference, rules of §6.4) | 113 048 of 149 060 | **92 735 of 99 825 (92.9 %)** |
-
-−3.64 MiB raw and −0.7 MiB deflated with no format or engine change: the largest single saving measured. The relink of keels with the option as a default, without any flag, gave 29.535 MiB and 99 816 methods (nine more than the experiment: hidden functions that native code references, the first row of the table above, which the experiment did not preserve). With internalization, O3 and MergeFunctions all on (and `-fvisibility=hidden`), `cbc-stdlib-tests/run.sh` passes completely on x86_64, and the demo runs on the phone (§14).
+`-cbc-opt-level=3` and `-cbc-merge-functions` needed backend fixes that are part of this tree (stack-passed `float` HFAs, unnamed functions, branches to empty basic blocks, which internalization produces when a switch default becomes `unreachable`). With both on, `cbc-stdlib-tests/run.sh` passes completely on x86_64.
 
 ## 11. Small functions as native code
 
@@ -767,7 +722,7 @@ Without any engine change the library reaches **24.7 MiB, 8 % over Native**. The
 |---|---|---|---:|---:|
 | Today | | measured | | 26.32 |
 | 1. `lea.frame` with a variable-length displacement (§7.4) | engine: one decoder | computed | 0.75 | 25.57 |
-| 2. Calls between methods of one image by index; names only for exported methods; no name lookup table (`03 §19.3`, `03 §19.3`) | engine, format | estimated: lookup table and name text go, ≈ 0.07 stays for exports | 1.05 | 24.52 |
+| 2. Calls between methods of one image by index; names only for exported methods; no name lookup table (`03 §19.3`) | engine, format | estimated: lookup table and name text go, ≈ 0.07 stays for exports | 1.05 | 24.52 |
 | 2b. Number the callees by use count (§7.7) | with 2 | computed | 0.48 | 24.04 |
 | 3. Method definitions of 4 bytes: code offset, with flags and names in side tables (`41`) | engine, format | estimated | 1.33 | 22.71 |
 | 4. Code object headers with defaults left out, ≈ 3 bytes (`41`) | engine, format | estimated | 0.42 | **22.29** |
@@ -805,17 +760,16 @@ By length of the outlined sequence, 2 to 4 / 5 to 8 / 9 to 32 instructions: the 
 
 | Item | Status |
 |---|---|
-| Whole-program internalization (§10.4) | **implemented, default** (−3.64 MiB, already in "today") |
 | Pointer-fixup chain (§9; `07 §5`) | **implemented** (−1.196 MiB, in "today") |
 | Short local names, phase A of `40` (`--cbc-short-names`, the token rule is in `03 §12.3`) | **implemented** (used by `build-keels-cbc.sh`; in "today") |
 | Callee operand width per image, no zero-fill of result registers, zero-register moves, folding of identical constants, no identity moves, no mask after zero-extending loads (§7.1, §7.5, §8) | **implemented** (in "today") |
-| 8-byte entry stubs without BTI (`25 §7.2`, `25 §7.2`) | **implemented** (in "today") |
+| 8-byte entry stubs without BTI (`25 §7.2`) | **implemented** (in "today") |
 | Selective native functions (`46`; `31-native-functions.md`) | **implemented**; its use for small functions is measured to enlarge the library (§11) |
 | `-inline-threshold=0 -inline-instr-cost=8`, `-cbc-opt-level=3`, `-cbc-merge-functions` (§10.3, §13.1) | **measured, not default**: the options exist (`-cbc-opt-level` default 2, `-cbc-merge-functions` default off in `lld/CBC/CBCLink.cpp`; the inliner settings are LLVM's); the set passes the suites and runs the phone demo; speed not measured |
 | Cost model in `CBCTTIImpl` (§10.3) | not done, not measured |
 | String literal suffix sharing (§8) | computed (0.020 MiB), not done |
 | §13.2 steps 1, 5, 6 (`lea.frame` displacement, short forms, new opcodes) | **computed** from the instruction dump; need engine decoder work, not done |
-| §13.2 steps 2, 2b (calls by index, callees by use count) | 2b computed, 2 estimated; format change (`03 §19.3`, `03 §19.3`), not done |
+| §13.2 steps 2, 2b (calls by index, callees by use count) | 2b computed, 2 estimated; format change (`03 §19.3`), not done |
 | §13.2 steps 3, 4 (4-byte definitions, compact code headers) | **estimated** (`03 §19.2`–`§5`), not done |
 | §13.2 step 7 (stubs generated at load; T2) | stub generation computed, T2 saving (0.25 MiB) estimated; not done |
 | Lazy function handles (`25 §7.6`) | not done; run-time effect not measured |
@@ -831,13 +785,12 @@ By length of the outlined sequence, 2 to 4 / 5 to 8 / 9 to 32 instructions: the 
 | `llvm-lit` over `llvm/test/CodeGen/CBC` and `lld/test/ELF` | 1 504 passed, 0 failed (582 unsupported on the host); two of the tests are new (`identity-moves.ll`, `load-zext-known.ll`), and were not run against the old compiler |
 | `cbc-stdlib-tests/run-android.sh` on the phone (aarch64: standalone scenarios, native inputs, linker options), with the installed `libcbcengine.so` | all scenarios ok |
 | `native/run.sh`, `native/flags.sh` (native inputs, version scripts, hidden symbols), including `hidden-called-from-native` | 78 and 30 pass; with the native-reference rule removed `hidden-called-from-native` fails with a missing symbol |
-| `run.sh` with `-fvisibility=hidden` and with default flags, no linker option (internalization as the default) | 6 601 of 6 601 in both |
+| `run.sh` with `-fvisibility=hidden` and with default flags, no linker option (`24 §8`) | 6 601 of 6 601 in both |
 | keels, the two compiler changes of 7.5 (identity moves, no masks after zero-extending loads) | 26.328 MiB (27 606 528 B), 99 659 methods, against 26.616 before; phone demo: starts, handler runs, 0 differing pixels in the app area, start-up 646–656 ms against 647–667 |
 | keels linked and installed in the SDK by `build-keels-cbc.sh link install`, app built and installed by `keels run --force-install` | 27 598 480 B (26.320 MiB, with `--pack-dyn-relocs=android`); phone: starts (630 ms), handler runs once, crash buffer empty, 0 differing pixels in the app area before and after the tap against the unmodified app |
 | `run.sh` with `-verify-machineinstrs` and no zero-fill of result registers | 6 601 of 6 601 |
-| `run.sh` with `--cbc-internalize`, `-cbc-opt-level=3` and `-cbc-merge-functions` together | passes completely |
-| CJMP demo app on the phone with keels linked with internalization; with `-cbc-opt-level=3`; with `-cbc-merge-functions`; with the size options (27.82 MiB); with the inliner settings of §10.3 (27.43 MiB at the time); with every default of today (26.62 MiB) | starts, the button handler runs ("Hello Keels" logged), no crash, 0 differing pixels before and after the tap against the unmodified app |
-| keels relinked with no internalization option | 29.535 MiB, 99 816 methods at the time (nine more than with the experimental option: hidden functions that native code references) |
+| `run.sh` with `-cbc-opt-level=3` and `-cbc-merge-functions` together | passes completely |
+| CJMP demo app on the phone with keels linked with `-cbc-opt-level=3`; with `-cbc-merge-functions`; with the size options (27.82 MiB); with the inliner settings of §10.3 (27.43 MiB at the time); with every default of today (26.62 MiB) | starts, the button handler runs ("Hello Keels" logged), no crash, 0 differing pixels before and after the tap against the unmodified app |
 | the size options as defaults (name-operand width, no zero-fill of result registers, zero-register move, constant folding; `no-load-mask` was removed because it had no effect) | keels 27.812 MiB (29 162 912 B), 99 791 methods; lit 1 501 passed; `run.sh` 6 601 of 6 601; `native/run.sh` 78, `flags.sh` 30; phone demo 0 differing pixels |
 | pointer-fixup chain (`07 §5`) | keels 26.616 MiB (27 909 248 B), 99 659 methods; lit 1 502; `run.sh` 6 602 of 6 602 (new `image-fixups.c`); `native/run.sh` 78, `flags.sh` 30; phone demo 0 differing pixels, no crash; `am start -W` 669 and 653 ms against 754 and 749 before |
 | `run.sh` with `-cbc-init-group-targets` (`07 §5.3`) and the best inliner settings added | 6 601 of 6 601 |
@@ -854,7 +807,7 @@ The demo is one screen with one button, so this shows that loading, static initi
 * Which change of clang 21 → 24 makes the same source 4.4 % bigger (0.54 MiB in application-named functions, 0.12 in libc++-named; §2). It is a reference problem, not a CBC one: it moves the parity target, not the gap.
 * Why ffmpeg, FreeType and libjpeg-turbo are 16–45 % larger in CBC (§5): not analysed per function.
 * Why 179 masks after loads that zero-extend are still emitted (§7.5), and whether the 16-bit load and store sequences of §7.9 are all the halfword accesses (the count is a pattern match on the instruction dump).
-* The 317 libc++ and 641 application functions of §6.1 that have a native address but no CBC method of that name were not analysed one by one; of the libc++ ones the largest are `num_get` / `num_put` / `money_put`. The 5 055 libc++ methods of §6.5 C with differing names were not resolved name by name (against this tree's libc++ they are gone).
+* The 317 libc++ and 641 application functions of §6.1 that have a native address but no CBC method of that name were not analysed one by one; of the libc++ ones the largest are `num_get` / `num_put` / `money_put`.
 * Removing `libcxx_compat.h` from the native reference build (§1.2) needs include fixes in about 300 third-party and OpenHarmony translation units; the engine-side changes of the native reference are uncommitted.
 
 ## Appendix A — reproducing
@@ -889,4 +842,4 @@ llvm-strip --strip-all <work>/cbc/libkeels_cbc.so        # the size to compare
 | `outline_estimate.cpp` | the upper bound of §13.3 |
 | `micro/compare.sh`, `micro/m.c`, `micro/pair.py` | the 21 functions of 6.3: the same file at `-Oz` with this tree's clang for CBC (sizes from `-cbc-print-instructions`) and for AArch64 Android (`llvm-objdump`), paired and printed side by side; functions are `noinline` and have default visibility so that they survive the link |
 
-Native reference (§1.1, §1.2): `RUNTIMES_ROOT=<prefix> LLVM_ROOT=<prefix> ./build_android_arm64.sh` in CJMP-Engine, then `llvm-objcopy --remove-section .gnu_debugdata`. The function pairing (§6) and the component attribution (§5) join `llvm-nm -S` of the unstripped native library, `llvm-symbolizer --obj=<native unstripped> --functions=none --no-inlines` over its text symbol addresses, and the methods of `<map>.cbc` by normalised name (rules in §6.4); the demangled-name step of §6.4, the cause classification of §6.5 and the data comparison of §8 were done with one-off scripts that are not in the tree. Start-up and memory (§12): install the apk, `adb shell am force-stop`, `adb shell am start -W -n <package>/<activity>`, `adb shell dumpsys meminfo <package>`, `/proc/<pid>/stat`.
+Native reference (§1.1, §1.2): `RUNTIMES_ROOT=<prefix> LLVM_ROOT=<prefix> ./build_android_arm64.sh` in CJMP-Engine, then `llvm-objcopy --remove-section .gnu_debugdata`. The function pairing (§6) and the component attribution (§5) join `llvm-nm -S` of the unstripped native library, `llvm-symbolizer --obj=<native unstripped> --functions=none --no-inlines` over its text symbol addresses, and the methods of `<map>.cbc` by normalised name (rules in §6.4); the demangled-name step of §6.4 and the data comparison of §8 were done with one-off scripts that are not in the tree. Start-up and memory (§12): install the apk, `adb shell am force-stop`, `adb shell am start -W -n <package>/<activity>`, `adb shell dumpsys meminfo <package>`, `/proc/<pid>/stat`.
